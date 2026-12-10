@@ -1,0 +1,268 @@
+package collect
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/sondt99/git-o-sint/internal/ghclient"
+	"github.com/sondt99/git-o-sint/internal/model"
+	"github.com/sondt99/git-o-sint/internal/slice"
+)
+
+// PullRequests collects every pull request the target authored, across every
+// public repository, by walking the issue search API.
+//
+// The search API dies at page 1001 with HTTP 422 (verified live), so a target
+// with more than 1000 PRs cannot be read with one query. The fix is date
+// slicing: ask for a total_count per date window, bisect until every window
+// fits under the ceiling, then page each window normally.
+type PullRequests struct{}
+
+// Name identifies this collector in warnings and progress output.
+func (PullRequests) Name() string { return "prs" }
+
+const (
+	// prPerPage is the maximum page size the search API accepts. Search is
+	// capped at 30 calls per MINUTE, so every page must carry 100 records.
+	prPerPage = 100
+	// prMaxPages is 1000 / 100: the ceiling expressed in pages. Asking for
+	// page 11 at per_page=100 is the 422 described above.
+	prMaxPages = 10
+	// prFallbackYears bounds the slice plan when the profile is missing, which
+	// happens when the profile collector failed or was skipped.
+	prFallbackYears = 15
+	// prSource is the provenance source string for every record here.
+	prSource = "search/issues"
+)
+
+// prSearchResult is the search/issues envelope. Only the fields this collector
+// maps are declared.
+type prSearchResult struct {
+	TotalCount        int           `json:"total_count"`
+	IncompleteResults bool          `json:"incomplete_results"`
+	Items             []prIssueItem `json:"items"`
+}
+
+// prIssueItem is one hit. The issue search returns issues and PRs in the same
+// shape, so the pull_request sub object is the only place merge state lives.
+type prIssueItem struct {
+	RepositoryURL string `json:"repository_url"`
+	Number        int    `json:"number"`
+	Title         string `json:"title"`
+	State         string `json:"state"`
+	Draft         bool   `json:"draft"`
+	HTMLURL       string `json:"html_url"`
+	Comments      int    `json:"comments"`
+	Labels        []struct {
+		Name string `json:"name"`
+	} `json:"labels"`
+	CreatedAt time.Time  `json:"created_at"`
+	ClosedAt  *time.Time `json:"closed_at"`
+	// PullRequest.MergedAt is non null only for a merged PR. There is no
+	// "merged" boolean anywhere in the search payload.
+	PullRequest *struct {
+		MergedAt *time.Time `json:"merged_at"`
+	} `json:"pull_request"`
+}
+
+// Collect runs the sliced PR search and writes the results into the task.
+func (p PullRequests) Collect(ctx context.Context, t *Task) error {
+	// Rule 6: the sliced search is expensive in the scarce search bucket, so it
+	// only runs when the scan explicitly asked for depth. Rule 5: say so,
+	// otherwise an empty PR section looks like a target with no PRs.
+	if !t.Opts.Deep {
+		t.Warn(p.Name(), "skipped: pull request search needs Deep mode, so the PR section is empty by configuration and not by evidence")
+		return nil
+	}
+
+	login := t.Target
+	base := fmt.Sprintf("author:%s type:pr", login)
+
+	from, to, dated := prRange(t)
+	if !dated {
+		t.Warn(p.Name(), "profile creation date unavailable, so the PR search window falls back to the last %d years and anything older is unreachable", prFallbackYears)
+	}
+
+	// counts memoises total_count per window. slice.Plan counts a window before
+	// deciding to split it, and the windows it hands back were already counted.
+	// Re paying for those counts would burn the 30 per minute bucket twice.
+	counts := make(map[string]int)
+	countFn := func(ctx context.Context, w slice.Window) (int, error) {
+		if n, ok := counts[w.String()]; ok {
+			return n, nil
+		}
+		res, err := prSearchPage(ctx, t, base+" "+w.Qualifier("created"), 1, 1)
+		if err != nil {
+			return 0, err
+		}
+		counts[w.String()] = res.TotalCount
+		return res.TotalCount, nil
+	}
+
+	t.Say(p.Name(), "planning date windows for author:%s", login)
+	windows, soft, err := slice.Plan(ctx, from, to, countFn)
+	// Every ErrTooNarrow marks a single day holding more than 1000 PRs, which
+	// means data that no query shape can reach. That is a real gap in the
+	// report and must be visible.
+	for _, s := range soft {
+		if errors.Is(s, slice.ErrTooNarrow) {
+			t.Warn(p.Name(), "unreachable data: %v", s)
+		} else {
+			t.Warn(p.Name(), "slice planner: %v", s)
+		}
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			return err
+		}
+		// Partial results beat no results. Whatever windows the planner did
+		// produce are still valid and still worth paging.
+		t.Warn(p.Name(), "slice planner stopped early (%v), so PR coverage is partial", err)
+	}
+	if len(windows) == 0 {
+		if err == nil {
+			t.Say(p.Name(), "no pull requests found for %s", login)
+		}
+		return nil
+	}
+
+	seen := make(map[string]struct{})
+	repos := make(map[string]struct{})
+	var out []model.PullRequest
+	merged := 0
+	capped := 0
+
+	for _, w := range windows {
+		q := base + " " + w.Qualifier("created")
+		want := counts[w.String()]
+		got := 0
+		for page := 1; page <= prMaxPages; page++ {
+			res, err := prSearchPage(ctx, t, q, prPerPage, page)
+			if err != nil {
+				if errors.Is(err, ghclient.ErrSearchCapped) {
+					// Should not happen since the planner sized the window, but
+					// the count and the paging are two separate observations of
+					// a moving target.
+					capped++
+					break
+				}
+				if ctx.Err() != nil {
+					return err
+				}
+				t.Warn(p.Name(), "window %s page %d failed (%v), so that slice is incomplete", w, page, err)
+				break
+			}
+			if res.IncompleteResults {
+				t.Warn(p.Name(), "GitHub flagged window %s as an incomplete search, so some PRs in it are missing", w)
+			}
+			for _, it := range res.Items {
+				pr, ok := prToModel(it)
+				if !ok {
+					continue
+				}
+				key := pr.Repo + "#" + strconv.Itoa(pr.Number)
+				if _, dup := seen[key]; dup {
+					continue
+				}
+				seen[key] = struct{}{}
+				if pr.Repo != "" {
+					repos[pr.Repo] = struct{}{}
+				}
+				if pr.Merged {
+					merged++
+				}
+				out = append(out, pr)
+			}
+			got += len(res.Items)
+			if len(res.Items) < prPerPage || (want > 0 && got >= want) {
+				break
+			}
+			if page == prMaxPages {
+				capped++
+			}
+		}
+		t.Say(p.Name(), "window %s: %d of %d", w, got, want)
+	}
+
+	if capped > 0 {
+		t.Warn(p.Name(), "%d window(s) hit the 1000 result ceiling during paging, so their tail is missing", capped)
+	}
+	if len(out) > 0 {
+		t.AddPRs(out...)
+	}
+	t.AddStats(
+		model.Stat{Label: "Pull requests", Value: len(out), Note: "authored, deduplicated across " + strconv.Itoa(len(windows)) + " date windows"},
+		model.Stat{Label: "Merged pull requests", Value: merged, Note: "pull_request.merged_at is set"},
+		model.Stat{Label: "Repos touched by PRs", Value: len(repos), Note: "distinct repositories"},
+	)
+	return nil
+}
+
+// prRange returns the date range to slice, and whether it came from the
+// profile rather than from the fallback.
+func prRange(t *Task) (time.Time, time.Time, bool) {
+	now := time.Now().UTC()
+	if p := t.SnapshotProfile(); p != nil && !p.CreatedAt.IsZero() {
+		return p.CreatedAt.UTC(), now, true
+	}
+	return now.AddDate(-prFallbackYears, 0, 0), now, false
+}
+
+// prSearchPage runs one search/issues call.
+func prSearchPage(ctx context.Context, t *Task, q string, perPage, page int) (*prSearchResult, error) {
+	v := url.Values{}
+	v.Set("q", q)
+	v.Set("per_page", strconv.Itoa(perPage))
+	v.Set("page", strconv.Itoa(page))
+	var res prSearchResult
+	if err := t.Client.GetJSON(ctx, "/search/issues?"+v.Encode(), &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+// prRepoPrefix is the API form of a repository reference. The search payload
+// never carries "owner/name", only this URL, so it has to be stripped.
+const prRepoPrefix = "https://api.github.com/repos/"
+
+// prToModel maps one search hit. It reports false for a hit that is not a pull
+// request, which the type:pr qualifier should already exclude.
+func prToModel(it prIssueItem) (model.PullRequest, bool) {
+	if it.PullRequest == nil {
+		return model.PullRequest{}, false
+	}
+	labels := make([]string, 0, len(it.Labels))
+	for _, l := range it.Labels {
+		if l.Name != "" {
+			labels = append(labels, l.Name)
+		}
+	}
+	if len(labels) == 0 {
+		labels = nil
+	}
+	merged := it.PullRequest.MergedAt != nil
+	note := "author search hit"
+	if merged {
+		note = "merged, per pull_request.merged_at"
+	}
+	return model.PullRequest{
+		Repo:      strings.TrimPrefix(it.RepositoryURL, prRepoPrefix),
+		Number:    it.Number,
+		Title:     it.Title,
+		State:     it.State,
+		Merged:    merged,
+		Draft:     it.Draft,
+		CreatedAt: it.CreatedAt,
+		ClosedAt:  it.ClosedAt,
+		URL:       it.HTMLURL,
+		Labels:    labels,
+		Comments:  it.Comments,
+		// Every field here is stated by the API, nothing is deduced.
+		Prov: Prov(prSource, model.Verified, note),
+	}, true
+}

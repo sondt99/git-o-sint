@@ -1,0 +1,97 @@
+name: New collector or data source
+description: Propose a new probe, or extend an existing one to reach data the tool does not collect yet.
+title: "collect: "
+labels: ["type:collector", "needs:feasibility"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Every collector in this project must be **deterministic**. No AI, no guessing, no language models.
+        If the only way to produce the answer is inference, it ships as `confidence: inferred` and the UI
+        must render it differently from a verified fact.
+
+        A proposal without a working API call is a wish, not an issue. Prove the data exists first.
+
+  - type: input
+    id: data
+    attributes:
+      label: What data, in one line
+      placeholder: "Repositories the target has starred, with the date they starred them"
+    validations:
+      required: true
+
+  - type: textarea
+    id: why
+    attributes:
+      label: Why it matters for reconnaissance
+      description: What question does this answer that the current report cannot? Volume alone is not a reason to collect something.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Which GitHub surface provides it
+      options:
+        - REST (core bucket, 5000/hour)
+        - GraphQL (5000 points/hour)
+        - Search API (30 per MINUTE, scarce)
+        - Code search (10 per MINUTE, very scarce)
+        - github.com HTML (no API exists, fragile)
+        - Off platform source
+        - Unknown, needs research
+    validations:
+      required: true
+
+  - type: textarea
+    id: proof
+    attributes:
+      label: Proof the data is reachable
+      description: |
+        REQUIRED. A real call against a real public account, with its real output. Trimmed is fine, invented is not.
+        Measured claims beat documented ones: this project has already been burned by a documented parameter
+        (`/advisories?credit=`) that the server silently ignores.
+      render: shell
+      placeholder: |
+        $ gh api '/users/example-user/starred?per_page=2' -H 'Accept: application/vnd.github.star+json' \
+            -q '.[]|"\(.starred_at) \(.repo.full_name)"'
+        2024-03-11T09:12:44Z moby/moby
+        2023-12-02T18:40:03Z golang/go
+    validations:
+      required: true
+
+  - type: dropdown
+    id: completeness
+    attributes:
+      label: Is the data complete, or bounded
+      description: Be honest here. A bounded source is still worth shipping, but it must be labelled so an empty section is never mistaken for an empty truth.
+      options:
+        - Complete (every record reachable)
+        - Bounded by pagination or a result ceiling
+        - Bounded by a time window
+        - Sampled or best effort only
+    validations:
+      required: true
+
+  - type: textarea
+    id: cost
+    attributes:
+      label: Quota cost per scan
+      description: Calls per target, and which bucket they land in. A collector that cannot finish inside one hourly quota needs a design discussion before any code.
+      placeholder: "1 core call per repo, so about 173 calls for a heavy target. Opt in behind a flag."
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: rules
+    attributes:
+      label: Design rules this proposal respects
+      options:
+        - label: No AI, no model inference. Pure deterministic collection.
+          required: true
+        - label: Every record will carry provenance and a verified or inferred confidence.
+          required: true
+        - label: It fails loudly rather than returning an empty slice when its source breaks.
+          required: true
+        - label: It collects public data only, and does not attempt to defeat any access control.
+          required: true

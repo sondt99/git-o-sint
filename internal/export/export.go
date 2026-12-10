@@ -1,0 +1,405 @@
+// Package export renders a finished report. Every format reads the same typed
+// records, so no format can quietly disagree with another.
+package export
+
+import (
+	"encoding/csv"
+	"encoding/json"
+	"fmt"
+	"io"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/sondt99/git-o-sint/internal/model"
+)
+
+// JSON writes the whole report as indented JSON.
+func JSON(w io.Writer, r *model.Report) error {
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	return enc.Encode(r)
+}
+
+// NDJSON writes one JSON object per line, each tagged with its record kind so
+// the stream can be split by type downstream.
+func NDJSON(w io.Writer, r *model.Report) error {
+	enc := json.NewEncoder(w)
+	emit := func(kind string, v any) error {
+		return enc.Encode(map[string]any{"kind": kind, "target": r.Target, "record": v})
+	}
+	if r.Profile != nil {
+		if err := emit("profile", r.Profile); err != nil {
+			return err
+		}
+	}
+	for _, v := range r.Orgs {
+		if err := emit("org", v); err != nil {
+			return err
+		}
+	}
+	for _, v := range r.Repos {
+		if err := emit("repo", v); err != nil {
+			return err
+		}
+	}
+	for _, v := range r.Contribs {
+		if err := emit("contrib_year", v); err != nil {
+			return err
+		}
+	}
+	for _, v := range r.RepoContribs {
+		if err := emit("repo_contrib", v); err != nil {
+			return err
+		}
+	}
+	for _, v := range r.Commits {
+		if err := emit("commit", v); err != nil {
+			return err
+		}
+	}
+	for _, v := range r.PRs {
+		if err := emit("pull_request", v); err != nil {
+			return err
+		}
+	}
+	for _, v := range r.Releases {
+		if err := emit("release", v); err != nil {
+			return err
+		}
+	}
+	for _, v := range r.Advisories {
+		if err := emit("advisory", v); err != nil {
+			return err
+		}
+	}
+	for _, v := range r.Emails {
+		if err := emit("email", v); err != nil {
+			return err
+		}
+	}
+	for _, v := range r.Keys {
+		if err := emit("key", v); err != nil {
+			return err
+		}
+	}
+	for _, v := range r.Identities {
+		if err := emit("identity", v); err != nil {
+			return err
+		}
+	}
+	for _, v := range r.Gists {
+		if err := emit("gist", v); err != nil {
+			return err
+		}
+	}
+	for _, v := range r.Warnings {
+		if err := emit("warning", v); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// CSVSection names a flattenable part of the report.
+type CSVSection string
+
+const (
+	SectionRepos      CSVSection = "repos"
+	SectionCommits    CSVSection = "commits"
+	SectionPRs        CSVSection = "prs"
+	SectionAdvisories CSVSection = "advisories"
+	SectionEmails     CSVSection = "emails"
+	SectionContribs   CSVSection = "contribs"
+	SectionOrgs       CSVSection = "orgs"
+)
+
+// Sections lists every CSV section available.
+func Sections() []CSVSection {
+	return []CSVSection{SectionRepos, SectionCommits, SectionPRs, SectionAdvisories, SectionEmails, SectionContribs, SectionOrgs}
+}
+
+// CSV writes one section as comma separated values. CSV is deliberately per
+// section: a report is not a single flat table and pretending otherwise loses
+// data.
+func CSV(w io.Writer, r *model.Report, section CSVSection) error {
+	cw := csv.NewWriter(w)
+	defer cw.Flush()
+
+	switch section {
+	case SectionRepos:
+		if err := cw.Write([]string{"full_name", "relation", "fork", "archived", "stars", "forks", "language", "license", "created_at", "pushed_at", "confidence"}); err != nil {
+			return err
+		}
+		for _, v := range r.Repos {
+			if err := cw.Write([]string{v.FullName, v.Relation, b(v.Fork), b(v.Archived), itoa(v.Stars), itoa(v.Forks), v.Language, v.License, d(v.CreatedAt), d(v.PushedAt), string(v.Prov.Confidence)}); err != nil {
+				return err
+			}
+		}
+	case SectionCommits:
+		if err := cw.Write([]string{"sha", "repo", "authored_at", "author_name", "author_email", "gpg_verified", "co_authors", "subject"}); err != nil {
+			return err
+		}
+		for _, v := range r.Commits {
+			if err := cw.Write([]string{v.SHA, v.Repo, d(v.AuthoredAt), v.AuthorName, v.AuthorEmail, b(v.Verified), strconv.Itoa(len(v.CoAuthors)), subject(v.Message)}); err != nil {
+				return err
+			}
+		}
+	case SectionPRs:
+		if err := cw.Write([]string{"repo", "number", "state", "merged", "created_at", "title", "url"}); err != nil {
+			return err
+		}
+		for _, v := range r.PRs {
+			if err := cw.Write([]string{v.Repo, itoa(v.Number), v.State, b(v.Merged), d(v.CreatedAt), v.Title, v.URL}); err != nil {
+				return err
+			}
+		}
+	case SectionAdvisories:
+		if err := cw.Write([]string{"ghsa_id", "cve_id", "severity", "cvss", "repository", "target_role", "published_at", "summary"}); err != nil {
+			return err
+		}
+		for _, v := range r.Advisories {
+			if err := cw.Write([]string{v.GHSAID, v.CVEID, v.Severity, fmt.Sprintf("%.1f", v.CVSSScore), v.Repository, v.TargetRole, d(v.PublishedAt), v.Summary}); err != nil {
+				return err
+			}
+		}
+	case SectionEmails:
+		if err := cw.Write([]string{"address", "count", "github_noreply", "github_user_id", "names", "sources", "first_seen", "last_seen"}); err != nil {
+			return err
+		}
+		for _, v := range r.Emails {
+			kinds := make([]string, 0, len(v.Sources))
+			for _, s := range v.Sources {
+				kinds = append(kinds, s.Kind)
+			}
+			if err := cw.Write([]string{v.Address, itoa(v.Count), b(v.NoReply), strconv.FormatInt(v.UserID, 10), strings.Join(v.Names, "|"), strings.Join(uniq(kinds), "|"), dp(v.FirstAt), dp(v.LastAt)}); err != nil {
+				return err
+			}
+		}
+	case SectionContribs:
+		if err := cw.Write([]string{"year", "commits", "prs", "reviews", "issues", "private_contributions", "saturated"}); err != nil {
+			return err
+		}
+		for _, v := range r.Contribs {
+			if err := cw.Write([]string{itoa(v.Year), itoa(v.Commits), itoa(v.PRs), itoa(v.Reviews), itoa(v.Issues), itoa(v.PrivateCount), b(v.Saturated)}); err != nil {
+				return err
+			}
+		}
+	case SectionOrgs:
+		if err := cw.Write([]string{"login", "name", "membership", "repo_count", "confidence", "note"}); err != nil {
+			return err
+		}
+		for _, v := range r.Orgs {
+			if err := cw.Write([]string{v.Login, v.Name, v.Membership, itoa(v.RepoCount), string(v.Prov.Confidence), v.Prov.Note}); err != nil {
+				return err
+			}
+		}
+	default:
+		return fmt.Errorf("export: unknown csv section %q", section)
+	}
+	return cw.Error()
+}
+
+// Markdown renders a human readable report. Inferred records are marked
+// inline, because the whole point is that a guess must never read like a fact.
+func Markdown(w io.Writer, r *model.Report) error {
+	p := func(format string, args ...any) { fmt.Fprintf(w, format+"\n", args...) }
+
+	p("# git-o-sint report: %s", r.Target)
+	p("")
+	p("Scanned %s, finished in %s.", r.StartedAt.Format(time.RFC3339), r.FinishedAt.Sub(r.StartedAt).Round(time.Second))
+	p("")
+
+	if pr := r.Profile; pr != nil {
+		p("## Profile")
+		p("")
+		p("| Field | Value |")
+		p("|---|---|")
+		row := func(k, v string) {
+			if strings.TrimSpace(v) != "" {
+				p("| %s | %s |", k, escape(v))
+			}
+		}
+		row("Login", pr.Login)
+		row("Account ID", strconv.FormatInt(pr.ID, 10))
+		row("Name", pr.Name)
+		row("Company", pr.Company)
+		row("Location", pr.Location)
+		row("Blog", pr.Blog)
+		row("Public email", pr.Email)
+		row("Bio", pr.Bio)
+		row("Joined", d(pr.CreatedAt))
+		row("Followers", itoa(pr.Followers))
+		p("")
+	}
+
+	if len(r.Stats) > 0 {
+		p("## Summary")
+		p("")
+		p("| Metric | Value | Note |")
+		p("|---|---:|---|")
+		for _, s := range r.Stats {
+			p("| %s | %d | %s |", escape(s.Label), s.Value, escape(s.Note))
+		}
+		p("")
+	}
+
+	if len(r.Advisories) > 0 {
+		p("## Security advisories credited")
+		p("")
+		p("| GHSA | CVE | Severity | Repository | Role |")
+		p("|---|---|---|---|---|")
+		for _, a := range r.Advisories {
+			p("| [%s](%s) | %s | %s | %s | %s |", a.GHSAID, a.URL, dash(a.CVEID), a.Severity, dash(trimRepo(a.Repository)), dash(a.TargetRole))
+		}
+		p("")
+	}
+
+	if len(r.Orgs) > 0 {
+		p("## Organizations")
+		p("")
+		p("| Org | Membership | Repos | Confidence |")
+		p("|---|---|---:|---|")
+		for _, o := range r.Orgs {
+			mark := string(o.Prov.Confidence)
+			if o.Prov.Confidence == model.Inferred {
+				mark = "**inferred**"
+			}
+			p("| %s | %s | %d | %s |", o.Login, o.Membership, o.RepoCount, mark)
+		}
+		p("")
+		p("Inferred membership means the target commits into that organization without publicly listing it. Treat it as a lead, not a fact.")
+		p("")
+	}
+
+	if len(r.Emails) > 0 {
+		p("## Email addresses")
+		p("")
+		p("| Address | Sightings | Sources | First seen | Last seen |")
+		p("|---|---:|---|---|---|")
+		for _, e := range r.Emails {
+			kinds := make([]string, 0, len(e.Sources))
+			for _, s := range e.Sources {
+				kinds = append(kinds, s.Kind)
+			}
+			p("| `%s` | %d | %s | %s | %s |", e.Address, e.Count, strings.Join(uniq(kinds), ", "), dp(e.FirstAt), dp(e.LastAt))
+		}
+		p("")
+	}
+
+	if len(r.Identities) > 0 {
+		p("## Candidate alternate accounts")
+		p("")
+		p("| Login | Pivot | Via | Confidence |")
+		p("|---|---|---|---|")
+		for _, i := range r.Identities {
+			p("| %s | %s | %s | %s |", i.Login, i.Pivot, escape(i.Via), string(i.Prov.Confidence))
+		}
+		p("")
+	}
+
+	if len(r.Contribs) > 0 {
+		p("## Contributions by year")
+		p("")
+		p("| Year | Commits | PRs | Reviews | Private (count only) |")
+		p("|---:|---:|---:|---:|---:|")
+		total := 0
+		for _, c := range r.Contribs {
+			p("| %d | %d | %d | %d | %d |", c.Year, c.Commits, c.PRs, c.Reviews, c.PrivateCount)
+			total += c.PrivateCount
+		}
+		p("")
+		if total > 0 {
+			p("%d private contributions are visible as a count only. GitHub never exposes which repositories they belong to.", total)
+			p("")
+		}
+	}
+
+	if len(r.Repos) > 0 {
+		p("## Repositories (top 40 by stars)")
+		p("")
+		p("| Repository | Relation | Stars | Language | Last push |")
+		p("|---|---|---:|---|---|")
+		rs := append([]model.Repo(nil), r.Repos...)
+		sort.Slice(rs, func(i, j int) bool { return rs[i].Stars > rs[j].Stars })
+		for i, v := range rs {
+			if i >= 40 {
+				p("")
+				p("%d more repositories omitted from this table. Use the JSON or CSV export for the full list.", len(rs)-40)
+				break
+			}
+			p("| %s | %s | %d | %s | %s |", v.FullName, v.Relation, v.Stars, dash(v.Language), d(v.PushedAt))
+		}
+		p("")
+	}
+
+	if len(r.Warnings) > 0 {
+		p("## Warnings")
+		p("")
+		p("These are the places the scan was incomplete. An empty section above may be a limit, not an absence.")
+		p("")
+		for _, w := range r.Warnings {
+			p("- `%s`: %s", w.Collector, escape(w.Message))
+		}
+		p("")
+	}
+
+	p("---")
+	p("")
+	p("Generated by git-o-sint. Public data only. Keep use authorized.")
+	return nil
+}
+
+func b(v bool) string   { return strconv.FormatBool(v) }
+func itoa(v int) string { return strconv.Itoa(v) }
+
+func d(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format("2006-01-02")
+}
+
+func dp(t *time.Time) string {
+	if t == nil {
+		return ""
+	}
+	return d(*t)
+}
+
+func dash(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return "-"
+	}
+	return s
+}
+
+func trimRepo(u string) string {
+	return strings.TrimPrefix(strings.TrimPrefix(u, "https://github.com/"), "http://github.com/")
+}
+
+func subject(msg string) string {
+	if i := strings.IndexByte(msg, '\n'); i >= 0 {
+		msg = msg[:i]
+	}
+	return strings.TrimSpace(msg)
+}
+
+func escape(s string) string {
+	s = strings.ReplaceAll(s, "|", "\\|")
+	return strings.ReplaceAll(s, "\n", " ")
+}
+
+func uniq(xs []string) []string {
+	seen := make(map[string]struct{}, len(xs))
+	out := make([]string, 0, len(xs))
+	for _, x := range xs {
+		if _, ok := seen[x]; ok {
+			continue
+		}
+		seen[x] = struct{}{}
+		out = append(out, x)
+	}
+	return out
+}

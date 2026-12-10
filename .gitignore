@@ -5,17 +5,19 @@
 *.pem
 secrets.*
 
-# Python
-__pycache__/
-*.py[cod]
-.venv/
-venv/
-*.egg-info/
+# Build output
+/gosint
+/dist/
+*.test
 
-# Node
-node_modules/
-dist/
-build/
+# Scan output
+gosint-*.json
+gosint-*.md
+gosint-*.ndjson
+gosint-*.csv
+
+# Go
+vendor/
 
 # OS / editor
 .DS_Store

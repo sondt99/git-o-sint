@@ -1,0 +1,288 @@
+package collect
+
+import (
+	"context"
+	"fmt"
+	"net/url"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/sondt99/git-o-sint/internal/dedupe"
+	"github.com/sondt99/git-o-sint/internal/ghclient"
+	"github.com/sondt99/git-o-sint/internal/model"
+)
+
+// Commits pulls per repository commit detail for the target.
+//
+// This is where the fork trap lives. search/commits?q=author:X reported 410364
+// hits on 2026-12-11 for a target whose real authored commit count is in the
+// low thousands, because every fork of a repository re-counts every commit it
+// inherited. The raw number is not a commit count, it is a sighting count, and
+// reporting it as a commit count makes the whole tool worthless.
+//
+// So every commit this collector sees goes through dedupe.CommitSet, which
+// keys on SHA and tracks repository sightings separately. Both numbers are
+// published, labelled so they can never be read as the same thing.
+type Commits struct{}
+
+// Name implements Collector.
+func (Commits) Name() string { return "commits" }
+
+const (
+	commitSource = "rest:/repos/{full}/commits?author={login}"
+
+	// commitWorkers bounds concurrency against the core bucket (5000/hour).
+	commitWorkers = 6
+
+	// commitPageSize is the REST maximum and what ghclient.Paginate requests.
+	commitPageSize = 100
+)
+
+// commitTarget is one repository queued for a commit walk.
+type commitTarget struct {
+	full    string
+	commits int
+	isFork  bool
+}
+
+// commitJSON is the REST commit payload.
+//
+// author (top level) is the LINKED GitHub account and is nullable: a commit
+// whose email never matched an account has commit.author.email but no login.
+// commit.author is the git trailer, which is attacker controllable, so the two
+// must stay separate fields in the report.
+type commitJSON struct {
+	SHA     string `json:"sha"`
+	HTMLURL string `json:"html_url"`
+	Commit  struct {
+		Message string `json:"message"`
+		Author  struct {
+			Name  string    `json:"name"`
+			Email string    `json:"email"`
+			Date  time.Time `json:"date"`
+		} `json:"author"`
+		Committer struct {
+			Date time.Time `json:"date"`
+		} `json:"committer"`
+		Verification struct {
+			Verified bool `json:"verified"`
+		} `json:"verification"`
+	} `json:"commit"`
+	Author *struct {
+		Login string `json:"login"`
+	} `json:"author"`
+}
+
+// Collect implements Collector.
+func (c Commits) Collect(ctx context.Context, t *Task) error {
+	if !t.Opts.Deep {
+		// An empty commits section must never read as "this person wrote no
+		// code", so the skip is recorded as loudly as a failure would be.
+		t.Warn(c.Name(), "skipped: per repository commit detail runs only with Deep enabled, so commits, co-authors and the fork reach figures are absent")
+		return nil
+	}
+
+	forks := commitForkFlags(t)
+	targets, dropped := commitWorkList(t, forks)
+	if len(targets) == 0 {
+		t.Warn(c.Name(), "no repositories to walk, no commit detail was collected")
+		return nil
+	}
+	if dropped > 0 {
+		t.Warn(c.Name(), "capped at %d repositories by Options.CommitRepos, %d lower ranked repositories were not walked", len(targets), dropped)
+	}
+
+	jobs := make(chan commitTarget)
+	var (
+		mu  sync.Mutex
+		all []model.Commit
+		wg  sync.WaitGroup
+	)
+	for i := 0; i < commitWorkers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for tgt := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				got, err := c.repoCommits(ctx, t, tgt.full)
+				if err != nil {
+					// 409 on an empty repository, 404 on a renamed one. Neither
+					// is worth losing the other twenty four repositories over.
+					t.Warn(c.Name(), "commits for %s failed: %v", tgt.full, err)
+					continue
+				}
+				if len(got) == 0 {
+					continue
+				}
+				mu.Lock()
+				all = append(all, got...)
+				mu.Unlock()
+			}
+		}()
+	}
+
+	queued := 0
+feed:
+	for _, tgt := range targets {
+		select {
+		case <-ctx.Done():
+			break feed
+		case jobs <- tgt:
+			queued++
+		}
+	}
+	close(jobs)
+	wg.Wait()
+
+	if queued < len(targets) {
+		t.Warn(c.Name(), "cancelled after %d of %d repositories, the commit corpus is partial", queued, len(targets))
+	}
+
+	set := dedupe.NewCommitSet(t.Target)
+	// Seed with whatever another collector already recorded. SetCommits
+	// replaces the slice wholesale, so anything not fed back in here would be
+	// silently destroyed.
+	for _, prev := range t.SnapshotCommits() {
+		set.Add(prev, forks[strings.ToLower(prev.Repo)])
+	}
+	for _, cm := range all {
+		// An unknown repository defaults to not a fork: treating it as a fork
+		// would let a real canonical sighting lose to a later one.
+		set.Add(cm, forks[strings.ToLower(cm.Repo)])
+	}
+
+	t.SetCommits(set.Commits())
+	t.AddStats(
+		model.Stat{
+			Label: "unique authored commits",
+			Value: set.Unique(),
+			Note:  "distinct commit SHAs authored by the target. This is the real number: it is what a human wrote",
+		},
+		model.Stat{
+			Label: "fork reach (sightings)",
+			Value: set.ForkReach(),
+			Note:  "how many repository copies those same commits were seen in. Never conflate this with the commit count: the gap is fork pollution, which is why search/commits reports hundreds of thousands of hits for a target with thousands of commits",
+		},
+	)
+	t.Say(c.Name(), "%d unique commits across %d repositories, %d sightings", set.Unique(), len(targets), set.ForkReach())
+	return ctx.Err()
+}
+
+// repoCommits walks one repository's commits authored by the target.
+func (c Commits) repoCommits(ctx context.Context, t *Task, full string) ([]model.Commit, error) {
+	perRepo := t.Opts.CommitsPerRepo
+	maxPages := 0
+	if perRepo > 0 {
+		maxPages = (perRepo + commitPageSize - 1) / commitPageSize
+	}
+
+	// author= accepts a login and makes GitHub do the author matching, which
+	// is the only filter that does not cost us an extra call per commit.
+	path := fmt.Sprintf("/repos/%s/commits?author=%s&per_page=%d", full, url.QueryEscape(t.Target), commitPageSize)
+	raw, err := ghclient.PaginateInto[commitJSON](ctx, t.Client, path, maxPages)
+	if err != nil {
+		return nil, err
+	}
+	if perRepo > 0 && len(raw) > perRepo {
+		t.Warn(c.Name(), "%s returned at least %d commits, truncated to the Options.CommitsPerRepo cap of %d: older commits were not examined", full, len(raw), perRepo)
+		raw = raw[:perRepo]
+	}
+
+	out := make([]model.Commit, 0, len(raw))
+	for _, r := range raw {
+		if r.SHA == "" {
+			continue
+		}
+		cm := model.Commit{
+			SHA:         r.SHA,
+			Repo:        full,
+			Message:     r.Commit.Message,
+			AuthorName:  r.Commit.Author.Name,
+			AuthorEmail: r.Commit.Author.Email,
+			AuthoredAt:  r.Commit.Author.Date,
+			CommittedAt: r.Commit.Committer.Date,
+			Verified:    r.Commit.Verification.Verified,
+			// Co-author trailers have no global index at all. They are only
+			// ever visible on a commit body we already hold, so this is the
+			// single chance to harvest them.
+			CoAuthors: dedupe.CoAuthors(r.Commit.Message),
+			URL:       r.HTMLURL,
+			Prov: Prov(commitSource, model.Verified,
+				fmt.Sprintf("listed by %s with author=%s; author_name and author_email are git trailers the committer chose, author_login is the account GitHub linked", full, t.Target)),
+		}
+		if r.Author != nil {
+			cm.AuthorLogin = r.Author.Login
+		}
+		out = append(out, cm)
+	}
+	return out, nil
+}
+
+// commitForkFlags indexes the fork status of every repository we inventoried,
+// keyed lowercase. dedupe.CommitSet needs this to tell a canonical sighting
+// from a fork echo.
+func commitForkFlags(t *Task) map[string]bool {
+	repos := t.SnapshotRepos()
+	out := make(map[string]bool, len(repos))
+	for _, r := range repos {
+		if r.FullName == "" {
+			continue
+		}
+		out[strings.ToLower(r.FullName)] = r.Fork
+	}
+	return out
+}
+
+// commitWorkList ranks repositories by how many commits the contributions
+// walk attributed to them, because that is the best available predictor of
+// where the commit budget pays off. It falls back to the plain repository
+// inventory when the contributions collector produced nothing.
+func commitWorkList(t *Task, forks map[string]bool) ([]commitTarget, int) {
+	totals := make(map[string]int)
+	name := make(map[string]string)
+	for _, rc := range t.SnapshotRepoContribs() {
+		if rc.Repo == "" {
+			continue
+		}
+		key := strings.ToLower(rc.Repo)
+		totals[key] += rc.Commits
+		if _, ok := name[key]; !ok {
+			name[key] = rc.Repo
+		}
+		if rc.IsFork {
+			forks[key] = true
+		}
+	}
+
+	if len(name) == 0 {
+		// No contributions data: fall back to the inventory, best known first.
+		for _, r := range t.SnapshotRepos() {
+			if r.FullName == "" {
+				continue
+			}
+			key := strings.ToLower(r.FullName)
+			name[key] = r.FullName
+			totals[key] = r.Stars
+		}
+	}
+
+	out := make([]commitTarget, 0, len(name))
+	for key, full := range name {
+		out = append(out, commitTarget{full: full, commits: totals[key], isFork: forks[key]})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].commits != out[j].commits {
+			return out[i].commits > out[j].commits
+		}
+		return out[i].full < out[j].full
+	})
+
+	if limit := t.Opts.CommitRepos; limit > 0 && len(out) > limit {
+		return out[:limit], len(out) - limit
+	}
+	return out, 0
+}

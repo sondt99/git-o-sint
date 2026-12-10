@@ -1,0 +1,262 @@
+// Package store is the on disk cache and run history.
+//
+// It exists for three reasons that are not optional in a rate limited tool:
+//
+//  1. ETag revalidation. A 304 response costs zero rate limit quota, so a
+//     warm cache makes repeat scans nearly free.
+//  2. Resume. A scan that stalls on a rate limit can pick up where it stopped
+//     instead of burning the quota again.
+//  3. Diffing. Keeping finished reports lets the user ask what changed since
+//     the last scan of the same target.
+package store
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+// Store wraps the SQLite database.
+type Store struct {
+	db   *sql.DB
+	path string
+}
+
+const schema = `
+CREATE TABLE IF NOT EXISTS http_cache (
+  url         TEXT PRIMARY KEY,
+  etag        TEXT,
+  last_mod    TEXT,
+  status      INTEGER NOT NULL,
+  body        BLOB    NOT NULL,
+  fetched_at  INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS runs (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  target      TEXT    NOT NULL,
+  started_at  INTEGER NOT NULL,
+  finished_at INTEGER,
+  report      BLOB
+);
+CREATE INDEX IF NOT EXISTS runs_target_idx ON runs(target, started_at DESC);
+CREATE TABLE IF NOT EXISTS progress (
+  run_target  TEXT NOT NULL,
+  collector   TEXT NOT NULL,
+  cursor      TEXT NOT NULL,
+  updated_at  INTEGER NOT NULL,
+  PRIMARY KEY (run_target, collector)
+);
+`
+
+// DefaultPath returns the per user cache location.
+func DefaultPath() string {
+	dir, err := os.UserCacheDir()
+	if err != nil || dir == "" {
+		dir = filepath.Join(os.TempDir(), "git-o-sint")
+	} else {
+		dir = filepath.Join(dir, "git-o-sint")
+	}
+	return filepath.Join(dir, "cache.db")
+}
+
+// Open creates or opens the store at path. An empty path uses DefaultPath.
+func Open(path string) (*Store, error) {
+	if path == "" {
+		path = DefaultPath()
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, fmt.Errorf("store: create dir: %w", err)
+	}
+	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)")
+	if err != nil {
+		return nil, fmt.Errorf("store: open: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(schema); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("store: schema: %w", err)
+	}
+	return &Store{db: db, path: path}, nil
+}
+
+// Path reports where the database lives, for display.
+func (s *Store) Path() string { return s.path }
+
+// Close releases the database handle.
+func (s *Store) Close() error { return s.db.Close() }
+
+// CacheEntry is one previously fetched response.
+type CacheEntry struct {
+	URL       string
+	ETag      string
+	LastMod   string
+	Status    int
+	Body      []byte
+	FetchedAt time.Time
+}
+
+// ErrMiss is returned when a URL has never been fetched.
+var ErrMiss = errors.New("store: cache miss")
+
+// GetCache looks up a previous response for url.
+func (s *Store) GetCache(url string) (*CacheEntry, error) {
+	row := s.db.QueryRow(`SELECT url, etag, last_mod, status, body, fetched_at FROM http_cache WHERE url = ?`, url)
+	var e CacheEntry
+	var ts int64
+	var etag, lastMod sql.NullString
+	if err := row.Scan(&e.URL, &etag, &lastMod, &e.Status, &e.Body, &ts); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrMiss
+		}
+		return nil, err
+	}
+	e.ETag = etag.String
+	e.LastMod = lastMod.String
+	e.FetchedAt = time.Unix(ts, 0)
+	return &e, nil
+}
+
+// PutCache stores or replaces a response.
+func (s *Store) PutCache(e *CacheEntry) error {
+	_, err := s.db.Exec(
+		`INSERT INTO http_cache (url, etag, last_mod, status, body, fetched_at)
+		 VALUES (?,?,?,?,?,?)
+		 ON CONFLICT(url) DO UPDATE SET etag=excluded.etag, last_mod=excluded.last_mod,
+		   status=excluded.status, body=excluded.body, fetched_at=excluded.fetched_at`,
+		e.URL, e.ETag, e.LastMod, e.Status, e.Body, time.Now().Unix())
+	return err
+}
+
+// TouchCache refreshes the fetch time after a 304, keeping the stored body.
+func (s *Store) TouchCache(url string) error {
+	_, err := s.db.Exec(`UPDATE http_cache SET fetched_at = ? WHERE url = ?`, time.Now().Unix(), url)
+	return err
+}
+
+// PurgeCache drops cached responses older than maxAge. Zero age drops all.
+func (s *Store) PurgeCache(maxAge time.Duration) (int64, error) {
+	var res sql.Result
+	var err error
+	if maxAge <= 0 {
+		res, err = s.db.Exec(`DELETE FROM http_cache`)
+	} else {
+		res, err = s.db.Exec(`DELETE FROM http_cache WHERE fetched_at < ?`, time.Now().Add(-maxAge).Unix())
+	}
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// StartRun records the beginning of a scan and returns its id.
+func (s *Store) StartRun(target string) (int64, error) {
+	res, err := s.db.Exec(`INSERT INTO runs (target, started_at) VALUES (?,?)`, target, time.Now().Unix())
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+// FinishRun stores the completed report against a run id.
+func (s *Store) FinishRun(id int64, report any) error {
+	blob, err := json.Marshal(report)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`UPDATE runs SET finished_at = ?, report = ? WHERE id = ?`, time.Now().Unix(), blob, id)
+	return err
+}
+
+// RunInfo summarises a stored run.
+type RunInfo struct {
+	ID         int64     `json:"id"`
+	Target     string    `json:"target"`
+	StartedAt  time.Time `json:"started_at"`
+	FinishedAt time.Time `json:"finished_at"`
+	Complete   bool      `json:"complete"`
+}
+
+// ListRuns returns recent runs, newest first. An empty target lists all.
+func (s *Store) ListRuns(target string, limit int) ([]RunInfo, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	var rows *sql.Rows
+	var err error
+	if target == "" {
+		rows, err = s.db.Query(`SELECT id, target, started_at, COALESCE(finished_at,0) FROM runs ORDER BY started_at DESC LIMIT ?`, limit)
+	} else {
+		rows, err = s.db.Query(`SELECT id, target, started_at, COALESCE(finished_at,0) FROM runs WHERE target = ? ORDER BY started_at DESC LIMIT ?`, target, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []RunInfo
+	for rows.Next() {
+		var r RunInfo
+		var st, fin int64
+		if err := rows.Scan(&r.ID, &r.Target, &st, &fin); err != nil {
+			return nil, err
+		}
+		r.StartedAt = time.Unix(st, 0)
+		if fin > 0 {
+			r.FinishedAt = time.Unix(fin, 0)
+			r.Complete = true
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// LoadRun returns the raw stored report JSON for a run id.
+func (s *Store) LoadRun(id int64) ([]byte, error) {
+	var blob []byte
+	err := s.db.QueryRow(`SELECT report FROM runs WHERE id = ?`, id).Scan(&blob)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("store: run %d not found", id)
+	}
+	return blob, err
+}
+
+// LatestRun returns the most recent completed report for a target.
+func (s *Store) LatestRun(target string) ([]byte, error) {
+	var blob []byte
+	err := s.db.QueryRow(
+		`SELECT report FROM runs WHERE target = ? AND report IS NOT NULL ORDER BY started_at DESC LIMIT 1`, target).Scan(&blob)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("store: no completed run for %q", target)
+	}
+	return blob, err
+}
+
+// SaveProgress persists a collector cursor so a stalled scan can resume.
+func (s *Store) SaveProgress(target, collector, cursor string) error {
+	_, err := s.db.Exec(
+		`INSERT INTO progress (run_target, collector, cursor, updated_at) VALUES (?,?,?,?)
+		 ON CONFLICT(run_target, collector) DO UPDATE SET cursor=excluded.cursor, updated_at=excluded.updated_at`,
+		target, collector, cursor, time.Now().Unix())
+	return err
+}
+
+// LoadProgress reads a collector cursor, returning "" when absent.
+func (s *Store) LoadProgress(target, collector string) (string, error) {
+	var cursor string
+	err := s.db.QueryRow(`SELECT cursor FROM progress WHERE run_target = ? AND collector = ?`, target, collector).Scan(&cursor)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return cursor, err
+}
+
+// ClearProgress removes resume state for a target.
+func (s *Store) ClearProgress(target string) error {
+	_, err := s.db.Exec(`DELETE FROM progress WHERE run_target = ?`, target)
+	return err
+}

@@ -1,0 +1,451 @@
+// Command gosint collects everything publicly reachable about a GitHub
+// account and renders it as a report, a terminal UI, or a local web page.
+//
+// No AI is involved anywhere. Every record comes from a deterministic probe
+// against a documented or measured GitHub surface.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/sondt99/git-o-sint/internal/collect"
+	"github.com/sondt99/git-o-sint/internal/export"
+	"github.com/sondt99/git-o-sint/internal/ghclient"
+	"github.com/sondt99/git-o-sint/internal/model"
+	"github.com/sondt99/git-o-sint/internal/scan"
+	"github.com/sondt99/git-o-sint/internal/store"
+	"github.com/sondt99/git-o-sint/tui"
+	"github.com/sondt99/git-o-sint/web"
+)
+
+// version is overridden at build time with -ldflags "-X main.version=...".
+var version = "0.1.0-dev"
+
+func main() {
+	if err := run(); err != nil {
+		if errors.Is(err, context.Canceled) {
+			fmt.Fprintln(os.Stderr, "cancelled")
+			os.Exit(130)
+		}
+		fmt.Fprintln(os.Stderr, "error: "+err.Error())
+		os.Exit(1)
+	}
+}
+
+func usage() {
+	fmt.Fprintf(os.Stderr, `gosint %s - GitHub reconnaissance from a single username
+
+USAGE
+  gosint <command> [flags]
+
+COMMANDS
+  scan <user>     Run the collectors and print a report
+  tui [user]      Interactive terminal UI
+  serve [user]    Serve the report as a local web page
+  runs [user]     List previous runs held in the cache
+  show <run-id>   Re-render a stored run
+  cache purge     Drop cached HTTP responses
+  version         Print the version
+
+COLLECTORS
+  %s
+
+AUTH
+  A token is required. Unauthenticated GitHub is 60 calls per hour, which
+  cannot finish a scan. gosint reads GITHUB_TOKEN, GH_TOKEN or GITOSINT_TOKEN,
+  and falls back to "gh auth token".
+
+Run "gosint <command> -h" for the flags of one command.
+`, version, strings.Join(scan.Names(), ", "))
+}
+
+func run() error {
+	if len(os.Args) < 2 {
+		usage()
+		return errors.New("no command given")
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	switch os.Args[1] {
+	case "scan":
+		return cmdScan(ctx, os.Args[2:])
+	case "tui":
+		return cmdTUI(ctx, os.Args[2:])
+	case "serve":
+		return cmdServe(ctx, os.Args[2:])
+	case "runs":
+		return cmdRuns(os.Args[2:])
+	case "show":
+		return cmdShow(os.Args[2:])
+	case "cache":
+		return cmdCache(os.Args[2:])
+	case "version", "-v", "--version":
+		fmt.Println("gosint " + version)
+		return nil
+	case "help", "-h", "--help":
+		usage()
+		return nil
+	default:
+		usage()
+		return fmt.Errorf("unknown command %q", os.Args[1])
+	}
+}
+
+// commonFlags holds everything that configures a scan.
+type commonFlags struct {
+	fs *flag.FlagSet
+
+	token     string
+	cachePath string
+	noCache   bool
+	verbose   bool
+
+	deep           bool
+	languages      bool
+	forks          bool
+	noPivot        bool
+	noOrgRepos     bool
+	maxRepos       int
+	commitRepos    int
+	commitsPerRepo int
+	sinceYear      int
+	only           string
+	skip           string
+	timeout        time.Duration
+}
+
+func newCommonFlags(name string) *commonFlags {
+	c := &commonFlags{fs: flag.NewFlagSet(name, flag.ContinueOnError)}
+	c.fs.StringVar(&c.token, "token", "", "GitHub token (default: GITHUB_TOKEN, GH_TOKEN, or gh auth token)")
+	c.fs.StringVar(&c.cachePath, "cache", "", "cache database path (default: user cache dir)")
+	c.fs.BoolVar(&c.noCache, "no-cache", false, "ignore the cache and refetch everything")
+	c.fs.BoolVar(&c.verbose, "verbose", false, "log every API call to stderr")
+
+	c.fs.BoolVar(&c.deep, "deep", true, "run the expensive collectors (per repo commits, PR slicing)")
+	c.fs.BoolVar(&c.languages, "languages", false, "fetch the language breakdown (one extra core call per repo)")
+	c.fs.BoolVar(&c.forks, "forks", false, "keep third party forks in the repository inventory")
+	c.fs.BoolVar(&c.noPivot, "no-pivot", false, "skip identity pivots (they spend the scarce search bucket)")
+	c.fs.BoolVar(&c.noOrgRepos, "no-org-repos", false, "do not enumerate every repository of each organization")
+	c.fs.IntVar(&c.maxRepos, "max-repos", 0, "cap owned repositories collected (0 means no cap)")
+	c.fs.IntVar(&c.commitRepos, "commit-repos", 25, "how many repositories get per commit detail")
+	c.fs.IntVar(&c.commitsPerRepo, "commits-per-repo", 300, "cap commits fetched per repository")
+	c.fs.IntVar(&c.sinceYear, "since", 0, "earliest year to walk contributions (0 means account creation)")
+	c.fs.StringVar(&c.only, "only", "", "comma separated collectors to run exclusively")
+	c.fs.StringVar(&c.skip, "skip", "", "comma separated collectors to skip")
+	c.fs.DurationVar(&c.timeout, "timeout", 30*time.Minute, "overall deadline for the scan")
+	return c
+}
+
+func (c *commonFlags) scanOptions() scan.Options {
+	o := scan.DefaultOptions()
+	o.Collect = collect.Options{
+		MaxRepos:       c.maxRepos,
+		FetchLanguages: c.languages,
+		CommitRepos:    c.commitRepos,
+		CommitsPerRepo: c.commitsPerRepo,
+		IncludeForks:   c.forks,
+		SinceYear:      c.sinceYear,
+		OrgRepos:       !c.noOrgRepos,
+		Pivot:          !c.noPivot,
+		Deep:           c.deep,
+	}
+	o.Only = splitList(c.only)
+	o.Skip = splitList(c.skip)
+	return o
+}
+
+func splitList(s string) []string {
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	parts := strings.Split(s, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// build wires a client and a store from the flags.
+func (c *commonFlags) build() (*ghclient.Client, *store.Store, error) {
+	var st *store.Store
+	if !c.noCache {
+		s, err := store.Open(c.cachePath)
+		if err != nil {
+			return nil, nil, err
+		}
+		st = s
+	}
+	opts := []ghclient.Option{ghclient.WithVerbose(c.verbose)}
+	if c.token != "" {
+		opts = append(opts, ghclient.WithToken(c.token))
+	}
+	if st != nil {
+		opts = append(opts, ghclient.WithStore(st))
+	}
+	client := ghclient.New(opts...)
+	if client.Token == "" {
+		if st != nil {
+			st.Close()
+		}
+		return nil, nil, errors.New("no GitHub token found. Set GITHUB_TOKEN or run `gh auth login`")
+	}
+	return client, st, nil
+}
+
+func cmdScan(ctx context.Context, args []string) error {
+	c := newCommonFlags("scan")
+	format := c.fs.String("format", "md", "output format: md, json, ndjson, csv")
+	section := c.fs.String("section", "repos", "csv section: "+joinSections())
+	outPath := c.fs.String("out", "", "write to this file instead of stdout")
+	quiet := c.fs.Bool("quiet", false, "suppress progress output on stderr")
+	pos, err := parsePositional(c.fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) < 1 {
+		c.fs.Usage()
+		return errors.New("scan needs a username")
+	}
+	target := pos[0]
+
+	client, st, err := c.build()
+	if err != nil {
+		return err
+	}
+	if st != nil {
+		defer st.Close()
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+
+	runner := &scan.Runner{Client: client, Store: st}
+	if !*quiet {
+		runner.OnEvent = func(e scan.Event) {
+			if e.Err != nil {
+				fmt.Fprintf(os.Stderr, "  [%d/%d] %-11s %s\n", e.Done, e.Total, e.Collector, e.Message)
+				return
+			}
+			if e.Total > 0 {
+				fmt.Fprintf(os.Stderr, "  [%d/%d] %-11s %s\n", e.Done, e.Total, e.Collector, e.Message)
+			} else {
+				fmt.Fprintf(os.Stderr, "          %-11s %s\n", e.Collector, e.Message)
+			}
+		}
+		fmt.Fprintf(os.Stderr, "gosint %s scanning %q\n", version, target)
+	}
+
+	report, err := runner.Run(ctx, target, c.scanOptions())
+	if err != nil {
+		return err
+	}
+	if !*quiet {
+		printRateFooter(client)
+	}
+	return writeReport(&report, *format, *section, *outPath)
+}
+
+func writeReport(r *model.Report, format, section, outPath string) error {
+	out := os.Stdout
+	if outPath != "" {
+		f, err := os.Create(outPath)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		out = f
+	}
+	switch strings.ToLower(format) {
+	case "md", "markdown":
+		return export.Markdown(out, r)
+	case "json":
+		return export.JSON(out, r)
+	case "ndjson", "jsonl":
+		return export.NDJSON(out, r)
+	case "csv":
+		return export.CSV(out, r, export.CSVSection(section))
+	default:
+		return fmt.Errorf("unknown format %q", format)
+	}
+}
+
+func joinSections() string {
+	all := export.Sections()
+	out := make([]string, 0, len(all))
+	for _, s := range all {
+		out = append(out, string(s))
+	}
+	return strings.Join(out, ", ")
+}
+
+func printRateFooter(c *ghclient.Client) {
+	parts := make([]string, 0, 5)
+	for _, s := range c.RateSnapshot() {
+		parts = append(parts, fmt.Sprintf("%s %d/%d", s.Bucket, s.Remaining, s.Limit))
+	}
+	fmt.Fprintf(os.Stderr, "\nquota left: %s\n\n", strings.Join(parts, "  "))
+}
+
+func cmdTUI(ctx context.Context, args []string) error {
+	c := newCommonFlags("tui")
+	pos, err := parsePositional(c.fs, args)
+	if err != nil {
+		return err
+	}
+	client, st, err := c.build()
+	if err != nil {
+		return err
+	}
+	if st != nil {
+		defer st.Close()
+	}
+	target := ""
+	if len(pos) > 0 {
+		target = pos[0]
+	}
+	return tui.Run(ctx, tui.Config{
+		Client:  client,
+		Store:   st,
+		Target:  target,
+		Options: c.scanOptions(),
+		Version: version,
+	})
+}
+
+func cmdServe(ctx context.Context, args []string) error {
+	c := newCommonFlags("serve")
+	addr := c.fs.String("addr", "127.0.0.1:7788", "listen address")
+	open := c.fs.Bool("open", false, "print the URL prominently on start")
+	pos, err := parsePositional(c.fs, args)
+	if err != nil {
+		return err
+	}
+	client, st, err := c.build()
+	if err != nil {
+		return err
+	}
+	if st != nil {
+		defer st.Close()
+	}
+	target := ""
+	if len(pos) > 0 {
+		target = pos[0]
+	}
+	return web.Serve(ctx, web.Config{
+		Addr:          *addr,
+		Client:        client,
+		Store:         st,
+		InitialTarget: target,
+		Options:       c.scanOptions(),
+		Version:       version,
+		Announce:      *open,
+	})
+}
+
+func cmdRuns(args []string) error {
+	fs := flag.NewFlagSet("runs", flag.ContinueOnError)
+	cachePath := fs.String("cache", "", "cache database path")
+	limit := fs.Int("limit", 20, "how many runs to list")
+	pos, err := parsePositional(fs, args)
+	if err != nil {
+		return err
+	}
+	st, err := store.Open(*cachePath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	target := ""
+	if len(pos) > 0 {
+		target = pos[0]
+	}
+	runs, err := st.ListRuns(target, *limit)
+	if err != nil {
+		return err
+	}
+	if len(runs) == 0 {
+		fmt.Println("no runs stored yet at " + st.Path())
+		return nil
+	}
+	fmt.Printf("%-6s %-24s %-20s %s\n", "ID", "TARGET", "STARTED", "STATE")
+	for _, r := range runs {
+		state := "incomplete"
+		if r.Complete {
+			state = "complete"
+		}
+		fmt.Printf("%-6d %-24s %-20s %s\n", r.ID, r.Target, r.StartedAt.Format("2006-01-02 15:04:05"), state)
+	}
+	return nil
+}
+
+func cmdShow(args []string) error {
+	fs := flag.NewFlagSet("show", flag.ContinueOnError)
+	cachePath := fs.String("cache", "", "cache database path")
+	format := fs.String("format", "md", "output format: md, json, ndjson, csv")
+	section := fs.String("section", "repos", "csv section: "+joinSections())
+	outPath := fs.String("out", "", "write to this file instead of stdout")
+	pos, err := parsePositional(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) < 1 {
+		return errors.New("show needs a run id, or a username to show its latest run")
+	}
+	st, err := store.Open(*cachePath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	var blob []byte
+	arg := pos[0]
+	if id, convErr := parseInt64(arg); convErr == nil {
+		blob, err = st.LoadRun(id)
+	} else {
+		blob, err = st.LatestRun(arg)
+	}
+	if err != nil {
+		return err
+	}
+	var report model.Report
+	if err := unmarshalReport(blob, &report); err != nil {
+		return err
+	}
+	return writeReport(&report, *format, *section, *outPath)
+}
+
+func cmdCache(args []string) error {
+	fs := flag.NewFlagSet("cache", flag.ContinueOnError)
+	cachePath := fs.String("cache", "", "cache database path")
+	olderThan := fs.Duration("older-than", 0, "only purge entries older than this (0 purges everything)")
+	pos, err := parsePositional(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) < 1 || pos[0] != "purge" {
+		return errors.New("usage: gosint cache purge [-older-than 24h]")
+	}
+	st, err := store.Open(*cachePath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	n, err := st.PurgeCache(*olderThan)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("purged %d cached responses from %s\n", n, st.Path())
+	return nil
+}

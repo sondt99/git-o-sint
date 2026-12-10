@@ -1,0 +1,59 @@
+name: Feature or UX change
+description: An improvement to the CLI, TUI, Web UI, export formats or ergonomics.
+title: "feat: "
+labels: ["type:feature", "needs:triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For a new **data source**, use the collector template instead. This one is for everything that
+        happens after the data is already in hand.
+
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Surface
+      options:
+        - CLI flags and output
+        - TUI
+        - Web UI
+        - Export formats (JSON, NDJSON, CSV, Markdown)
+        - Cache, resume and run diffing
+        - Packaging and distribution
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: Describe the friction you hit, not the solution you already picked. What were you trying to learn about a target when the tool got in the way?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+      description: Sketch it. For CLI changes show the invocation; for UI changes an ASCII layout is enough.
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What you tried instead
+      description: Including "piped the JSON through jq" or "gave up". This tells us whether the gap is real or just undiscovered.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: constraints
+    attributes:
+      label: Constraints
+      options:
+        - label: This does not require a new runtime dependency to be installed by the user.
+          required: false
+        - label: This keeps the engine and the UI separate: no collection logic in a UI layer.
+          required: true

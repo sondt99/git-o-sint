@@ -1,0 +1,66 @@
+name: Wrong or misleading output
+description: The tool reported something that is not true about a target. Highest priority category in this project.
+title: "data: "
+labels: ["type:correctness", "priority:high", "needs:triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        An OSINT tool that confidently reports something false is worse than one that reports nothing.
+        Issues filed here are triaged ahead of features.
+
+        Common real causes, worth checking first:
+        - **Fork pollution**: a commit counted once per fork. Compare `unique authored commits` against `fork reach`.
+        - **Confidence confusion**: an `inferred` record read as fact. Private org membership is always inferred.
+        - **Stale cache**: re-run with `--no-cache`.
+
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What kind of wrongness
+      options:
+        - Inflated count
+        - Record attributed to the wrong person
+        - Record attributed to the wrong repository
+        - Inferred data presented as verified
+        - Data present in GitHub but missing from the report
+        - Stale data served from cache
+    validations:
+      required: true
+
+  - type: input
+    id: target
+    attributes:
+      label: Target username
+      description: Must be a public account so this is reproducible. Do not file against a private or sensitive target.
+      placeholder: "example-user"
+    validations:
+      required: true
+
+  - type: textarea
+    id: reported
+    attributes:
+      label: What the tool reported
+      render: json
+    validations:
+      required: true
+
+  - type: textarea
+    id: truth
+    attributes:
+      label: What is actually true, and how you know
+      description: Link the commit, the PR, the advisory, or paste the API call that proves it.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: confidence
+    attributes:
+      label: Confidence label on the offending record
+      description: Found in the `_prov.confidence` field of the record.
+      options:
+        - verified
+        - inferred
+        - the record had no provenance at all
+    validations:
+      required: true

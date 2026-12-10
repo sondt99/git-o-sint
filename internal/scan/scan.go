@@ -1,0 +1,168 @@
+// Package scan orchestrates one complete reconnaissance run.
+//
+// It owns ordering and failure policy, nothing else. All knowledge of GitHub
+// lives in the collectors, all presentation lives in the UIs.
+package scan
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/sondt99/git-o-sint/internal/collect"
+	"github.com/sondt99/git-o-sint/internal/ghclient"
+	"github.com/sondt99/git-o-sint/internal/model"
+	"github.com/sondt99/git-o-sint/internal/store"
+)
+
+// Event is a progress update emitted while a scan runs.
+type Event struct {
+	Collector string
+	Message   string
+	Done      int
+	Total     int
+	Err       error
+}
+
+// Options wraps collector options with run level concerns.
+type Options struct {
+	Collect collect.Options
+	// Only, when non empty, restricts the run to these collector names.
+	Only []string
+	// Skip removes collectors by name.
+	Skip []string
+	// Persist writes the finished report into the store's run history.
+	Persist bool
+}
+
+// DefaultOptions returns a balanced run.
+func DefaultOptions() Options {
+	return Options{Collect: collect.DefaultOptions(), Persist: true}
+}
+
+// Runner executes the pipeline.
+type Runner struct {
+	Client *ghclient.Client
+	Store  *store.Store
+	// OnEvent receives progress. It may be nil.
+	OnEvent func(Event)
+}
+
+// Run executes every selected collector against target and returns the report.
+//
+// Failure policy: a collector that errors is recorded as a warning and the run
+// continues. The one exception is the profile collector, because a target that
+// does not exist makes every later collector meaningless.
+func (r *Runner) Run(ctx context.Context, target string, opts Options) (model.Report, error) {
+	target = strings.TrimSpace(strings.TrimPrefix(target, "@"))
+	if target == "" {
+		return model.Report{}, errors.New("scan: empty target")
+	}
+	if r.Client == nil {
+		return model.Report{}, errors.New("scan: nil client")
+	}
+	if r.Client.Token == "" {
+		return model.Report{}, errors.New("scan: no GitHub token found. Set GITHUB_TOKEN or run `gh auth login`. Unauthenticated is 60 calls per hour, which cannot complete a scan")
+	}
+
+	var runID int64
+	if r.Store != nil && opts.Persist {
+		if id, err := r.Store.StartRun(target); err == nil {
+			runID = id
+		}
+	}
+
+	task := collect.NewTask(r.Client, target, opts.Collect)
+	task.Progress = func(c, m string) { r.emit(Event{Collector: c, Message: m}) }
+
+	pipeline := filterPipeline(collect.Pipeline(), opts.Only, opts.Skip)
+	total := len(pipeline)
+
+	for i, c := range pipeline {
+		if err := ctx.Err(); err != nil {
+			task.Warn("runner", "scan cancelled after %d of %d collectors", i, total)
+			break
+		}
+		started := time.Now()
+		r.emit(Event{Collector: c.Name(), Message: "started", Done: i, Total: total})
+
+		err := c.Collect(ctx, task)
+		elapsed := time.Since(started).Round(time.Millisecond)
+
+		switch {
+		case err == nil:
+			r.emit(Event{Collector: c.Name(), Message: fmt.Sprintf("done in %s", elapsed), Done: i + 1, Total: total})
+		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+			task.Warn(c.Name(), "cancelled after %s", elapsed)
+			r.emit(Event{Collector: c.Name(), Message: "cancelled", Done: i + 1, Total: total, Err: err})
+		case c.Name() == "profile" && errors.Is(err, ghclient.ErrNotFound):
+			if runID > 0 {
+				_ = r.Store.FinishRun(runID, task.Finish())
+			}
+			return task.Finish(), fmt.Errorf("scan: user %q not found on GitHub", target)
+		case c.Name() == "profile":
+			if runID > 0 {
+				_ = r.Store.FinishRun(runID, task.Finish())
+			}
+			return task.Finish(), fmt.Errorf("scan: profile collector failed, nothing else can be trusted: %w", err)
+		default:
+			task.Warn(c.Name(), "collector failed: %v", err)
+			r.emit(Event{Collector: c.Name(), Message: "failed: " + err.Error(), Done: i + 1, Total: total, Err: err})
+		}
+
+		// Organizations the target never publicly listed can only be inferred
+		// once contributions are known, so this merge has to happen after the
+		// contribs collector rather than inside the orgs collector.
+		if c.Name() == "contribs" {
+			collect.MergeInferredOrgs(task)
+		}
+	}
+
+	report := task.Finish()
+	if runID > 0 {
+		if err := r.Store.FinishRun(runID, report); err != nil {
+			report.AddWarning("runner", "could not persist run: "+err.Error())
+		}
+	}
+	return report, nil
+}
+
+func (r *Runner) emit(e Event) {
+	if r.OnEvent != nil {
+		r.OnEvent(e)
+	}
+}
+
+func filterPipeline(all []collect.Collector, only, skip []string) []collect.Collector {
+	inSet := func(xs []string, v string) bool {
+		for _, x := range xs {
+			if strings.EqualFold(strings.TrimSpace(x), v) {
+				return true
+			}
+		}
+		return false
+	}
+	out := make([]collect.Collector, 0, len(all))
+	for _, c := range all {
+		if len(only) > 0 && !inSet(only, c.Name()) {
+			continue
+		}
+		if inSet(skip, c.Name()) {
+			continue
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
+// Names lists every collector in pipeline order, for help text and the UIs.
+func Names() []string {
+	all := collect.Pipeline()
+	out := make([]string, 0, len(all))
+	for _, c := range all {
+		out = append(out, c.Name())
+	}
+	return out
+}

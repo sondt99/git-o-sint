@@ -1,0 +1,77 @@
+name: Platform limit or API behaviour change
+description: GitHub changed something, or a documented capability does not actually work. Also use this to record a hard wall.
+title: "platform: "
+labels: ["type:platform", "needs:verification"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This template exists because this project treats GitHub's documentation as a claim, not as evidence.
+
+        Three findings already in the tree came from exactly this: `/advisories?credit=` is silently ignored,
+        GraphQL `SecurityAdvisory` has no credits field at all, and `search/commits` reports 410364 results
+        for a target with a few thousand real commits. Each one would have shipped as a silent bug.
+
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Kind
+      options:
+        - Documented capability does not work
+        - Previously working capability broke
+        - HTML scrape target changed shape
+        - Rate limit or quota changed
+        - Hard wall, recording it so nobody retries it
+        - New capability GitHub now exposes
+    validations:
+      required: true
+
+  - type: input
+    id: endpoint
+    attributes:
+      label: Endpoint or surface
+      placeholder: "GET /advisories?credit={user}"
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: What it is supposed to do
+      description: Quote or link the documentation if there is any.
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: What it actually does, with the call and the output
+      description: Raw evidence. Include the date you ran it; GitHub behaviour drifts.
+      render: shell
+      placeholder: |
+        # 2026-12-11
+        $ gh api '/advisories?per_page=100&credit=example-user' \
+            -q '[.[]|select([.credits[]?.user.login]|index("example-user")|not)]|length'
+        100   # every single row is unrelated, the parameter is ignored
+    validations:
+      required: true
+
+  - type: dropdown
+    id: impact
+    attributes:
+      label: Impact on the tool
+      options:
+        - A collector now returns wrong data silently
+        - A collector now returns nothing
+        - A collector is slower or costs more quota
+        - No impact yet, recording for the future
+    validations:
+      required: true
+
+  - type: textarea
+    id: workaround
+    attributes:
+      label: Known workaround
+      description: If you found one, show it working. If there is none, say so plainly so the issue can be closed as a documented wall.
+    validations:
+      required: false

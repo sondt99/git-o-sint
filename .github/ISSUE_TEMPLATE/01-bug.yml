@@ -1,0 +1,113 @@
+name: Bug report
+description: Something the tool does is wrong, crashes, or contradicts the API.
+title: "bug: "
+labels: ["type:bug", "needs:triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to file this properly.
+
+        Before you start: if the problem is that a piece of data is **missing**, check
+        [docs/FEASIBILITY.md](https://github.com/sondt99/git-o-sint/blob/main/docs/FEASIBILITY.md)
+        first. Private repos, private contribution detail, and login timestamps are blocked by GitHub
+        itself and will be closed as `wontfix: platform-limit`.
+
+  - type: checkboxes
+    id: preflight
+    attributes:
+      label: Pre-flight
+      options:
+        - label: I am on the latest `main` or a tagged release.
+          required: true
+        - label: I checked the feasibility matrix and this is not a known GitHub side limit.
+          required: true
+        - label: I re-ran with `--no-cache` to rule out a stale cached response.
+          required: true
+        - label: I have redacted any token, and any third party personal data, from everything I paste below.
+          required: true
+
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Which surface
+      options:
+        - CLI
+        - TUI
+        - Web UI
+        - Library / internal package
+        - Not sure
+    validations:
+      required: true
+
+  - type: dropdown
+    id: collector
+    attributes:
+      label: Which collector
+      description: Pick the probe that produced the wrong output. The collector name is printed in progress output and in every warning.
+      options:
+        - profile
+        - orgs
+        - repos
+        - contribs
+        - releases
+        - commits
+        - prs
+        - advisories
+        - emails
+        - runner / export
+        - unknown
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction
+      description: The exact command. Use a public target so a maintainer can reproduce it.
+      render: shell
+      placeholder: |
+        gosint scan torvalds --deep --json > out.json
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected, and what you got
+      description: Be concrete. "Wrong commit count" is not actionable; "reported 410364 commits, real value is about 3000" is.
+    validations:
+      required: true
+
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Ground truth from the API
+      description: |
+        The single most useful thing you can attach. Show the raw API saying something different from what the tool
+        reported. This is what separates a tool bug from a GitHub behaviour change.
+      render: shell
+      placeholder: |
+        $ gh api /repos/opencontainers/runc/commits?author=example-user -q 'length'
+        30
+        $ gosint scan example-user --json | jq '[.commits[]|select(.repo=="opencontainers/runc")]|length'
+        0
+    validations:
+      required: false
+
+  - type: textarea
+    id: warnings
+    attributes:
+      label: Warnings block from the run
+      description: Paste the `warnings` array from the JSON output, or the warning pane from the TUI. Collectors degrade loudly on purpose, so this usually names the cause.
+      render: json
+    validations:
+      required: false
+
+  - type: input
+    id: version
+    attributes:
+      label: Version and OS
+      placeholder: "gosint 0.1.0, go1.26.8, linux/amd64"
+    validations:
+      required: true
