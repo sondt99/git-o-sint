@@ -2,7 +2,7 @@
 
 Scope: given one GitHub username, collect everything reachable without AI, and expose it through a TUI and a Web UI.
 
-All findings below were verified empirically against the live GitHub API on 2026-12-11 with a classic token holding `repo, read:org, gist, workflow, write:packages`. Probe subject: `example-user` (account since 2012, 173 owned repos, heavy cross-org contributor, credited in real advisories). Nothing here is quoted from memory.
+All findings below were verified empirically against the live GitHub API on 2026-12-11 with a classic token holding `repo, read:org, gist, workflow, write:packages`. The probe subject was a long standing open source maintainer's account (since 2012, 173 owned repositories, a heavy cross organization contributor, credited on real advisories). It is not named here: the measurements matter, the person does not, and nobody consented to being this document's worked example. Nothing here is quoted from memory.
 
 ## 1. Verdict
 
@@ -10,7 +10,7 @@ About 85 percent of the stated goal is fully achievable with deterministic tooli
 
 What makes this project non-trivial is not fetching data. It is three measured traps that will silently wreck the output if ignored:
 
-1. **Fork pollution.** `search/commits?q=author:example-user` returns **410,364** results. The real number is in the low thousands. The inflation comes from forks: `fork-owner/kernel-fork` is a fork of Linux, so every one of his kernel commits is counted again in every fork of every tree that contains them. A naive tool reports 410k commits and is worthless.
+1. **Fork pollution.** `search/commits?q=author:<login>` returned **410,364** results for the probe account. The real number is in the low thousands. The inflation comes from forks: the account has commits in the Linux kernel, so every one of them is counted again in every fork of every tree that contains them. A naive tool reports 410k commits and is worthless.
 2. **The 1000 result ceiling.** Every Search API query dies at page 1001 with HTTP 422 (`Only the first 1000 search results are available`), verified. With 410k matches you see 0.2 percent of them.
 3. **The events window.** `users/{u}/events/public` is capped at 3 pages of 100, verified (page 4 returns HTTP 422). For an active user that is **about 5 days** of history (probe returned 2026-12-05 to 2026-12-10). Events are a live feed, not an archive.
 
@@ -73,15 +73,15 @@ user(login:$u){ contributionsCollection(from:$from,to:$to){
 }}
 ```
 
-Verified output for `example-user`, window 2024:
+Verified output for the probe account, window 2024:
 
 ```
 totalCommits 604   restricted(private) 652   PRs 104   reviews 169
-example-user/project-one 324 | example-user/project-two 98 | opencontainers/runc 76
-opencontainers/umoci 15 | moby/buildkit 10 | torvalds/linux 7 | moby/moby 7 | ...
+<own-repo-a> 324 | <own-repo-b> 98 | <org-x>/<repo> 76
+<org-x>/<repo-2> 15 | <org-y>/<repo> 10 | torvalds/linux 7 | <org-y>/<repo-2> 7 | ...
 ```
 
-Why this beats the Search API: it returns repos the user does **not** own (`torvalds/linux`, `moby/moby`), it is already deduplicated, it excludes fork noise, it has no 1000 cap, and it costs roughly 1 GraphQL point per year. Full history for an account created in 2012 is about 14 calls. Probe confirmed the 2013 window works and returned 922 commits across 9 repos.
+Why this beats the Search API: it returns repos the user does **not** own (the Linux kernel, for one), it is already deduplicated, it excludes fork noise, it has no 1000 cap, and it costs roughly 1 GraphQL point per year. Full history for an account created in 2012 is about 14 calls. Probe confirmed the 2013 window works and returned 922 commits across 9 repos.
 
 | Data | Source | Status | Notes |
 |---|---|---|---|
@@ -98,12 +98,12 @@ Why this beats the Search API: it returns repos the user does **not** own (`torv
 
 | Channel | Status | Evidence |
 |---|---|---|
-| `commit.author.email` from `GET /repos/{o}/{r}/commits?author={u}` | FULL | verified: `Example Person <user@example.com>` with `verified=true` |
+| `commit.author.email` from `GET /repos/{o}/{r}/commits?author={u}` | FULL | verified: returns the author name and address with `verified=true` |
 | `commit.author.email` inside `search/commits` results | FULL | verified, same address, no extra call |
 | `https://github.com/{o}/{r}/commit/{sha}.patch` | FULL | verified, HTTP only, **costs zero API quota** |
 | GPG key bound emails | FULL | structured, high confidence |
 | Reverse lookup: email to other accounts | FULL | verified `search/users?q=<email> in:email` returned the account |
-| Alias discovery by real name | FULL | verified `search/users?q="Example Person" in:name` returned **2** accounts, `example-user` and `example-user-alt`. This is how you find a target's second identity |
+| Alias discovery by real name | FULL | verified: a search by the profile's real name returned **2** accounts. A name match is a lead, never an identity: the second account may simply be another person with the same name |
 | `noreply@users.noreply.github.com` addresses | FULL | parse the numeric prefix, it is the immutable GitHub user ID, survives username changes |
 
 ### 2.6 Security advisories credited
@@ -121,11 +121,11 @@ Measured results:
 Verified step 2 output, which contains exactly what was asked for including the repo:
 
 ```
-GHSA-9493-h29p-rfm2 | repo=https://github.com/opencontainers/runc | sev=high | cve=CVE-2025-31133
-  credits = ssst0n3:finder, rata:analyst, kolyshkin:remediation_developer,
-            second-user:finder, example-user:remediation_developer
-GHSA-xr7r-f8xq-vfvv | repo=https://github.com/opencontainers/runc | sev=high | cve=CVE-2024-21626
-  credits = third-user:reporter, example-user:reporter, second-user:reporter
+GHSA-xxxx-xxxx-xxxx | repo=https://github.com/<org>/<repo> | sev=high | cve=CVE-2025-NNNNN
+  credits = <a>:finder, <b>:analyst, <c>:remediation_developer,
+            <d>:finder, <probe account>:remediation_developer
+GHSA-yyyy-yyyy-yyyy | repo=https://github.com/<org>/<repo> | sev=high | cve=CVE-2024-NNNNN
+  credits = <e>:reporter, <probe account>:reporter, <d>:reporter
 ```
 
 Status: **FULL**, including the credit role (`finder`, `reporter`, `analyst`, `remediation_developer`) and `source_code_location`. Caveat: step 1 is HTML parsing, so it is the one component that can break on a GitHub UI change. Mitigate by pinning the GHSA regex, asserting a non-zero parse on a known-good control user, and failing loudly instead of silently returning an empty list.
@@ -156,7 +156,7 @@ Verified from `GET /rate_limit` on this token:
 
 Cost of the full probe suite used to write this document: **core 39, graphql 6, search 2**. Collection is cheap if the design is right.
 
-Estimated full scan of a heavy target such as `example-user` (173 owned repos, 20 contributed repos, 14 years):
+Estimated full scan of a heavy target such as the probe account (173 owned repos, 20 contributed repos, 14 years):
 
 - Profile, orgs, keys, social: about 10 core
 - Repo inventory with pagination: about 4 core

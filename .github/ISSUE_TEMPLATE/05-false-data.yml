@@ -33,7 +33,7 @@ body:
     attributes:
       label: Target username
       description: Must be a public account so this is reproducible. Do not file against a private or sensitive target.
-      placeholder: "example-user"
+      placeholder: "octocat"
     validations:
       required: true
 

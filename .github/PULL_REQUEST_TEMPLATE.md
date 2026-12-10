@@ -27,7 +27,7 @@ $
 - [ ] `go vet ./...` is clean
 - [ ] `gofmt -l .` prints nothing
 - [ ] `go test ./...` passes
-- [ ] No em-dash and no en-dash anywhere in the diff: `grep -rnP '[\x{2013}\x{2014}]' --exclude-dir=.git .`
+- [ ] No em-dash and no en-dash anywhere in the diff: `grep -rnP '[\x{2013}\x{2014}]' --exclude-dir=.git --exclude-dir=node_modules .`
 - [ ] No new third party dependency, or the dependency is justified in the description
 - [ ] Every new record carries provenance, with `verified` or `inferred` set honestly
 - [ ] Degraded paths call `t.Warn(...)`, so an empty section is never mistaken for an empty truth

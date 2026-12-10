@@ -67,7 +67,7 @@ body:
       description: The exact command. Use a public target so a maintainer can reproduce it.
       render: shell
       placeholder: |
-        gosint scan torvalds --deep --json > out.json
+        gosint scan octocat --deep --json > out.json
     validations:
       required: true
 
@@ -88,9 +88,9 @@ body:
         reported. This is what separates a tool bug from a GitHub behaviour change.
       render: shell
       placeholder: |
-        $ gh api /repos/opencontainers/runc/commits?author=example-user -q 'length'
+        $ gh api /repos/octocat/Hello-World/commits?author=octocat -q 'length'
         30
-        $ gosint scan example-user --json | jq '[.commits[]|select(.repo=="opencontainers/runc")]|length'
+        $ gosint scan octocat --json | jq '[.commits[]|select(.repo=="octocat/Hello-World")]|length'
         0
     validations:
       required: false

@@ -53,10 +53,10 @@ body:
         (`/advisories?credit=`) that the server silently ignores.
       render: shell
       placeholder: |
-        $ gh api '/users/example-user/starred?per_page=2' -H 'Accept: application/vnd.github.star+json' \
+        $ gh api '/users/octocat/starred?per_page=2' -H 'Accept: application/vnd.github.star+json' \
             -q '.[]|"\(.starred_at) \(.repo.full_name)"'
-        2024-03-11T09:12:44Z moby/moby
-        2023-12-02T18:40:03Z golang/go
+        2024-03-11T09:12:44Z octocat/Spoon-Knife
+        2023-12-02T18:40:03Z octocat/Hello-World
     validations:
       required: true
 

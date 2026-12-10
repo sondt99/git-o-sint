@@ -50,8 +50,8 @@ body:
       render: shell
       placeholder: |
         # 2026-12-11
-        $ gh api '/advisories?per_page=100&credit=example-user' \
-            -q '[.[]|select([.credits[]?.user.login]|index("example-user")|not)]|length'
+        $ gh api '/advisories?per_page=100&credit=octocat' \
+            -q '[.[]|select([.credits[]?.user.login]|index("octocat")|not)]|length'
         100   # every single row is unrelated, the parameter is ignored
     validations:
       required: true
