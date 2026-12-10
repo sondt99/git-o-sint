@@ -2,6 +2,7 @@ package collect
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sondt99/git-o-sint/internal/limiter"
 	"github.com/sondt99/git-o-sint/internal/model"
 )
 
@@ -106,12 +108,40 @@ func (a Advisories) Collect(ctx context.Context, t *Task) error {
 	t.Say(a.Name(), "found %d credited advisory id(s)", len(ids))
 
 	var out []model.Advisory
+	// listed holds advisories known only from the credit search. The search
+	// costs no API quota, each full record costs one core call, and an
+	// anonymous run has 60 of those per hour in total. So when the detail
+	// budget runs out the ids are still reported, marked inferred, because
+	// "86 advisories credit this account" is the headline fact and must not
+	// be lost to a rate limit.
+	var listed []model.Advisory
+	listOnly := func(id, why string) {
+		listed = append(listed, model.Advisory{
+			GHSAID: id,
+			URL:    "https://github.com/advisories/" + id,
+			Prov:   Prov("github.com/advisories?query=credit:"+login, model.Inferred, why),
+		})
+	}
 	dropped := 0
-	for _, id := range ids {
+	budgetGone := false
+	for i, id := range ids {
+		if budgetGone {
+			listOnly(id, "listed by the credit search; the full record was not fetched because the request budget ran out")
+			continue
+		}
+		if limit := t.Opts.AdvisoryDetailCap; limit > 0 && i >= limit {
+			listOnly(id, "listed by the credit search; the full record was not fetched to stay inside the request budget")
+			continue
+		}
 		var rec advRecord
 		if err := t.Client.GetJSON(ctx, "/advisories/"+url.PathEscape(id), &rec); err != nil {
 			if ctx.Err() != nil {
 				return err
+			}
+			if errors.Is(err, limiter.ErrExhausted) {
+				budgetGone = true
+				listOnly(id, "listed by the credit search; the full record was not fetched because the request budget ran out")
+				continue
 			}
 			t.Warn(a.Name(), "advisory %s could not be fetched (%v), so it is missing from the report", id, err)
 			continue
@@ -127,8 +157,14 @@ func (a Advisories) Collect(ctx context.Context, t *Task) error {
 		out = append(out, adv)
 	}
 
+	if len(listed) > 0 {
+		t.Warn(a.Name(), "%d of %d credited advisories are listed by id only: the credit search found them, but their full records (severity, affected repository, credit role) were not fetched. Run with a token to read them all", len(listed), len(listed)+len(out))
+	}
 	if len(out) > 0 {
 		t.AddAdvisories(out...)
+	}
+	if len(listed) > 0 {
+		t.AddAdvisories(listed...)
 	}
 	withRepo := 0
 	for _, adv := range out {
@@ -140,8 +176,11 @@ func (a Advisories) Collect(ctx context.Context, t *Task) error {
 	if dropped > 0 {
 		note += ", " + strconv.Itoa(dropped) + " loose match(es) dropped"
 	}
+	if len(listed) > 0 {
+		note += ", " + strconv.Itoa(len(out)) + " confirmed against structured credits and " + strconv.Itoa(len(listed)) + " listed by id only"
+	}
 	t.AddStats(
-		model.Stat{Label: "Advisories credited", Value: len(out), Note: note},
+		model.Stat{Label: "Advisories credited", Value: len(out) + len(listed), Note: note},
 		model.Stat{Label: "Advisories with affected repo", Value: withRepo, Note: "source_code_location was populated"},
 	)
 	return nil

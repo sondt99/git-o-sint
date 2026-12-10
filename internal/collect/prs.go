@@ -75,13 +75,19 @@ func (p PullRequests) Collect(ctx context.Context, t *Task) error {
 	// Rule 6: the sliced search is expensive in the scarce search bucket, so it
 	// only runs when the scan explicitly asked for depth. Rule 5: say so,
 	// otherwise an empty PR section looks like a target with no PRs.
-	if !t.Opts.Deep {
-		t.Warn(p.Name(), "skipped: pull request search needs Deep mode, so the PR section is empty by configuration and not by evidence")
+	// The complete history needs date window bisection, which can spend dozens
+	// of search requests. Runs without Deep, and runs without a token, read
+	// the newest pull requests instead and still report the exact total.
+	if !t.Opts.Deep || t.Anonymous() {
+		if t.Opts.PRSearchPages > 0 {
+			return p.sampleNewest(ctx, t)
+		}
+		t.Warn(p.Name(), "pull requests were not collected in this scan, so that section is empty by choice and not by evidence")
 		return nil
 	}
 
 	login := t.Target
-	base := fmt.Sprintf("author:%s type:pr", login)
+	base := prQuery(login)
 
 	from, to, dated := prRange(t)
 	if !dated {
@@ -214,6 +220,76 @@ func prRange(t *Task) (time.Time, time.Time, bool) {
 }
 
 // prSearchPage runs one search/issues call.
+// sampleNewest reads the newest pull requests and the exact totals.
+//
+// total_count on a search is exact however few results are read, so two extra
+// one row queries give the true number of pull requests and how many merged,
+// even though only the newest pages are listed.
+func (p PullRequests) sampleNewest(ctx context.Context, t *Task) error {
+	login := t.Target
+	base := prQuery(login)
+
+	var out []model.PullRequest
+	total := 0
+	for page := 1; page <= t.Opts.PRSearchPages; page++ {
+		v := url.Values{}
+		v.Set("q", base)
+		v.Set("sort", "created")
+		v.Set("order", "desc")
+		v.Set("per_page", "100")
+		v.Set("page", strconv.Itoa(page))
+		var res prSearchResult
+		if err := t.Client.GetJSON(ctx, "/search/issues?"+v.Encode(), &res); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			t.Warn(p.Name(), "pull request search page %d failed (%v), so the list is shorter than planned", page, err)
+			break
+		}
+		total = res.TotalCount
+		for _, it := range res.Items {
+			if pr, ok := prToModel(it); ok {
+				out = append(out, pr)
+			}
+		}
+		if len(res.Items) < 100 {
+			break
+		}
+	}
+	if len(out) > 0 {
+		t.AddPRs(out...)
+	}
+
+	merged := -1
+	if total > 0 {
+		if res, err := prSearchPage(ctx, t, base+" is:merged", 1, 1); err == nil {
+			merged = res.TotalCount
+		}
+	}
+	if total > len(out) {
+		t.Warn(p.Name(), "pull request list is a sample: the newest %d of %d. The totals are exact", len(out), total)
+	}
+	stats := []model.Stat{{Label: "Pull requests", Value: total, Note: "exact total, from search"}}
+	if merged >= 0 {
+		stats = append(stats, model.Stat{Label: "Merged pull requests", Value: merged, Note: "exact total, from search"})
+	}
+	t.AddStats(stats...)
+	return nil
+}
+
+// prQuery is the search every pull request path uses.
+//
+// is:public is not optional. Search answers relative to the caller: measured
+// on 2026-12-11 with a token holding the repo scope, "author:X type:pr"
+// returned 608 pull requests and "author:X type:pr is:public" returned 99.
+// The other 509 sat in private repositories that only that token could see,
+// and without the qualifier their titles and repository names went straight
+// into a report that claims to describe public exposure. A report must not
+// change with who runs the scan, and private work is not ours to publish.
+func prQuery(login string) string {
+	return fmt.Sprintf("author:%s type:pr is:public", login)
+}
+
 func prSearchPage(ctx context.Context, t *Task, q string, perPage, page int) (*prSearchResult, error) {
 	v := url.Values{}
 	v.Set("q", q)

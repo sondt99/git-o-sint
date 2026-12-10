@@ -77,11 +77,27 @@ type commitJSON struct {
 
 // Collect implements Collector.
 func (c Commits) Collect(ctx context.Context, t *Task) error {
-	if !t.Opts.Deep {
+	// The full walk costs one core request per page per repository. That is
+	// fine with a token and Deep on, and impossible on the 60 an hour an
+	// anonymous caller gets, so those runs take a sample through search.
+	if !t.Opts.Deep || t.Anonymous() {
+		if t.Opts.CommitSearchPages > 0 {
+			return c.sampleBySearch(ctx, t, false)
+		}
 		// An empty commits section must never read as "this person wrote no
 		// code", so the skip is recorded as loudly as a failure would be.
-		t.Warn(c.Name(), "skipped: per repository commit detail runs only with Deep enabled, so commits, co-authors and the fork reach figures are absent")
+		t.Warn(c.Name(), "commit detail was not collected in this scan, so commits, co-authors and the addresses found in them are absent")
 		return nil
+	}
+
+	// A full scan takes the search sample too, before the walk. The walk only
+	// visits the most active repositories, and measured on a real account the
+	// search sample held 176 commits the walk never reached, sitting in
+	// repositories below that cut. The two are merged by hash further down.
+	if t.Opts.CommitSearchPages > 0 {
+		if err := c.sampleBySearch(ctx, t, true); err != nil {
+			return err
+		}
 	}
 
 	forks := commitForkFlags(t)
@@ -91,7 +107,7 @@ func (c Commits) Collect(ctx context.Context, t *Task) error {
 		return nil
 	}
 	if dropped > 0 {
-		t.Warn(c.Name(), "capped at %d repositories by Options.CommitRepos, %d lower ranked repositories were not walked", len(targets), dropped)
+		t.Warn(c.Name(), "walked the %d most active repositories commit by commit, %d others were not walked", len(targets), dropped)
 	}
 
 	jobs := make(chan commitTarget)
@@ -188,7 +204,7 @@ func (c Commits) repoCommits(ctx context.Context, t *Task, full string) ([]model
 		return nil, err
 	}
 	if perRepo > 0 && len(raw) > perRepo {
-		t.Warn(c.Name(), "%s returned at least %d commits, truncated to the Options.CommitsPerRepo cap of %d: older commits were not examined", full, len(raw), perRepo)
+		t.Warn(c.Name(), "%s has at least %d commits by this account, and only the newest %d were read: older commits were not examined", full, len(raw), perRepo)
 		raw = raw[:perRepo]
 	}
 

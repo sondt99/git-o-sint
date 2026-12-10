@@ -1,7 +1,7 @@
 // Package dedupe removes the single largest source of false data in GitHub
 // reconnaissance: fork pollution.
 //
-// Measured on 2026-12-11, search/commits?q=author:example-user reported 410364
+// Measured on 2026-12-11, search/commits?q=author:<login> reported 410364
 // results for a target whose real authored commit count is in the low
 // thousands. The inflation is forks. A commit that lands in Linux is counted
 // again in every fork of Linux that contains it. A tool that reports the raw

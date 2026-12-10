@@ -58,11 +58,11 @@ const contribYearQuery = `query($u:String!,$from:DateTime!,$to:DateTime!){
       totalIssueContributions
       totalRepositoryContributions
       commitContributionsByRepository(maxRepositories:100){
-        repository{ nameWithOwner isFork isPrivate owner{login} }
+        repository{ nameWithOwner isFork isPrivate owner{__typename login} }
         contributions{ totalCount }
       }
       pullRequestContributionsByRepository(maxRepositories:100){
-        repository{ nameWithOwner isFork owner{login} }
+        repository{ nameWithOwner isFork owner{__typename login} }
         contributions{ totalCount }
       }
     }
@@ -106,7 +106,8 @@ type contribRepoEdge struct {
 		IsFork        bool   `json:"isFork"`
 		IsPrivate     bool   `json:"isPrivate"`
 		Owner         struct {
-			Login string `json:"login"`
+			Typename string `json:"__typename"`
+			Login    string `json:"login"`
 		} `json:"owner"`
 	} `json:"repository"`
 	Contributions struct {
@@ -179,8 +180,11 @@ type contribTally struct {
 	commits int
 	prs     int
 	isFork  bool
-	private bool
-	owner   string
+	// ownerType is GitHub's own answer to "is this owner an organization",
+	// which costs nothing extra to ask for in the same query.
+	ownerType string
+	private   bool
+	owner     string
 }
 
 // Collect implements Collector.
@@ -205,14 +209,15 @@ func (c Contribs) Collect(ctx context.Context, t *Task) error {
 	}
 
 	var (
-		years        []model.ContribYear
-		rows         []model.RepoContribution
-		seenRepos    = make(map[string]struct{})
-		lifeCommits  int
-		lifePrivate  int
-		lifePRs      int
-		lifeReviews  int
-		walkedWindow int
+		years          []model.ContribYear
+		rows           []model.RepoContribution
+		seenRepos      = make(map[string]struct{})
+		privateSkipped = make(map[string]struct{})
+		lifeCommits    int
+		lifePrivate    int
+		lifePRs        int
+		lifeReviews    int
+		walkedWindow   int
 	)
 
 	for _, w := range windows {
@@ -249,14 +254,22 @@ func (c Contribs) Collect(ctx context.Context, t *Task) error {
 		})
 
 		for _, r := range contribSortedTally(tally) {
+			// GraphQL also answers relative to the viewer: a token that can
+			// see a private repository gets it listed here by name. It is
+			// counted and left out, never carried into the report.
+			if r.private {
+				privateSkipped[strings.ToLower(r.name)] = struct{}{}
+				continue
+			}
 			seenRepos[strings.ToLower(r.name)] = struct{}{}
 			rows = append(rows, model.RepoContribution{
-				Repo:    r.name,
-				Year:    year,
-				Commits: r.commits,
-				PRs:     r.prs,
-				IsFork:  r.isFork,
-				Owned:   strings.EqualFold(r.owner, t.Target),
+				Repo:      r.name,
+				Year:      year,
+				Commits:   r.commits,
+				PRs:       r.prs,
+				IsFork:    r.isFork,
+				Owned:     strings.EqualFold(r.owner, t.Target),
+				OwnerType: r.ownerType,
 			})
 		}
 	}
@@ -266,6 +279,9 @@ func (c Contribs) Collect(ctx context.Context, t *Task) error {
 	}
 	if len(rows) > 0 {
 		t.AddRepoContribs(rows...)
+	}
+	if len(privateSkipped) > 0 {
+		t.Warn(c.Name(), "%d private repository/repositories were left out of the contribution list: they are visible only because of the token running this scan, and they are not public exposure", len(privateSkipped))
 	}
 	if walkedWindow < len(windows) {
 		t.Warn(c.Name(), "walked %d of %d calendar years: the contribution totals below are a floor, not a total", walkedWindow, len(windows))
@@ -410,13 +426,16 @@ func contribTallyFor(tally map[string]*contribTally, e contribRepoEdge) *contrib
 	key := strings.ToLower(name)
 	r, ok := tally[key]
 	if !ok {
-		r = &contribTally{name: name, owner: e.Repository.Owner.Login}
+		r = &contribTally{name: name, owner: e.Repository.Owner.Login, ownerType: e.Repository.Owner.Typename}
 		tally[key] = r
 	}
 	// A repository is a fork or private if any window said so. The PR bucket
 	// does not ask for isPrivate, so it can only ever add information here.
 	r.isFork = r.isFork || e.Repository.IsFork
 	r.private = r.private || e.Repository.IsPrivate
+	if r.ownerType == "" {
+		r.ownerType = e.Repository.Owner.Typename
+	}
 	if r.owner == "" {
 		r.owner = e.Repository.Owner.Login
 	}
@@ -436,6 +455,9 @@ func contribMergeTally(dst, src map[string]*contribTally) {
 		d.prs += s.prs
 		d.isFork = d.isFork || s.isFork
 		d.private = d.private || s.private
+		if d.ownerType == "" {
+			d.ownerType = s.ownerType
+		}
 		if d.owner == "" {
 			d.owner = s.owner
 		}

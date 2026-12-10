@@ -48,6 +48,53 @@ type Options struct {
 	StargazerPages int
 	// RelationTop caps how many ranked relations are kept in the report.
 	RelationTop int
+	// FollowPages caps pages of 100 read from each of the followers and
+	// following lists. 0 means the default of 10.
+	FollowPages int
+	// AdvisoryDetailCap caps how many credited advisories get their full
+	// record fetched, at one core call each. 0 means no cap. The rest are
+	// still listed by id, marked inferred, so the count is never lost.
+	AdvisoryDetailCap int
+	// CommitSearchPages is how many pages of 100 the commit search sample
+	// reads when the full per repository walk is not running (Deep off, or
+	// no token). 0 turns the sample off.
+	CommitSearchPages int
+	// PRSearchPages is the same for pull requests.
+	PRSearchPages int
+}
+
+// Anonymous returns the options clamped to what GitHub allows a caller with
+// no token. Measured on 2026-12-11: 60 core requests an hour, 10 search
+// requests a minute in a bucket of their own, and no GraphQL at all.
+//
+// The plan follows from those three numbers. Core is the scarce one, so every
+// collector that spends one core request per item is cut right down. Search
+// has its own allowance that core spending does not touch, so commit and pull
+// request history move there: a few search pages return commits across every
+// public repository, including ones the account does not own, with the author
+// address on each. That recovers most of what the GraphQL calendar would have
+// given, which was thought lost without a token until it was measured.
+func (o Options) Anonymous() Options {
+	clamp := func(v *int, max int) {
+		if *v <= 0 || *v > max {
+			*v = max
+		}
+	}
+	o.Deep = false
+	o.Pivot = false
+	o.FetchLanguages = false
+	o.OrgRepos = false
+	clamp(&o.MaxRepos, 100)
+	clamp(&o.CommitRepos, 3)
+	clamp(&o.ContributorRepos, 3)
+	clamp(&o.StargazerRepos, 2)
+	clamp(&o.StargazerPages, 1)
+	clamp(&o.FollowPages, 2)
+	clamp(&o.AdvisoryDetailCap, 10)
+	clamp(&o.RelationTop, 60)
+	clamp(&o.CommitSearchPages, 3)
+	clamp(&o.PRSearchPages, 1)
+	return o
 }
 
 // DefaultOptions is a balanced scan that finishes inside one hourly quota.
@@ -67,6 +114,9 @@ func DefaultOptions() Options {
 		StargazerRepos:   10,
 		StargazerPages:   3,
 		RelationTop:      150,
+
+		CommitSearchPages: 3,
+		PRSearchPages:     2,
 	}
 }
 
@@ -79,6 +129,9 @@ type Task struct {
 
 	mu     sync.Mutex
 	report model.Report
+	// privateDropped counts private repositories refused at the door.
+	privateDropped int
+	privateWarned  bool
 
 	// Progress is an optional hook the UIs use for live status.
 	Progress func(collector, message string)
@@ -111,7 +164,34 @@ func (t *Task) Finish() model.Report {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.report.FinishedAt = time.Now().UTC()
+	if t.privateDropped > 0 && !t.privateWarned {
+		t.privateWarned = true
+		t.report.AddWarning("runner", fmt.Sprintf(
+			"%d private repository/repositories were kept out of this report. The token running the scan could see them, an outside observer cannot, and a report on public exposure must read the same whoever runs it",
+			t.privateDropped))
+	}
 	return t.report
+}
+
+// publicOnlyLocked is the one door every repository passes through.
+//
+// Several GitHub surfaces answer relative to the caller, not the target. With
+// a token that holds the repo scope, an organization's repository list, the
+// commit search and the pull request search all return private repositories
+// that token happens to be able to see. Each collector asks for public data
+// only, but those are separate promises kept in separate files, and a new
+// collector could forget. This is the backstop: whatever a collector hands
+// over, a private repository never reaches the report. The caller holds mu.
+func (t *Task) publicOnlyLocked(in []model.Repo) []model.Repo {
+	out := make([]model.Repo, 0, len(in))
+	for _, r := range in {
+		if r.Private {
+			t.privateDropped++
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
 }
 
 // Anonymous reports whether the scan is running without a GitHub credential.
@@ -154,13 +234,13 @@ func (t *Task) AddOrgs(v ...model.Org) {
 func (t *Task) AddRepos(v ...model.Repo) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.report.Repos = append(t.report.Repos, v...)
+	t.report.Repos = append(t.report.Repos, t.publicOnlyLocked(v)...)
 }
 
 func (t *Task) SetRepos(v []model.Repo) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.report.Repos = v
+	t.report.Repos = t.publicOnlyLocked(v)
 }
 
 func (t *Task) AddContribYears(v ...model.ContribYear) {

@@ -34,7 +34,9 @@ import (
 	"time"
 
 	"github.com/sondt99/git-o-sint/internal/collect"
+	"github.com/sondt99/git-o-sint/internal/export"
 	"github.com/sondt99/git-o-sint/internal/ghclient"
+	"github.com/sondt99/git-o-sint/internal/limiter"
 	"github.com/sondt99/git-o-sint/internal/model"
 	"github.com/sondt99/git-o-sint/internal/scan"
 )
@@ -84,7 +86,21 @@ func Options() scan.Options {
 		StargazerRepos:   5,
 		StargazerPages:   2,
 		RelationTop:      100,
+
+		// The full commit walk does not fit the time limit, but a search
+		// sample does, and without it a hosted report has no commits and so
+		// no email addresses either, since commits are where addresses live.
+		CommitSearchPages: 3,
+		PRSearchPages:     2,
 	}
+	return o
+}
+
+// AnonymousOptions is the plan for a hosted scan with no credential. The
+// clamping itself lives in collect.Options.Anonymous, shared with the CLI.
+func AnonymousOptions() scan.Options {
+	o := Options()
+	o.Collect = o.Collect.Anonymous()
 	return o
 }
 
@@ -161,33 +177,53 @@ func Scan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// No token is a supported way to run, not an error. It is a much smaller
+	// scan, and the report says so, but refusing outright would make the tool
+	// useless to anyone who has not set a credential up yet.
 	tok := Token(r)
-	if tok == "" {
-		fail(w, http.StatusUnauthorized,
-			"no GitHub token. Send your own personal access token in the X-GitHub-Token header, "+
-				"or set GITHUB_TOKEN on the deployment. Unauthenticated GitHub is 60 calls per hour, "+
-				"which cannot finish a scan")
-		return
-	}
+	anonymous := tok == ""
 
 	deadline := Budget()
 	ctx, cancel := context.WithTimeout(r.Context(), deadline)
 	defer cancel()
 
-	client := ghclient.New(ghclient.WithToken(tok))
+	var client *ghclient.Client
+	opts := Options()
+	if anonymous {
+		client = ghclient.New(ghclient.WithAnonymous(true))
+		opts = AnonymousOptions()
+	} else {
+		client = ghclient.New(ghclient.WithToken(tok))
+	}
 	runner := &scan.Runner{Client: client}
 
 	started := time.Now()
-	report, err := runner.Run(ctx, target, Options())
+	report, err := runner.Run(ctx, target, opts)
 	if err != nil {
-		code := http.StatusBadGateway
+		code, msg := http.StatusBadGateway, err.Error()
 		switch {
-		case strings.Contains(err.Error(), "not found"):
+		case strings.Contains(msg, "not found on GitHub"):
 			code = http.StatusNotFound
+			msg = "GitHub has no account named " + target + ". Check the spelling."
+		case errors.Is(err, limiter.ErrExhausted),
+			strings.Contains(msg, "budget exhausted"),
+			strings.Contains(msg, "rate limit exceeded"):
+			code = http.StatusTooManyRequests
+			if anonymous {
+				msg = "GitHub's anonymous allowance for this server is used up. Anonymous requests share " +
+					"60 per hour across everyone leaving through the same address, and that has run out " +
+					"for now. Add your own token to scan with your own allowance of 5000 per hour."
+			} else {
+				msg = "This token has used up its GitHub allowance for the hour. Wait for it to reset, or use another token."
+			}
+		case strings.Contains(msg, "Bad credentials"):
+			code = http.StatusUnauthorized
+			msg = "GitHub rejected that token. It may be mistyped, expired or revoked. Remove it to scan anonymously, or paste a working one."
 		case errors.Is(err, context.DeadlineExceeded):
 			code = http.StatusGatewayTimeout
+			msg = "The scan ran out of time before it could read the profile. Try again in a moment."
 		}
-		fail(w, code, err.Error())
+		fail(w, code, msg)
 		return
 	}
 
@@ -206,6 +242,13 @@ func Scan(w http.ResponseWriter, r *http.Request) {
 	_ = enc.Encode(Envelope{Mode: "hosted", Report: report})
 }
 
+// Render turns a report the page already holds into a Markdown or CSV file,
+// using the same renderer as the command line tool.
+func Render(w http.ResponseWriter, r *http.Request) {
+	setHeaders(w)
+	export.ServeRendered(w, r)
+}
+
 // Meta tells the front end which mode it is talking to. The local server
 // reports "local" and streams progress over server sent events; a hosted
 // deployment reports "hosted", runs a bounded scan and returns one JSON body.
@@ -217,6 +260,7 @@ func Meta(w http.ResponseWriter, _ *http.Request) {
 		"collectors":     scan.Names(),
 		"deep":           false,
 		"server_token":   os.Getenv("GITHUB_TOKEN") != "",
+		"anonymous_ok":   true,
 		"max_duration_s": int(PlatformLimit().Seconds()),
 		"notice": "Hosted scans are bounded by the function time limit. Per repo commit walks and " +
 			"pull request history are disabled here. Run the CLI for a complete scan.",

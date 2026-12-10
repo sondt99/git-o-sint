@@ -1,6 +1,10 @@
 package collect
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/sondt99/git-o-sint/internal/model"
+)
 
 // TestRelLoginFromTrailer guards the one piece of parsing in the relationship
 // collector that can invent an account that does not exist. The RE2 engine has
@@ -70,5 +74,69 @@ func TestRankOrdersByScore(t *testing.T) {
 	}
 	if out[1].Prov.Confidence != "inferred" {
 		t.Errorf("a stars-only relation must be inferred, got %q", out[1].Prov.Confidence)
+	}
+}
+
+// TestStrengthIsNotRelativeToTheTopScore guards the bug the first version
+// had: bands were normalised against the strongest relation, so one outlier
+// demoted everybody else. Two accounts that follow each other and share a
+// repository must read the same whether or not some third account happens to
+// have a very large score.
+func TestStrengthIsNotRelativeToTheTopScore(t *testing.T) {
+	build := func(withOutlier bool) string {
+		b := newRelBuilder("target")
+		b.follow("colleague", true, true)
+		b.add("colleague", sigCoContributor, 2, "org/repo")
+		if withOutlier {
+			b.add("outlier", sigPRIntoTheirs, 40, "outlier/repo")
+		}
+		for _, rel := range b.rank(0) {
+			if rel.Login == "colleague" {
+				if rel.Band != rel.Strength() {
+					t.Errorf("Band %q disagrees with Strength() %q", rel.Band, rel.Strength())
+				}
+				return rel.Band
+			}
+		}
+		t.Fatal("colleague missing from the ranking")
+		return ""
+	}
+	alone, crowded := build(false), build(true)
+	if alone != crowded {
+		t.Errorf("the same interactions were labelled %q alone and %q next to an outlier", alone, crowded)
+	}
+	if alone != "moderate" {
+		t.Errorf("a mutual follow plus two shared repositories scores 20 and should be moderate, got %q", alone)
+	}
+}
+
+// TestPersonalAccountsAreNotOrganizations guards a false statement the first
+// version made: every owner of a repository the target committed into was
+// listed as an organization it "quietly works inside", including friends'
+// personal accounts.
+func TestPersonalAccountsAreNotOrganizations(t *testing.T) {
+	task := NewTask(nil, "target", DefaultOptions())
+	task.AddRepoContribs(
+		model.RepoContribution{Repo: "acme-corp/platform", Year: 2026, Commits: 9, OwnerType: "Organization"},
+		model.RepoContribution{Repo: "a-friend/side-project", Year: 2026, Commits: 4, OwnerType: "User"},
+		model.RepoContribution{Repo: "unknown-kind/thing", Year: 2026, Commits: 1},
+	)
+	MergeInferredOrgs(task)
+
+	got := map[string]bool{}
+	for _, o := range task.SnapshotOrgs() {
+		got[o.Login] = true
+		if o.Prov.Confidence != model.Inferred {
+			t.Errorf("%s must be marked inferred, got %q", o.Login, o.Prov.Confidence)
+		}
+	}
+	if !got["acme-corp"] {
+		t.Error("an owner GitHub types as Organization should be inferred as one")
+	}
+	if got["a-friend"] {
+		t.Error("an owner GitHub types as User is a person and must not be listed as an organization")
+	}
+	if !got["unknown-kind"] {
+		t.Error("an owner of unreported type should stay a candidate, since older sources do not say")
 	}
 }

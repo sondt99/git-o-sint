@@ -14,10 +14,23 @@ package limiter
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
 )
+
+// ErrExhausted is returned when a bucket is empty and will not refill within
+// MaxWait. Callers should treat it as "this surface is done for now", record a
+// warning and move on, rather than stalling the whole scan.
+var ErrExhausted = errors.New("limiter: rate limit budget exhausted")
+
+// DefaultMaxWait is how long Acquire will sleep for a refill before giving up.
+// It is long enough to ride out the one minute search window and a typical
+// Retry-After, and short enough that an empty hourly bucket fails fast instead
+// of hanging a scan for most of an hour. The anonymous core budget is 60 calls
+// per hour, so without this an anonymous run would simply appear to freeze.
+const DefaultMaxWait = 90 * time.Second
 
 // Bucket names a rate limit pool.
 type Bucket string
@@ -56,6 +69,9 @@ type Limiter struct {
 	buckets map[Bucket]*bucket
 	// Sleep is swappable so tests do not actually wait.
 	Sleep func(context.Context, time.Duration) error
+	// MaxWait bounds how long Acquire sleeps for a refill. Zero means wait
+	// however long it takes.
+	MaxWait time.Duration
 }
 
 // New builds a limiter preloaded with GitHub's measured limits.
@@ -68,7 +84,8 @@ func New() *Limiter {
 			CodeSearch: {limit: 10, remaining: 10, window: time.Minute, minGap: 6200 * time.Millisecond},
 			HTML:       {limit: 60, remaining: 60, window: time.Minute, minGap: 900 * time.Millisecond},
 		},
-		Sleep: sleepCtx,
+		Sleep:   sleepCtx,
+		MaxWait: DefaultMaxWait,
 	}
 }
 
@@ -109,6 +126,9 @@ func (l *Limiter) Acquire(ctx context.Context, name Bucket) error {
 			b.mu.Unlock()
 			if wait < time.Second {
 				wait = time.Second
+			}
+			if l.MaxWait > 0 && wait > l.MaxWait {
+				return fmt.Errorf("%w: %s bucket refills in %s", ErrExhausted, name, wait.Round(time.Second))
 			}
 			if err := l.Sleep(ctx, wait); err != nil {
 				return err

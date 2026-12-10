@@ -22,14 +22,19 @@ var ghsaPattern = regexp.MustCompile(`(?i)GHSA-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{
 // credit search page, and a layout change there would make every target look
 // like it has no advisories.
 //
-// The control account is chosen because it is credited on real, long lived
-// advisories that are not going to disappear. If this test fails, the parser
-// needs updating; it does not mean the account lost its credits.
+// The control account is the project owner's own, which is credited on dozens
+// of real advisories: it is stable, and using it involves nobody who did not
+// agree to be a test fixture. GOSINT_CANARY_ACCOUNT overrides it. If this test
+// fails, the parser needs updating; it does not mean the account lost its
+// credits.
 func TestAdvisoryHTMLCanary(t *testing.T) {
 	if os.Getenv("GOSINT_CANARY") == "" {
 		t.Skip("set GOSINT_CANARY=1 to run the advisory HTML parser canary")
 	}
-	const control = "example-user"
+	control := os.Getenv("GOSINT_CANARY_ACCOUNT")
+	if control == "" {
+		control = "sondt99"
+	}
 
 	client := ghclient.New()
 	ctx := context.Background()

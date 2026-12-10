@@ -9,7 +9,7 @@ import (
 )
 
 func TestValidTarget(t *testing.T) {
-	good := []string{"torvalds", "a", "a-b", "sondt99", "A1-b2"}
+	good := []string{"octocat", "a", "a-b", "sondt99", "A1-b2"}
 	bad := []string{"", "-lead", "trail-", "doub--le", "has space", "has/slash",
 		"has@at", "thisloginisfarmorethanthirtyninecharacterslong"}
 	for _, s := range good {
@@ -36,10 +36,9 @@ func TestScanRejectsBadRequests(t *testing.T) {
 		url    string
 		want   int
 	}{
-		{"bad method", http.MethodDelete, "/api/scan?target=torvalds", http.StatusMethodNotAllowed},
+		{"bad method", http.MethodDelete, "/api/scan?target=octocat", http.StatusMethodNotAllowed},
 		{"missing target", http.MethodPost, "/api/scan", http.StatusBadRequest},
 		{"malformed target", http.MethodPost, "/api/scan?target=not--valid", http.StatusBadRequest},
-		{"no token", http.MethodPost, "/api/scan?target=torvalds", http.StatusUnauthorized},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -67,6 +66,28 @@ func TestMetaDeclaresHostedMode(t *testing.T) {
 	}
 	if body["deep"] != false {
 		t.Errorf("hosted mode must declare deep = false")
+	}
+	if body["anonymous_ok"] != true {
+		t.Errorf("hosted mode must declare that it runs without a token: the front end tells the visitor so")
+	}
+}
+
+// TestAnonymousPlanFitsTheBudget pins the reason the anonymous plan exists.
+// GitHub allows an anonymous caller 60 core requests an hour, so every cap
+// that maps to one request each has to stay small enough to leave room for the
+// profile, the repository page and the organization list.
+func TestAnonymousPlanFitsTheBudget(t *testing.T) {
+	o := AnonymousOptions().Collect
+	if o.Deep || o.Pivot || o.FetchLanguages || o.OrgRepos {
+		t.Errorf("the anonymous plan must not enable collectors that spend one request per item: %+v", o)
+	}
+	perItem := o.AdvisoryDetailCap + o.CommitRepos + o.ContributorRepos +
+		o.StargazerRepos*o.StargazerPages + o.FollowPages*2
+	if perItem > 30 {
+		t.Errorf("per item request caps add up to %d, which leaves too little of the 60 an hour for everything else", perItem)
+	}
+	if o.AdvisoryDetailCap == 0 {
+		t.Errorf("an uncapped advisory fetch costs one request per advisory, and a prolific account has dozens")
 	}
 }
 

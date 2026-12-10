@@ -67,7 +67,7 @@ func (c Releases) Collect(ctx context.Context, t *Task) error {
 		return nil
 	}
 	if dropped > 0 {
-		t.Warn(c.Name(), "capped at %d repositories by Options.CommitRepos, %d lower ranked repositories were not checked for releases", len(targets), dropped)
+		t.Warn(c.Name(), "checked the %d most active repositories for releases, %d others were not checked", len(targets), dropped)
 	}
 
 	// REST per repository rather than one aliased GraphQL query per batch: an

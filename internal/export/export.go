@@ -125,7 +125,7 @@ func Sections() []CSVSection {
 // section: a report is not a single flat table and pretending otherwise loses
 // data.
 func CSV(w io.Writer, r *model.Report, section CSVSection) error {
-	cw := csv.NewWriter(w)
+	cw := safeCSV{csv.NewWriter(w)}
 	defer cw.Flush()
 
 	switch section {
@@ -220,12 +220,43 @@ func CSV(w io.Writer, r *model.Report, section CSVSection) error {
 	return cw.Error()
 }
 
+// safeCSV defuses spreadsheet formula injection.
+//
+// Almost every text field in a report is chosen by the account being scanned:
+// its bio, its repository names, its commit subjects. A spreadsheet treats a
+// cell that begins with =, +, - or @ as a formula, so a target could plant
+// one and have it run on the analyst's machine the moment the export is
+// opened. Such cells are prefixed with an apostrophe, which spreadsheets read
+// as "this is text".
+type safeCSV struct{ w *csv.Writer }
+
+func (s safeCSV) Write(record []string) error {
+	for i, cell := range record {
+		record[i] = csvCell(cell)
+	}
+	return s.w.Write(record)
+}
+
+func (s safeCSV) Flush()       { s.w.Flush() }
+func (s safeCSV) Error() error { return s.w.Error() }
+
+func csvCell(v string) string {
+	if v == "" {
+		return v
+	}
+	switch v[0] {
+	case '=', '+', '-', '@', '\t', '\r':
+		return "'" + v
+	}
+	return v
+}
+
 // Markdown renders a human readable report. Inferred records are marked
 // inline, because the whole point is that a guess must never read like a fact.
 func Markdown(w io.Writer, r *model.Report) error {
 	p := func(format string, args ...any) { fmt.Fprintf(w, format+"\n", args...) }
 
-	p("# git-o-sint report: %s", r.Target)
+	p("# git-o-sint report: %s", escape(r.Target))
 	p("")
 	p("Scanned %s, finished in %s.", r.StartedAt.Format(time.RFC3339), r.FinishedAt.Sub(r.StartedAt).Round(time.Second))
 	p("")
@@ -270,7 +301,11 @@ func Markdown(w io.Writer, r *model.Report) error {
 		p("| GHSA | CVE | Severity | Repository | Role |")
 		p("|---|---|---|---|---|")
 		for _, a := range r.Advisories {
-			p("| [%s](%s) | %s | %s | %s | %s |", a.GHSAID, a.URL, dash(a.CVEID), a.Severity, dash(trimRepo(a.Repository)), dash(a.TargetRole))
+			id := escape(a.GHSAID)
+			if strings.HasPrefix(a.URL, "https://github.com/advisories/") && !strings.ContainsAny(a.URL, " ()<>\"") {
+				id = "[" + id + "](" + a.URL + ")"
+			}
+			p("| %s | %s | %s | %s | %s |", id, dash(escape(a.CVEID)), dash(escape(a.Severity)), dash(escape(trimRepo(a.Repository))), dash(escape(a.TargetRole)))
 		}
 		p("")
 	}
@@ -285,7 +320,7 @@ func Markdown(w io.Writer, r *model.Report) error {
 			if o.Prov.Confidence == model.Inferred {
 				mark = "**inferred**"
 			}
-			p("| %s | %s | %d | %s |", o.Login, o.Membership, o.RepoCount, mark)
+			p("| %s | %s | %d | %s |", escape(o.Login), escape(o.Membership), o.RepoCount, mark)
 		}
 		p("")
 		p("Inferred membership means the target commits into that organization without publicly listing it. Treat it as a lead, not a fact.")
@@ -302,7 +337,7 @@ func Markdown(w io.Writer, r *model.Report) error {
 			for _, s := range e.Sources {
 				kinds = append(kinds, s.Kind)
 			}
-			p("| `%s` | %d | %s | %s | %s |", e.Address, e.Count, strings.Join(uniq(kinds), ", "), dp(e.FirstAt), dp(e.LastAt))
+			p("| %s | %d | %s | %s | %s |", codeSpan(e.Address), e.Count, escape(strings.Join(uniq(kinds), ", ")), dp(e.FirstAt), dp(e.LastAt))
 		}
 		p("")
 	}
@@ -313,7 +348,7 @@ func Markdown(w io.Writer, r *model.Report) error {
 		p("| Login | Pivot | Via | Confidence |")
 		p("|---|---|---|---|")
 		for _, i := range r.Identities {
-			p("| %s | %s | %s | %s |", i.Login, i.Pivot, escape(i.Via), string(i.Prov.Confidence))
+			p("| %s | %s | %s | %s |", escape(i.Login), escape(i.Pivot), escape(i.Via), string(i.Prov.Confidence))
 		}
 		p("")
 	}
@@ -345,7 +380,7 @@ func Markdown(w io.Writer, r *model.Report) error {
 				follow = "follows target"
 			}
 			p("| %d | %s | %.0f | %s | %d | %d | %d | %d | %d | %s |",
-				v.Rank, v.Login, v.Score, v.Strength(), sig["co_author"], sig["co_contributor"],
+				v.Rank, escape(v.Login), v.Score, v.Strength(), sig["co_author"], sig["co_contributor"],
 				sig["pr_into_their_repo"], sig["shared_org"], sig["starred_their_repos"], follow)
 		}
 		p("")
@@ -381,7 +416,7 @@ func Markdown(w io.Writer, r *model.Report) error {
 				p("%d more repositories omitted from this table. Use the JSON or CSV export for the full list.", len(rs)-40)
 				break
 			}
-			p("| %s | %s | %d | %s | %s |", v.FullName, v.Relation, v.Stars, dash(v.Language), d(v.PushedAt))
+			p("| %s | %s | %d | %s | %s |", escape(v.FullName), escape(v.Relation), v.Stars, dash(escape(v.Language)), d(v.PushedAt))
 		}
 		p("")
 	}
@@ -438,9 +473,39 @@ func subject(msg string) string {
 	return strings.TrimSpace(msg)
 }
 
-func escape(s string) string {
-	s = strings.ReplaceAll(s, "|", "\\|")
-	return strings.ReplaceAll(s, "\n", " ")
+// mdEscaper neutralises Markdown in text the scanned account controls.
+//
+// A report is usually opened in a Markdown previewer. Without this, a target
+// could put an image reference in its bio or a repository description and
+// have the analyst's machine fetch it on preview, which reveals the analyst's
+// address and the fact that they are being looked at. Angle brackets become
+// entities so raw HTML cannot be smuggled through either.
+var mdEscaper = strings.NewReplacer(
+	"\\", "\\\\",
+	"`", "\\`",
+	"*", "\\*",
+	"_", "\\_",
+	"[", "\\[",
+	"]", "\\]",
+	"(", "\\(",
+	")", "\\)",
+	"!", "\\!",
+	"#", "\\#",
+	"|", "\\|",
+	"<", "&lt;",
+	">", "&gt;",
+	"\r", " ",
+	"\n", " ",
+)
+
+func escape(s string) string { return mdEscaper.Replace(s) }
+
+// codeSpan sets untrusted text as inline code. A backtick inside would end
+// the span early and let the rest through as live Markdown, so it is swapped
+// for an apostrophe.
+func codeSpan(s string) string {
+	s = strings.NewReplacer("`", "'", "|", "\\|", "\r", " ", "\n", " ").Replace(s)
+	return "`" + s + "`"
 }
 
 func uniq(xs []string) []string {

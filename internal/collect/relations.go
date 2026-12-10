@@ -200,14 +200,18 @@ var coAuthorTrailer = regexp.MustCompile(`^(.*?)\s*<([^>]+)>$`)
 // Collect implements Collector.
 func (r Relations) Collect(ctx context.Context, t *Task) error {
 	if !t.Opts.Relations {
-		t.Warn(r.Name(), "relationship ranking skipped: Options.Relations is off")
+		t.Warn(r.Name(), "relationships were not ranked in this scan")
 		return nil
 	}
 	b := newRelBuilder(t.Target)
 
 	// 1. Follow graph. Cheap, and the only signal both parties opted into.
 	t.Say(r.Name(), "reading the follow graph")
-	following, err := ghclient.PaginateInto[relUser](ctx, t.Client, fmt.Sprintf("/users/%s/following", t.Target), 10)
+	followPages := t.Opts.FollowPages
+	if followPages <= 0 {
+		followPages = 10
+	}
+	following, err := ghclient.PaginateInto[relUser](ctx, t.Client, fmt.Sprintf("/users/%s/following", t.Target), followPages)
 	if err != nil {
 		t.Warn(r.Name(), "following list failed: %v", err)
 	}
@@ -215,7 +219,7 @@ func (r Relations) Collect(ctx context.Context, t *Task) error {
 		b.follow(u.Login, true, false)
 		b.meta(u.Login, "", u.AvatarURL, u.Type)
 	}
-	followers, err := ghclient.PaginateInto[relUser](ctx, t.Client, fmt.Sprintf("/users/%s/followers", t.Target), 10)
+	followers, err := ghclient.PaginateInto[relUser](ctx, t.Client, fmt.Sprintf("/users/%s/followers", t.Target), followPages)
 	if err != nil {
 		t.Warn(r.Name(), "followers list failed: %v", err)
 	}
@@ -223,8 +227,8 @@ func (r Relations) Collect(ctx context.Context, t *Task) error {
 		b.follow(u.Login, false, true)
 		b.meta(u.Login, "", u.AvatarURL, u.Type)
 	}
-	if len(followers) == 1000 {
-		t.Warn(r.Name(), "follower list truncated at 1000 accounts: the follow signal is a floor, not a total")
+	if len(followers) == followPages*100 {
+		t.Warn(r.Name(), "follower list truncated at %d accounts: the follow signal is a floor, not a total", len(followers))
 	}
 
 	// 2. Shared organizations. One call per public org.
@@ -307,7 +311,12 @@ func (r Relations) Collect(ctx context.Context, t *Task) error {
 
 	// 6. Stargazers of the target's own repositories. Weakest and most
 	// expensive signal, so it is capped hard and weighted near zero.
-	if t.Opts.StargazerRepos > 0 && t.Opts.StargazerPages > 0 {
+	if t.Anonymous() {
+		// Measured on 2026-12-11: GET /repos/{owner}/{repo}/stargazers answers
+		// 401 to a caller with no token. Asking anyway would spend two of the
+		// 60 hourly requests to learn nothing.
+		t.Warn(r.Name(), "who starred this account's repositories was not read: GitHub only lists stargazers for a caller with a token")
+	} else if t.Opts.StargazerRepos > 0 && t.Opts.StargazerPages > 0 {
 		own := relOwnedByStars(t)
 		if len(own) > t.Opts.StargazerRepos {
 			own = own[:t.Opts.StargazerRepos]
@@ -335,10 +344,11 @@ func (r Relations) Collect(ctx context.Context, t *Task) error {
 			t.Warn(r.Name(), "stargazer list hit the page cap on %d repositories: star counts here are a floor, not a total", truncated)
 		}
 	} else {
-		t.Warn(r.Name(), "stargazer signal skipped by options")
+		t.Warn(r.Name(), "who starred this account's repositories was not read in this scan")
 	}
 
 	relations := b.rank(t.Opts.RelationTop)
+	relNames(ctx, t, relations)
 	t.SetRelations(relations)
 
 	mutual, coAuthors := 0, 0
@@ -361,6 +371,75 @@ func (r Relations) Collect(ctx context.Context, t *Task) error {
 			Note: "accounts that share a commit with the target, the strongest collaboration evidence"},
 	)
 	return nil
+}
+
+// relNames fills in the display name of each ranked account.
+//
+// None of the endpoints the signals come from return a name, only a login, and
+// a list of logins is hard to read as a list of people. One request per
+// account would cost a hundred core calls, so the names are fetched through
+// GraphQL instead, fifty accounts to a query using aliases. That needs a
+// token: GraphQL is unavailable to an anonymous caller, who gets logins only.
+//
+// repositoryOwner is used rather than user because some ranked accounts are
+// organizations, and user() answers null for those.
+func relNames(ctx context.Context, t *Task, relations []model.Relation) {
+	if t.Anonymous() || len(relations) == 0 {
+		return
+	}
+	const chunk = 50
+	for start := 0; start < len(relations); start += chunk {
+		end := start + chunk
+		if end > len(relations) {
+			end = len(relations)
+		}
+		var q strings.Builder
+		q.WriteString("query{")
+		asked := 0
+		for i := start; i < end; i++ {
+			login := relations[i].Login
+			// The login is written into the query text, so it is held to
+			// GitHub's own username rules first. Anything else is skipped.
+			if !validGitHubLogin(login) || !plainLogin(login) {
+				continue
+			}
+			fmt.Fprintf(&q, "u%d:repositoryOwner(login:%q){login ... on User{name} ... on Organization{name}}", i, login)
+			asked++
+		}
+		q.WriteString("}")
+		if asked == 0 {
+			continue
+		}
+		var out map[string]*struct {
+			Login string `json:"login"`
+			Name  string `json:"name"`
+		}
+		if err := t.Client.GraphQL(ctx, q.String(), nil, &out); err != nil {
+			if ctx.Err() == nil {
+				t.Warn("relations", "display names for the ranked accounts could not be read (%v), so they are listed by username only", err)
+			}
+			return
+		}
+		for i := start; i < end; i++ {
+			if node := out[fmt.Sprintf("u%d", i)]; node != nil && node.Name != "" {
+				relations[i].Name = node.Name
+			}
+		}
+	}
+}
+
+// plainLogin reports whether s uses only the characters a GitHub login can
+// contain. validGitHubLogin checks the hyphen rules and the length; this
+// checks the alphabet, and both must hold before a login is written into a
+// query.
+func plainLogin(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') {
+			return false
+		}
+	}
+	return s != ""
 }
 
 // rank converts accumulated counts into scored, sorted relations.
@@ -437,6 +516,7 @@ func (b *relBuilder) rank(top int) []model.Relation {
 				out[i].Normalized = out[i].Score / best * 100
 			}
 			out[i].Rank = i + 1
+			out[i].Band = out[i].Strength()
 		}
 	}
 	if top > 0 && len(out) > top {

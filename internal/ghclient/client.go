@@ -177,6 +177,12 @@ func (c *Client) do(ctx context.Context, method, rawURL string, body []byte, acc
 	var lastErr error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		if err := c.Lim.Acquire(ctx, bucket); err != nil {
+			// When GitHub itself closed the bucket (a 403 on the previous
+			// attempt), keep its message: "budget exhausted" alone does not
+			// say whether the limit was ours or the server's.
+			if lastErr != nil && errors.Is(err, limiter.ErrExhausted) {
+				return nil, fmt.Errorf("%w (GitHub said: %v)", err, lastErr)
+			}
 			return nil, err
 		}
 		req, err := http.NewRequestWithContext(ctx, method, rawURL, bytes.NewReader(body))

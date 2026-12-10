@@ -77,6 +77,13 @@ func (r *Runner) Run(ctx context.Context, target string, opts Options) (model.Re
 		}
 	}
 
+	// With no token the scan runs on a different plan, sized to the anonymous
+	// allowance. It is applied here, in one place, so the CLI and a hosted
+	// function cannot drift apart on what "no token" means.
+	if r.Client.Anonymous() {
+		opts.Collect = opts.Collect.Anonymous()
+	}
+
 	task := collect.NewTask(r.Client, target, opts.Collect)
 	task.Progress = func(c, m string) { r.emit(Event{Collector: c, Message: m}) }
 
@@ -84,10 +91,10 @@ func (r *Runner) Run(ctx context.Context, target string, opts Options) (model.Re
 	// smaller thing, and the report has to say so before anyone reads it as a
 	// complete picture.
 	if r.Client.Anonymous() {
-		task.Warn("runner", "running with NO GitHub token. Measured anonymous budgets: 60 core calls per hour, "+
-			"10 search calls per minute, and GraphQL completely unavailable (limit 0). The contributions "+
-			"backbone is GraphQL only, so cross repository commit history is missing from this report. "+
-			"Set GITHUB_TOKEN or run `gh auth login` for a complete scan")
+		task.Warn("runner", "scanned with no GitHub token, on a reduced plan. GitHub allows an anonymous caller "+
+			"60 core requests an hour, 10 search requests a minute and no GraphQL. Commit and pull request "+
+			"history here is a sample of the newest records found by search, and the yearly contribution "+
+			"totals are missing because they exist only in GraphQL. Scan with a token for the full picture")
 		r.emit(Event{Collector: "runner", Message: "no token: running in reduced anonymous mode"})
 	}
 
@@ -129,7 +136,10 @@ func (r *Runner) Run(ctx context.Context, target string, opts Options) (model.Re
 		// Organizations the target never publicly listed can only be inferred
 		// once contributions are known, so this merge has to happen after the
 		// contribs collector rather than inside the orgs collector.
-		if c.Name() == "contribs" {
+		// The commit sample is the second source of that evidence: without a
+		// token there are no GraphQL contributions at all, and the commits the
+		// search returned are what reveals where the account works.
+		if c.Name() == "contribs" || c.Name() == "commits" {
 			collect.MergeInferredOrgs(task)
 		}
 	}

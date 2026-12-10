@@ -179,6 +179,9 @@ func (c *commonFlags) scanOptions() scan.Options {
 		StargazerRepos:   c.stargazerRepos,
 		StargazerPages:   c.stargazerPages,
 		RelationTop:      c.relationTop,
+
+		CommitSearchPages: 3,
+		PRSearchPages:     2,
 	}
 	o.Only = splitList(c.only)
 	o.Skip = splitList(c.skip)

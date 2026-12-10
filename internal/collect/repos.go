@@ -239,7 +239,7 @@ func (c Repos) merge(t *Task, owned []model.Repo) []model.Repo {
 
 	filtered := dedupe.FilterRepos(filterable, t.Target, t.Opts.IncludeForks)
 	if dropped := len(filterable) - len(filtered); dropped > 0 && !t.Opts.IncludeForks {
-		t.Warn(c.Name(), "dropped %d third party fork(s) from the owned inventory: pass IncludeForks to keep them", dropped)
+		t.Warn(c.Name(), "left out %d fork(s) of other people's repositories, since a fork with no work of the account's own says little about it. The --forks flag keeps them", dropped)
 	}
 
 	// Owned records come first so they win the dedupe against an org listing

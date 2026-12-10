@@ -242,6 +242,7 @@ func MergeInferredOrgs(t *Task) {
 	// order preserves first sighting so the output is not map ordered.
 	var order []string
 	forksSkipped := 0
+	people := make(map[string]struct{})
 
 	for _, rc := range contribs {
 		owner, _, ok := splitRepo(rc.Repo)
@@ -266,6 +267,16 @@ func MergeInferredOrgs(t *Task) {
 		if rc.Owned {
 			continue
 		}
+		// An owner GitHub types as a User is a person, not an organization.
+		// Committing into somebody's personal repository is a relationship
+		// with that person, and listing them under organizations the target
+		// "quietly works inside" would be a false statement about both of
+		// them. Only an owner typed Organization, or one whose type the
+		// source did not report, is a candidate here.
+		if strings.EqualFold(rc.OwnerType, "User") {
+			people[lower] = struct{}{}
+			continue
+		}
 		if seen[lower] == nil {
 			seen[lower] = make(map[string]struct{})
 			order = append(order, owner)
@@ -273,6 +284,9 @@ func MergeInferredOrgs(t *Task) {
 		seen[lower][strings.ToLower(rc.Repo)] = struct{}{}
 	}
 
+	if len(people) > 0 {
+		t.Say(collector, "%d repository owner(s) are personal accounts, so they are not treated as organizations", len(people))
+	}
 	if forksSkipped > 0 {
 		t.Say(collector, "ignored %d fork contribution(s) while inferring hidden memberships", forksSkipped)
 	}

@@ -130,7 +130,7 @@ func (e Emails) Collect(ctx context.Context, t *Task) error {
 	if !t.Opts.Pivot {
 		// Rule 5 and rule 6: the pivot is off by configuration, so an empty
 		// identity section here is a setting, not a finding.
-		t.Warn(e.Name(), "identity pivot skipped: Pivot is off, so alternate accounts were never looked for")
+		t.Warn(e.Name(), "other accounts were not looked for: that search was not part of this scan, so an empty list here is not evidence that none exist")
 	} else {
 		identities = e.pivot(ctx, t, prof, merged)
 	}

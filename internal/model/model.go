@@ -101,6 +101,11 @@ type RepoContribution struct {
 	PRs     int    `json:"prs"`
 	IsFork  bool   `json:"is_fork"`
 	Owned   bool   `json:"owned"`
+	// OwnerType is "Organization" or "User" as GitHub reports it, or empty
+	// when the source did not say. It exists because a repository's owner is
+	// not always an organization: committing into a friend's personal
+	// repository is a relationship with a person, not a hidden membership.
+	OwnerType string `json:"owner_type,omitempty"`
 }
 
 // ContribYear is one year window of the contributions calendar.
@@ -267,13 +272,16 @@ type RelationSignal struct {
 // weights are an editorial choice and are published in Signals so the number
 // can be recomputed or disputed. Raw counts are always preserved.
 type Relation struct {
-	Login       string           `json:"login"`
-	Name        string           `json:"name,omitempty"`
-	AvatarURL   string           `json:"avatar_url,omitempty"`
-	Type        string           `json:"type,omitempty"`
-	Rank        int              `json:"rank"`
-	Score       float64          `json:"score"`
-	Normalized  float64          `json:"normalized"`
+	Login      string  `json:"login"`
+	Name       string  `json:"name,omitempty"`
+	AvatarURL  string  `json:"avatar_url,omitempty"`
+	Type       string  `json:"type,omitempty"`
+	Rank       int     `json:"rank"`
+	Score      float64 `json:"score"`
+	Normalized float64 `json:"normalized"`
+	// Band is Strength() written into the record, so every consumer reads the
+	// same label instead of re-deriving it and drifting apart.
+	Band        string           `json:"strength"`
 	Mutual      bool             `json:"mutual_follow"`
 	Follows     bool             `json:"target_follows_them"`
 	FollowedBy  bool             `json:"they_follow_target"`
@@ -283,15 +291,27 @@ type Relation struct {
 	Prov        Provenance       `json:"_prov"`
 }
 
-// RelationStrength labels a score band, so a UI can group without inventing
-// its own thresholds.
+// Strength labels a score band, so a UI can group without inventing its own
+// thresholds.
+//
+// The bands are ABSOLUTE, read off the score, and deliberately not relative to
+// the strongest relation in the report. The first version normalised against
+// the top score, and one outlier wrecked it: an account with 37 pull requests
+// into a single repository scored 225, which pushed two accounts that follow
+// each other and share a repository down to "peripheral". A label like
+// "strong" has to mean the same thing in every report.
+//
+// The thresholds follow the weights. A mutual follow alone is 10, so 10 is
+// where "weak" starts: the accounts know each other, with no measured work
+// together. 20 needs a second kind of signal on top of that. 40 is several
+// pieces of shared work.
 func (r Relation) Strength() string {
 	switch {
-	case r.Normalized >= 70:
+	case r.Score >= 40:
 		return "strong"
-	case r.Normalized >= 35:
+	case r.Score >= 20:
 		return "moderate"
-	case r.Normalized >= 10:
+	case r.Score >= 10:
 		return "weak"
 	default:
 		return "peripheral"
