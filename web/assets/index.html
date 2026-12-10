@@ -109,11 +109,15 @@
   <label class="mono" style="font-size:12px;color:var(--muted)">
     <input type="checkbox" id="deep" checked> deep
   </label>
+  <input type="password" id="pat" placeholder="your GitHub token" autocomplete="off" style="display:none;min-width:170px">
   <button id="dl-md">.md</button>
   <button id="dl-json">.json</button>
   <div class="spacer"></div>
   <div class="quota" id="quota"></div>
 </header>
+
+<div id="modebar" style="display:none;padding:9px 16px;border-bottom:1px solid var(--line);
+     background:var(--panel);color:var(--muted);font-size:12.5px"></div>
 
 <main>
   <nav id="nav"></nav>
@@ -139,6 +143,7 @@ const VIEWS = [
 ];
 let report = null;
 let active = "summary";
+let MODE = "local";
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -386,9 +391,41 @@ function paintQuota(snap) {
     `<span>${esc(s.bucket)} ${n(s.remaining)}/${n(s.limit)}</span>`).join("");
 }
 
+// A hosted deployment runs inside a serverless function, so there is no event
+// stream and no deep collection. One request, one bounded report.
+async function hostedScan(t) {
+  const tok = $("pat").value.trim();
+  if (tok) { try { localStorage.setItem("gosint_pat", tok); } catch (e) {} }
+  $("go").disabled = true;
+  $("views").innerHTML = "";
+  logLine("hosted mode: one bounded request, no progress stream");
+  logLine("scanning " + t + " ...");
+  try {
+    const res = await fetch(`/api/scan?target=${encodeURIComponent(t)}`, {
+      method: "POST",
+      headers: tok ? { "X-GitHub-Token": tok } : {},
+    });
+    const body = await res.json();
+    if (!res.ok) {
+      logLine("FAILED: " + (body.error || res.status), "err");
+      $("go").disabled = false;
+      return;
+    }
+    report = body.report || body;
+    logLine("scan complete", "ok");
+    active = "summary";
+    render();
+  } catch (e) {
+    logLine("FAILED: " + e.message, "err");
+  } finally {
+    $("go").disabled = false;
+  }
+}
+
 function startScan() {
   const t = $("target").value.trim();
   if (!t) return;
+  if (MODE === "hosted") { hostedScan(t); return; }
   $("go").disabled = true;
   $("views").innerHTML = "";
   logLine("connecting...");
@@ -416,12 +453,33 @@ $("dl-md").onclick = () => location.href = "/api/export?format=md";
 $("dl-json").onclick = () => location.href = "/api/export?format=json";
 
 fetch("/api/meta").then((r) => r.json()).then((m) => {
+  MODE = m.mode || "local";
   if (m.target) { $("target").value = m.target; }
   document.title = m.target ? `git-o-sint: ${m.target}` : "git-o-sint";
-}).catch(() => {});
-fetch("/api/quota").then((r) => r.json()).then(paintQuota).catch(() => {});
-fetch("/api/report").then((r) => (r.ok ? r.json() : null)).then((rep) => {
-  if (rep) { report = rep; }
+
+  if (MODE === "hosted") {
+    // Hosted mode cannot do what the CLI does, and saying so up front is
+    // better than letting a bounded report read as a complete one.
+    $("deep").parentElement.style.display = "none";
+    const bar = $("modebar");
+    bar.style.display = "block";
+    bar.innerHTML = esc(m.notice || "Hosted scans are bounded by the function time limit.") +
+      (m.server_token ? "" :
+        ' Paste a GitHub personal access token above: it is sent per request, never stored on the server.');
+    if (!m.server_token) {
+      $("pat").style.display = "";
+      try {
+        const saved = localStorage.getItem("gosint_pat");
+        if (saved) { $("pat").value = saved; }
+      } catch (e) {}
+    }
+    $("quota").textContent = "";
+  } else {
+    fetch("/api/quota").then((r) => r.json()).then(paintQuota).catch(() => {});
+    fetch("/api/report").then((r) => (r.ok ? r.json() : null)).then((rep) => {
+      if (rep) { report = rep; render(); }
+    }).catch(() => {});
+  }
   render();
 }).catch(() => render());
 </script>

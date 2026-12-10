@@ -1,0 +1,7 @@
+.github/
+docs/
+*.md
+!README.md
+cache.db
+gosint
+dist/

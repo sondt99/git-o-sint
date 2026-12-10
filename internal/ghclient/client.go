@@ -22,8 +22,28 @@ import (
 	"time"
 
 	"github.com/sondt99/git-o-sint/internal/limiter"
-	"github.com/sondt99/git-o-sint/internal/store"
 )
+
+// CacheEntry is one previously fetched response.
+type CacheEntry struct {
+	URL       string
+	ETag      string
+	LastMod   string
+	Status    int
+	Body      []byte
+	FetchedAt time.Time
+}
+
+// Cache is the subset of the store this package needs.
+//
+// It is an interface rather than a concrete type so the transport does not
+// drag a SQLite driver into builds that have no disk to write to, such as a
+// serverless function. A nil Cache simply disables revalidation.
+type Cache interface {
+	GetCache(url string) (*CacheEntry, error)
+	PutCache(e *CacheEntry) error
+	TouchCache(url string) error
+}
 
 const (
 	apiBase   = "https://api.github.com"
@@ -47,7 +67,7 @@ type Client struct {
 	HTTP    *http.Client
 	Token   string
 	Lim     *limiter.Limiter
-	Store   *store.Store
+	Store   Cache
 	Verbose bool
 
 	// OnCall is an optional hook for UI progress reporting.
@@ -58,7 +78,7 @@ type Client struct {
 type Option func(*Client)
 
 // WithStore attaches a cache. Without one, every call hits the network.
-func WithStore(s *store.Store) Option { return func(c *Client) { c.Store = s } }
+func WithStore(s Cache) Option { return func(c *Client) { c.Store = s } }
 
 // WithToken sets the token explicitly, bypassing discovery.
 func WithToken(t string) Option { return func(c *Client) { c.Token = t } }
@@ -128,7 +148,7 @@ func (c *Client) do(ctx context.Context, method, rawURL string, body []byte, acc
 	bucket := bucketFor(rawURL)
 	cacheable := method == http.MethodGet && c.Store != nil
 
-	var cached *store.CacheEntry
+	var cached *CacheEntry
 	if cacheable {
 		if e, err := c.Store.GetCache(rawURL); err == nil {
 			cached = e
@@ -227,7 +247,7 @@ func (c *Client) do(ctx context.Context, method, rawURL string, body []byte, acc
 		}
 
 		if cacheable {
-			_ = c.Store.PutCache(&store.CacheEntry{
+			_ = c.Store.PutCache(&CacheEntry{
 				URL:     rawURL,
 				ETag:    resp.Header.Get("ETag"),
 				LastMod: resp.Header.Get("Last-Modified"),

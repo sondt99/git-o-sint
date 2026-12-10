@@ -14,8 +14,15 @@ import (
 	"github.com/sondt99/git-o-sint/internal/collect"
 	"github.com/sondt99/git-o-sint/internal/ghclient"
 	"github.com/sondt99/git-o-sint/internal/model"
-	"github.com/sondt99/git-o-sint/internal/store"
 )
+
+// RunStore is the slice of the store a run needs. Keeping it an interface lets
+// the runner work with no persistence at all, which is what a serverless
+// deployment has: a read only filesystem and no database.
+type RunStore interface {
+	StartRun(target string) (int64, error)
+	FinishRun(id int64, report any) error
+}
 
 // Event is a progress update emitted while a scan runs.
 type Event struct {
@@ -45,7 +52,7 @@ func DefaultOptions() Options {
 // Runner executes the pipeline.
 type Runner struct {
 	Client *ghclient.Client
-	Store  *store.Store
+	Store  RunStore
 	// OnEvent receives progress. It may be nil.
 	OnEvent func(Event)
 }

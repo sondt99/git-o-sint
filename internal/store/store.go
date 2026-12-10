@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/sondt99/git-o-sint/internal/ghclient"
 	_ "modernc.org/sqlite"
 )
 
@@ -91,23 +92,13 @@ func (s *Store) Path() string { return s.path }
 // Close releases the database handle.
 func (s *Store) Close() error { return s.db.Close() }
 
-// CacheEntry is one previously fetched response.
-type CacheEntry struct {
-	URL       string
-	ETag      string
-	LastMod   string
-	Status    int
-	Body      []byte
-	FetchedAt time.Time
-}
-
 // ErrMiss is returned when a URL has never been fetched.
 var ErrMiss = errors.New("store: cache miss")
 
 // GetCache looks up a previous response for url.
-func (s *Store) GetCache(url string) (*CacheEntry, error) {
+func (s *Store) GetCache(url string) (*ghclient.CacheEntry, error) {
 	row := s.db.QueryRow(`SELECT url, etag, last_mod, status, body, fetched_at FROM http_cache WHERE url = ?`, url)
-	var e CacheEntry
+	var e ghclient.CacheEntry
 	var ts int64
 	var etag, lastMod sql.NullString
 	if err := row.Scan(&e.URL, &etag, &lastMod, &e.Status, &e.Body, &ts); err != nil {
@@ -123,7 +114,7 @@ func (s *Store) GetCache(url string) (*CacheEntry, error) {
 }
 
 // PutCache stores or replaces a response.
-func (s *Store) PutCache(e *CacheEntry) error {
+func (s *Store) PutCache(e *ghclient.CacheEntry) error {
 	_, err := s.db.Exec(
 		`INSERT INTO http_cache (url, etag, last_mod, status, body, fetched_at)
 		 VALUES (?,?,?,?,?,?)

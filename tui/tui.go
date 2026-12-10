@@ -125,15 +125,19 @@ func (m *uiModel) startScan() tea.Cmd {
 	target := strings.TrimSpace(m.input)
 	return func() tea.Msg {
 		go func() {
+			// A typed nil pointer stored in an interface is not nil, so the
+			// store is attached only when it actually exists.
 			runner := &scan.Runner{
 				Client: m.cfg.Client,
-				Store:  m.cfg.Store,
 				OnEvent: func(e scan.Event) {
 					select {
 					case m.events <- e:
 					default:
 					}
 				},
+			}
+			if m.cfg.Store != nil {
+				runner.Store = m.cfg.Store
 			}
 			rep, err := runner.Run(m.ctx, target, m.cfg.Options)
 			m.result <- doneMsg{report: rep, err: err}

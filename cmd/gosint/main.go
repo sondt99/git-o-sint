@@ -249,7 +249,12 @@ func cmdScan(ctx context.Context, args []string) error {
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 
-	runner := &scan.Runner{Client: client, Store: st}
+	// A typed nil pointer stored in an interface is not nil, so the store is
+	// attached only when it actually exists.
+	runner := &scan.Runner{Client: client}
+	if st != nil {
+		runner.Store = st
+	}
 	if !*quiet {
 		runner.OnEvent = func(e scan.Event) {
 			if e.Err != nil {

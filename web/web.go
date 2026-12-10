@@ -125,6 +125,9 @@ func (s *server) handleMeta(w http.ResponseWriter, r *http.Request) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	writeJSON(w, http.StatusOK, map[string]any{
+		// The front end branches on this: "local" streams progress over server
+		// sent events and can run a full deep scan, "hosted" cannot.
+		"mode":       "local",
 		"version":    s.cfg.Version,
 		"target":     s.cfg.InitialTarget,
 		"collectors": scan.Names(),
@@ -197,9 +200,10 @@ func (s *server) handleScan(w http.ResponseWriter, r *http.Request) {
 		opts.Collect.Deep = v == "1" || v == "true"
 	}
 
+	// A typed nil pointer stored in an interface is not nil, so the store is
+	// attached only when it actually exists.
 	runner := &scan.Runner{
 		Client: s.cfg.Client,
-		Store:  s.cfg.Store,
 		OnEvent: func(e scan.Event) {
 			msg := e.Message
 			if e.Err != nil {
@@ -210,6 +214,10 @@ func (s *server) handleScan(w http.ResponseWriter, r *http.Request) {
 				"error": e.Err != nil,
 			})
 		},
+	}
+
+	if s.cfg.Store != nil {
+		runner.Store = s.cfg.Store
 	}
 
 	send("progress", map[string]any{"collector": "runner", "message": "starting scan of " + target, "done": 0, "total": len(scan.Names())})
