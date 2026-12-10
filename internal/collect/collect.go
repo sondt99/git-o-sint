@@ -35,6 +35,19 @@ type Options struct {
 	Pivot bool
 	// Deep enables the expensive collectors: per repo commits and PR slicing.
 	Deep bool
+	// Relations enables the interaction ranking collector.
+	Relations bool
+	// ContributorRepos caps how many repositories are queried for their
+	// contributor list, which is the main co-coding signal.
+	ContributorRepos int
+	// StargazerRepos caps how many of the target's repositories are walked for
+	// stargazers. Stars are the weakest signal and the most expensive to read,
+	// so this stays small by default.
+	StargazerRepos int
+	// StargazerPages caps pages of 100 stargazers per repository.
+	StargazerPages int
+	// RelationTop caps how many ranked relations are kept in the report.
+	RelationTop int
 }
 
 // DefaultOptions is a balanced scan that finishes inside one hourly quota.
@@ -48,6 +61,12 @@ func DefaultOptions() Options {
 		OrgRepos:       true,
 		Pivot:          true,
 		Deep:           true,
+
+		Relations:        true,
+		ContributorRepos: 25,
+		StargazerRepos:   10,
+		StargazerPages:   3,
+		RelationTop:      150,
 	}
 }
 
@@ -207,6 +226,20 @@ func (t *Task) AddIdentities(v ...model.Identity) {
 	t.report.Identities = append(t.report.Identities, v...)
 }
 
+func (t *Task) SetRelations(v []model.Relation) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.report.Relations = v
+}
+
+func (t *Task) SnapshotPRs() []model.PullRequest {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	out := make([]model.PullRequest, len(t.report.PRs))
+	copy(out, t.report.PRs)
+	return out
+}
+
 func (t *Task) AddGists(v ...model.Gist) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -284,5 +317,6 @@ func Pipeline() []Collector {
 		PullRequests{},
 		Advisories{},
 		Emails{},
+		Relations{},
 	}
 }

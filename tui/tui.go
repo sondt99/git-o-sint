@@ -61,6 +61,7 @@ var panes = []pane{
 	{"prs", "Pull requests"},
 	{"releases", "Releases"},
 	{"emails", "Emails"},
+	{"relations", "Relations"},
 	{"identities", "Identities"},
 	{"keys", "Keys"},
 	{"warnings", "Warnings"},
@@ -453,6 +454,8 @@ func (m *uiModel) paneCount(key string) int {
 		return len(r.Releases)
 	case "emails":
 		return len(r.Emails)
+	case "relations":
+		return len(r.Relations)
 	case "identities":
 		return len(r.Identities)
 	case "keys":
@@ -611,6 +614,40 @@ func (m *uiModel) paneLines(key string) []string {
 			}
 			add("  %-40s %8d  %-26s %s%s", e.Address, e.Count, strings.Join(ks, ","),
 				strings.Join(e.Names, ", "), tag)
+		}
+
+	case "relations":
+		add("%s", sMuted.Render("  score = weighted sum of measured interactions. raw counts kept so you can recompute it."))
+		add("%s", sMuted.Render("  weights: co-author 12, mutual follow 10, PR into their repo 6, shared repo 5, shared org 4, follow 3, star 1"))
+		add("")
+		add("%s", sHead.Render(fmt.Sprintf("  %4s %-22s %7s %-11s %6s %6s %6s %6s %7s %s",
+			"RANK", "ACCOUNT", "SCORE", "STRENGTH", "COAUTH", "REPOS", "PRS", "ORGS", "STARS", "FOLLOW")))
+		for _, v := range r.Relations {
+			sig := map[string]int{}
+			for _, s := range v.Signals {
+				sig[s.Kind] = s.Count
+			}
+			follow := ""
+			switch {
+			case v.Mutual:
+				follow = sOK.Render("mutual")
+			case v.Follows:
+				follow = "target follows"
+			case v.FollowedBy:
+				follow = "follows target"
+			}
+			strength := v.Strength()
+			switch strength {
+			case "strong":
+				strength = sOK.Render(fmt.Sprintf("%-11s", strength))
+			case "moderate":
+				strength = sWarn.Render(fmt.Sprintf("%-11s", strength))
+			default:
+				strength = sMuted.Render(fmt.Sprintf("%-11s", strength))
+			}
+			add("  %4d %-22s %7.0f %s %6d %6d %6d %6d %7d %s",
+				v.Rank, v.Login, v.Score, strength, sig["co_author"], sig["co_contributor"],
+				sig["pr_into_their_repo"], sig["shared_org"], sig["starred_their_repos"], follow)
 		}
 
 	case "identities":

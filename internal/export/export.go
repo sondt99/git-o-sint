@@ -113,11 +113,12 @@ const (
 	SectionEmails     CSVSection = "emails"
 	SectionContribs   CSVSection = "contribs"
 	SectionOrgs       CSVSection = "orgs"
+	SectionRelations  CSVSection = "relations"
 )
 
 // Sections lists every CSV section available.
 func Sections() []CSVSection {
-	return []CSVSection{SectionRepos, SectionCommits, SectionPRs, SectionAdvisories, SectionEmails, SectionContribs, SectionOrgs}
+	return []CSVSection{SectionRepos, SectionCommits, SectionPRs, SectionAdvisories, SectionEmails, SectionContribs, SectionOrgs, SectionRelations}
 }
 
 // CSV writes one section as comma separated values. CSV is deliberately per
@@ -192,6 +193,24 @@ func CSV(w io.Writer, r *model.Report, section CSVSection) error {
 		}
 		for _, v := range r.Orgs {
 			if err := cw.Write([]string{v.Login, v.Name, v.Membership, itoa(v.RepoCount), string(v.Prov.Confidence), v.Prov.Note}); err != nil {
+				return err
+			}
+		}
+	case SectionRelations:
+		if err := cw.Write([]string{"rank", "login", "score", "normalized", "strength", "mutual_follow", "co_author", "co_contributor", "pr_into_their_repo", "shared_org", "starred", "shared_repos", "confidence"}); err != nil {
+			return err
+		}
+		for _, v := range r.Relations {
+			sig := map[string]int{}
+			for _, s := range v.Signals {
+				sig[s.Kind] = s.Count
+			}
+			if err := cw.Write([]string{
+				itoa(v.Rank), v.Login, fmt.Sprintf("%.1f", v.Score), fmt.Sprintf("%.1f", v.Normalized),
+				v.Strength(), b(v.Mutual), itoa(sig["co_author"]), itoa(sig["co_contributor"]),
+				itoa(sig["pr_into_their_repo"]), itoa(sig["shared_org"]), itoa(sig["starred_their_repos"]),
+				strings.Join(v.SharedRepos, "|"), string(v.Prov.Confidence),
+			}); err != nil {
 				return err
 			}
 		}
@@ -295,6 +314,39 @@ func Markdown(w io.Writer, r *model.Report) error {
 		p("|---|---|---|---|")
 		for _, i := range r.Identities {
 			p("| %s | %s | %s | %s |", i.Login, i.Pivot, escape(i.Via), string(i.Prov.Confidence))
+		}
+		p("")
+	}
+
+	if len(r.Relations) > 0 {
+		p("## Relationship ranking")
+		p("")
+		p("Score is a weighted sum of measured interactions, not a measurement of a real relationship. Every raw count is kept so the number can be recomputed or disputed. Weights: co-author %g, mutual follow %g, PR into their repo %g, shared repo %g, shared org %g, one way follow %g, star %g.", 12.0, 10.0, 6.0, 5.0, 4.0, 3.0, 1.0)
+		p("")
+		p("| # | Account | Score | Strength | Co-author | Shared repos | PRs in | Shared orgs | Stars | Follow |")
+		p("|---:|---|---:|---|---:|---:|---:|---:|---:|---|")
+		for i, v := range r.Relations {
+			if i >= 40 {
+				p("")
+				p("%d more ranked accounts omitted. Use the JSON or CSV export for the full list.", len(r.Relations)-40)
+				break
+			}
+			sig := map[string]int{}
+			for _, s := range v.Signals {
+				sig[s.Kind] = s.Count
+			}
+			follow := ""
+			switch {
+			case v.Mutual:
+				follow = "mutual"
+			case v.Follows:
+				follow = "target follows"
+			case v.FollowedBy:
+				follow = "follows target"
+			}
+			p("| %d | %s | %.0f | %s | %d | %d | %d | %d | %d | %s |",
+				v.Rank, v.Login, v.Score, v.Strength(), sig["co_author"], sig["co_contributor"],
+				sig["pr_into_their_repo"], sig["shared_org"], sig["starred_their_repos"], follow)
 		}
 		p("")
 	}

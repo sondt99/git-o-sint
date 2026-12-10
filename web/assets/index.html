@@ -131,6 +131,7 @@ const VIEWS = [
   ["commits",    "Commits"],
   ["prs",        "Pull requests"],
   ["releases",   "Releases"],
+  ["relations",  "Relationships"],
   ["emails",     "Emails"],
   ["identities", "Identities"],
   ["keys",       "Keys"],
@@ -149,6 +150,7 @@ function countFor(key) {
   const m = {
     summary: report.stats, advisories: report.advisories, orgs: report.orgs, repos: report.repos,
     contribs: report.contributions, commits: report.commits, prs: report.pull_requests,
+    relations: report.relations,
     releases: report.releases, emails: report.emails, identities: report.identities,
     keys: report.keys, warnings: report.warnings,
   }[key];
@@ -169,6 +171,11 @@ function table(cols, rows) {
     "<tr>" + r.map((cell, i) => `<td class="${cols[i].num ? "num" : ""}">${cell}</td>`).join("") + "</tr>"
   ).join("");
   return `<table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
+}
+
+function strengthOf(v) {
+  const x = v.normalized || 0;
+  return x >= 70 ? "strong" : x >= 35 ? "moderate" : x >= 10 ? "weak" : "peripheral";
 }
 
 function conf(p) {
@@ -261,6 +268,34 @@ function view(key) {
         table([{ t: "Repository" }, { t: "Tag" }, { t: "Name" }, { t: "Published" }],
           (r.releases || []).map((x) => [esc(x.repo), `<code>${esc(x.tag_name)}</code>`,
             esc(x.name || ""), day(x.published_at)]));
+    case "relations": {
+      const rows = (r.relations || []).map((v) => {
+        const sig = {};
+        (v.signals || []).forEach((s) => { sig[s.kind] = s.count; });
+        const follow = v.mutual_follow ? '<span class="pill verified">mutual</span>'
+          : v.target_follows_them ? "target follows"
+          : v.they_follow_target ? "follows target" : "";
+        const bar = Math.max(2, Math.round(v.normalized || 0));
+        return [
+          n(v.rank),
+          `<a href="https://github.com/${esc(v.login)}" rel="noreferrer noopener" target="_blank">${esc(v.login)}</a>`,
+          `<div style="display:flex;align-items:center;gap:6px;justify-content:flex-end">
+             <div style="height:6px;width:${bar}%;min-width:2px;background:var(--accent);border-radius:3px"></div>
+             <b>${Math.round(v.score)}</b></div>`,
+          `<span class="pill ${v.strength === "strong" ? "verified" : ""}">${esc(strengthOf(v))}</span>`,
+          n(sig.co_author || 0), n(sig.co_contributor || 0), n(sig.pr_into_their_repo || 0),
+          n(sig.shared_org || 0), n(sig.starred_their_repos || 0), follow,
+        ];
+      });
+      return `<h2>Relationship ranking</h2>
+        <div class="banner">Score is a weighted sum of measured interactions, not a measurement of a real
+        relationship. Every raw count is kept so the number can be recomputed or disputed. Weights:
+        co-author 12, mutual follow 10, PR into their repo 6, shared repo 5, shared org 4, one way follow 3, star 1.</div>` +
+        filterable("relations", [{ t: "#", num: true }, { t: "Account" }, { t: "Score", num: true },
+          { t: "Strength" }, { t: "Co-author", num: true }, { t: "Shared repos", num: true },
+          { t: "PRs in", num: true }, { t: "Shared orgs", num: true }, { t: "Stars", num: true }, { t: "Follow" }],
+          rows);
+    }
     case "emails":
       return `<h2>Email addresses</h2>
         <div class="sub">Harvested from commit metadata, GPG keys and the public profile. A noreply address carries

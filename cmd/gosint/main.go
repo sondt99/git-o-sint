@@ -121,6 +121,12 @@ type commonFlags struct {
 	only           string
 	skip           string
 	timeout        time.Duration
+
+	noRelations      bool
+	contributorRepos int
+	stargazerRepos   int
+	stargazerPages   int
+	relationTop      int
 }
 
 func newCommonFlags(name string) *commonFlags {
@@ -142,6 +148,12 @@ func newCommonFlags(name string) *commonFlags {
 	c.fs.StringVar(&c.only, "only", "", "comma separated collectors to run exclusively")
 	c.fs.StringVar(&c.skip, "skip", "", "comma separated collectors to skip")
 	c.fs.DurationVar(&c.timeout, "timeout", 30*time.Minute, "overall deadline for the scan")
+
+	c.fs.BoolVar(&c.noRelations, "no-relations", false, "skip the relationship ranking collector")
+	c.fs.IntVar(&c.contributorRepos, "contributor-repos", 25, "repositories to read contributor lists from (the co-coding signal)")
+	c.fs.IntVar(&c.stargazerRepos, "stargazer-repos", 10, "owned repositories to read stargazers from (0 disables the star signal)")
+	c.fs.IntVar(&c.stargazerPages, "stargazer-pages", 3, "pages of 100 stargazers per repository")
+	c.fs.IntVar(&c.relationTop, "relation-top", 150, "how many ranked accounts to keep")
 	return c
 }
 
@@ -157,6 +169,12 @@ func (c *commonFlags) scanOptions() scan.Options {
 		OrgRepos:       !c.noOrgRepos,
 		Pivot:          !c.noPivot,
 		Deep:           c.deep,
+
+		Relations:        !c.noRelations,
+		ContributorRepos: c.contributorRepos,
+		StargazerRepos:   c.stargazerRepos,
+		StargazerPages:   c.stargazerPages,
+		RelationTop:      c.relationTop,
 	}
 	o.Only = splitList(c.only)
 	o.Skip = splitList(c.skip)

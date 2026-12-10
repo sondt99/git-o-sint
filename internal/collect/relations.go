@@ -1,0 +1,559 @@
+package collect
+
+import (
+	"context"
+	"fmt"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+
+	"github.com/sondt99/git-o-sint/internal/ghclient"
+	"github.com/sondt99/git-o-sint/internal/model"
+)
+
+// Relations ranks how strongly the target interacts with every other account
+// the scan touched.
+//
+// The ranking is a weighted sum, and a weighted sum is an opinion. So every
+// signal keeps its raw count in the output, the weights are published with the
+// record, and nothing is collapsed into a single opaque number. A reader who
+// disagrees with the weighting can recompute it from the same data.
+//
+// Signal strength is ordered by how much deliberate, costly interaction it
+// implies. Writing a commit together is near proof of direct collaboration.
+// Clicking a star is nearly free, so it is worth almost nothing on its own and
+// only matters in volume.
+type Relations struct{}
+
+// Name implements Collector.
+func (Relations) Name() string { return "relations" }
+
+// Weight constants. These are an editorial choice, stated openly rather than
+// buried, and they travel with every record in RelationSignal.Weight.
+const (
+	wCoAuthor      = 12.0 // wrote a commit together
+	wMutualFollow  = 10.0 // both sides opted in
+	wPRIntoTheirs  = 6.0  // contributed into an account's own repository
+	wCoContributor = 5.0  // worked in the same codebase
+	wSharedOrg     = 4.0  // institutional link
+	wFollow        = 3.0  // one directional interest
+	wStargazer     = 1.0  // cheapest possible action
+)
+
+const (
+	sigCoAuthor      = "co_author"
+	sigMutualFollow  = "mutual_follow"
+	sigPRIntoTheirs  = "pr_into_their_repo"
+	sigCoContributor = "co_contributor"
+	sigSharedOrg     = "shared_org"
+	sigFollows       = "target_follows_them"
+	sigFollowedBy    = "they_follow_target"
+	sigStargazer     = "starred_their_repos"
+)
+
+// relAccount accumulates every signal observed for one other account.
+type relAccount struct {
+	login     string
+	name      string
+	avatar    string
+	kind      string
+	counts    map[string]int
+	details   map[string]string
+	repos     map[string]struct{}
+	orgs      map[string]struct{}
+	follows   bool
+	followedB bool
+}
+
+type relBuilder struct {
+	mu     sync.Mutex
+	target string
+	by     map[string]*relAccount
+}
+
+func newRelBuilder(target string) *relBuilder {
+	return &relBuilder{target: strings.ToLower(target), by: make(map[string]*relAccount)}
+}
+
+// get returns the accumulator for login, creating it on first sight. It
+// refuses the target itself and empty logins, which would otherwise show the
+// account relating to itself.
+func (b *relBuilder) get(login string) *relAccount {
+	key := strings.ToLower(strings.TrimSpace(login))
+	if key == "" || key == b.target {
+		return nil
+	}
+	a, ok := b.by[key]
+	if !ok {
+		a = &relAccount{
+			login:   login,
+			counts:  make(map[string]int),
+			details: make(map[string]string),
+			repos:   make(map[string]struct{}),
+			orgs:    make(map[string]struct{}),
+		}
+		b.by[key] = a
+	}
+	return a
+}
+
+func (b *relBuilder) add(login, signal string, n int, repo string) {
+	if n <= 0 {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	a := b.get(login)
+	if a == nil {
+		return
+	}
+	a.counts[signal] += n
+	if repo != "" {
+		a.repos[repo] = struct{}{}
+	}
+}
+
+func (b *relBuilder) meta(login, name, avatar, kind string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	a := b.get(login)
+	if a == nil {
+		return
+	}
+	if name != "" {
+		a.name = name
+	}
+	if avatar != "" {
+		a.avatar = avatar
+	}
+	if kind != "" {
+		a.kind = kind
+	}
+}
+
+func (b *relBuilder) org(login, org string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	a := b.get(login)
+	if a == nil {
+		return
+	}
+	a.orgs[org] = struct{}{}
+	a.counts[sigSharedOrg] = len(a.orgs)
+}
+
+func (b *relBuilder) follow(login string, targetFollows, followsTarget bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	a := b.get(login)
+	if a == nil {
+		return
+	}
+	if targetFollows {
+		a.follows = true
+	}
+	if followsTarget {
+		a.followedB = true
+	}
+}
+
+type relUser struct {
+	Login     string `json:"login"`
+	ID        int64  `json:"id"`
+	Type      string `json:"type"`
+	AvatarURL string `json:"avatar_url"`
+}
+
+type relContributor struct {
+	Login         string `json:"login"`
+	Type          string `json:"type"`
+	AvatarURL     string `json:"avatar_url"`
+	Contributions int    `json:"contributions"`
+}
+
+// coAuthorNoReply pulls a login out of a GitHub privacy address. The numeric
+// prefix is the immutable account id and the suffix is the login at the time
+// the commit was written, which is the only deterministic way to resolve a
+// Co-authored-by trailer to an account without spending a search call.
+//
+// Go uses RE2, which has no lookahead, so the login shape is validated by
+// validGitHubLogin rather than by the pattern.
+var coAuthorNoReply = regexp.MustCompile(`(?i)^(?:([0-9]+)\+)?([A-Za-z0-9-]{1,39})@users\.noreply\.github\.com$`)
+
+// validGitHubLogin applies the rules GitHub enforces on account names:
+// alphanumerics and single hyphens, never leading or trailing, at most 39
+// characters. Rejecting a malformed candidate matters because a bad login
+// would be reported as a real account.
+func validGitHubLogin(s string) bool {
+	if len(s) == 0 || len(s) > 39 {
+		return false
+	}
+	if s[0] == '-' || s[len(s)-1] == '-' {
+		return false
+	}
+	return !strings.Contains(s, "--")
+}
+
+var coAuthorTrailer = regexp.MustCompile(`^(.*?)\s*<([^>]+)>$`)
+
+// Collect implements Collector.
+func (r Relations) Collect(ctx context.Context, t *Task) error {
+	if !t.Opts.Relations {
+		t.Warn(r.Name(), "relationship ranking skipped: Options.Relations is off")
+		return nil
+	}
+	b := newRelBuilder(t.Target)
+
+	// 1. Follow graph. Cheap, and the only signal both parties opted into.
+	t.Say(r.Name(), "reading the follow graph")
+	following, err := ghclient.PaginateInto[relUser](ctx, t.Client, fmt.Sprintf("/users/%s/following", t.Target), 10)
+	if err != nil {
+		t.Warn(r.Name(), "following list failed: %v", err)
+	}
+	for _, u := range following {
+		b.follow(u.Login, true, false)
+		b.meta(u.Login, "", u.AvatarURL, u.Type)
+	}
+	followers, err := ghclient.PaginateInto[relUser](ctx, t.Client, fmt.Sprintf("/users/%s/followers", t.Target), 10)
+	if err != nil {
+		t.Warn(r.Name(), "followers list failed: %v", err)
+	}
+	for _, u := range followers {
+		b.follow(u.Login, false, true)
+		b.meta(u.Login, "", u.AvatarURL, u.Type)
+	}
+	if len(followers) == 1000 {
+		t.Warn(r.Name(), "follower list truncated at 1000 accounts: the follow signal is a floor, not a total")
+	}
+
+	// 2. Shared organizations. One call per public org.
+	for _, o := range t.SnapshotOrgs() {
+		if o.Membership != "public" {
+			continue
+		}
+		members, err := ghclient.PaginateInto[relUser](ctx, t.Client, fmt.Sprintf("/orgs/%s/public_members", o.Login), 5)
+		if err != nil {
+			t.Warn(r.Name(), "public members of %s failed: %v", o.Login, err)
+			continue
+		}
+		for _, u := range members {
+			b.org(u.Login, o.Login)
+			b.meta(u.Login, "", u.AvatarURL, u.Type)
+		}
+	}
+
+	// 3. Co-contributors. This is the core "who do they code with" signal:
+	// everyone who committed into a repository the target also committed into.
+	repos := relRepoWorklist(t)
+	if n := t.Opts.ContributorRepos; n > 0 && len(repos) > n {
+		t.Warn(r.Name(), "co-contributor scan capped at %d repositories, %d lower ranked repositories were not read", n, len(repos)-n)
+		repos = repos[:n]
+	}
+	t.Say(r.Name(), "reading contributors of %d repositories", len(repos))
+	relEachRepo(ctx, repos, 6, func(full string) {
+		people, err := ghclient.PaginateInto[relContributor](ctx, t.Client, fmt.Sprintf("/repos/%s/contributors?per_page=100", full), 2)
+		if err != nil {
+			t.Warn(r.Name(), "contributors of %s failed: %v", full, err)
+			return
+		}
+		for _, p := range people {
+			if strings.EqualFold(p.Login, t.Target) || p.Type == "Bot" || strings.HasSuffix(p.Login, "[bot]") {
+				continue
+			}
+			b.add(p.Login, sigCoContributor, 1, full)
+			b.meta(p.Login, "", p.AvatarURL, p.Type)
+		}
+	})
+
+	// 4. Co-authors. Strongest signal available, and free: the trailers are
+	// already in commit messages the commits collector fetched.
+	resolved, unresolved := 0, 0
+	for _, c := range t.SnapshotCommits() {
+		for _, trailer := range c.CoAuthors {
+			login, ok := relLoginFromTrailer(trailer)
+			if !ok {
+				unresolved++
+				continue
+			}
+			if strings.EqualFold(login, t.Target) {
+				continue
+			}
+			resolved++
+			b.add(login, sigCoAuthor, 1, c.Repo)
+		}
+	}
+	if unresolved > 0 {
+		t.Warn(r.Name(), "%d co-author trailer(s) used a real address rather than a GitHub noreply address and could not be resolved to an account without spending search calls", unresolved)
+	}
+
+	// 5. Pull requests the target opened into an account's own repository.
+	orgNames := make(map[string]struct{})
+	for _, o := range t.SnapshotOrgs() {
+		orgNames[strings.ToLower(o.Login)] = struct{}{}
+	}
+	for _, pr := range t.SnapshotPRs() {
+		owner, _, ok := strings.Cut(pr.Repo, "/")
+		if !ok || strings.EqualFold(owner, t.Target) {
+			continue
+		}
+		// An owner we already know to be an organization is not a person, so
+		// the PR says nothing about a one to one relationship.
+		if _, isOrg := orgNames[strings.ToLower(owner)]; isOrg {
+			continue
+		}
+		b.add(owner, sigPRIntoTheirs, 1, pr.Repo)
+	}
+
+	// 6. Stargazers of the target's own repositories. Weakest and most
+	// expensive signal, so it is capped hard and weighted near zero.
+	if t.Opts.StargazerRepos > 0 && t.Opts.StargazerPages > 0 {
+		own := relOwnedByStars(t)
+		if len(own) > t.Opts.StargazerRepos {
+			own = own[:t.Opts.StargazerRepos]
+		}
+		t.Say(r.Name(), "reading stargazers of %d repositories", len(own))
+		truncated := 0
+		var tmu sync.Mutex
+		relEachRepo(ctx, own, 4, func(full string) {
+			people, err := ghclient.PaginateInto[relUser](ctx, t.Client, fmt.Sprintf("/repos/%s/stargazers?per_page=100", full), t.Opts.StargazerPages)
+			if err != nil {
+				t.Warn(r.Name(), "stargazers of %s failed: %v", full, err)
+				return
+			}
+			if len(people) == t.Opts.StargazerPages*100 {
+				tmu.Lock()
+				truncated++
+				tmu.Unlock()
+			}
+			for _, u := range people {
+				b.add(u.Login, sigStargazer, 1, full)
+				b.meta(u.Login, "", u.AvatarURL, u.Type)
+			}
+		})
+		if truncated > 0 {
+			t.Warn(r.Name(), "stargazer list hit the page cap on %d repositories: star counts here are a floor, not a total", truncated)
+		}
+	} else {
+		t.Warn(r.Name(), "stargazer signal skipped by options")
+	}
+
+	relations := b.rank(t.Opts.RelationTop)
+	t.SetRelations(relations)
+
+	mutual, coAuthors := 0, 0
+	for _, rel := range relations {
+		if rel.Mutual {
+			mutual++
+		}
+		for _, s := range rel.Signals {
+			if s.Kind == sigCoAuthor {
+				coAuthors++
+			}
+		}
+	}
+	t.AddStats(
+		model.Stat{Label: "Related accounts ranked", Value: len(relations),
+			Note: "accounts with at least one measured interaction"},
+		model.Stat{Label: "Mutual follows", Value: mutual,
+			Note: "both accounts followed each other, the only signal both sides opted into"},
+		model.Stat{Label: "Direct co-authors", Value: coAuthors,
+			Note: "accounts that share a commit with the target, the strongest collaboration evidence"},
+	)
+	return nil
+}
+
+// rank converts accumulated counts into scored, sorted relations.
+func (b *relBuilder) rank(top int) []model.Relation {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	out := make([]model.Relation, 0, len(b.by))
+	for _, a := range b.by {
+		rel := model.Relation{
+			Login:      a.login,
+			Name:       a.name,
+			AvatarURL:  a.avatar,
+			Type:       a.kind,
+			Follows:    a.follows,
+			FollowedBy: a.followedB,
+			Mutual:     a.follows && a.followedB,
+		}
+
+		addSignal := func(kind string, count int, weight float64, detail string) {
+			if count <= 0 {
+				return
+			}
+			score := float64(count) * weight
+			rel.Signals = append(rel.Signals, model.RelationSignal{
+				Kind: kind, Count: count, Weight: weight, Score: score, Detail: detail,
+			})
+			rel.Score += score
+		}
+
+		switch {
+		case rel.Mutual:
+			addSignal(sigMutualFollow, 1, wMutualFollow, "both accounts follow each other")
+		case a.follows:
+			addSignal(sigFollows, 1, wFollow, "the target follows this account")
+		case a.followedB:
+			addSignal(sigFollowedBy, 1, wFollow, "this account follows the target")
+		}
+
+		addSignal(sigCoAuthor, a.counts[sigCoAuthor], wCoAuthor, "commits co-authored with the target")
+		addSignal(sigCoContributor, a.counts[sigCoContributor], wCoContributor, "repositories both accounts committed to")
+		addSignal(sigPRIntoTheirs, a.counts[sigPRIntoTheirs], wPRIntoTheirs, "pull requests the target opened into this account's repositories")
+		addSignal(sigSharedOrg, a.counts[sigSharedOrg], wSharedOrg, "organizations both accounts publicly belong to")
+		addSignal(sigStargazer, a.counts[sigStargazer], wStargazer, "repositories of the target this account starred")
+
+		if rel.Score <= 0 {
+			continue
+		}
+		rel.SharedRepos = sortedKeys(a.repos)
+		rel.SharedOrgs = sortedKeys(a.orgs)
+		// A score built only from stars or a one way follow is a weak lead, so
+		// it is labelled inferred. Anything involving shared code or a mutual
+		// follow is a directly observed interaction.
+		conf := model.Inferred
+		if a.counts[sigCoAuthor] > 0 || a.counts[sigCoContributor] > 0 || a.counts[sigPRIntoTheirs] > 0 || rel.Mutual {
+			conf = model.Verified
+		}
+		rel.Prov = Prov("relations", conf,
+			"score is a weighted sum of the signals listed on this record, not a measurement of a real world relationship")
+		out = append(out, rel)
+	}
+
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Score != out[j].Score {
+			return out[i].Score > out[j].Score
+		}
+		return strings.ToLower(out[i].Login) < strings.ToLower(out[j].Login)
+	})
+
+	if len(out) > 0 {
+		best := out[0].Score
+		for i := range out {
+			if best > 0 {
+				out[i].Normalized = out[i].Score / best * 100
+			}
+			out[i].Rank = i + 1
+		}
+	}
+	if top > 0 && len(out) > top {
+		out = out[:top]
+	}
+	return out
+}
+
+// relLoginFromTrailer resolves a Co-authored-by trailer to a login, which is
+// only deterministic for GitHub noreply addresses.
+func relLoginFromTrailer(trailer string) (string, bool) {
+	email := strings.TrimSpace(trailer)
+	if m := coAuthorTrailer.FindStringSubmatch(trailer); len(m) == 3 {
+		email = strings.TrimSpace(m[2])
+	}
+	if m := coAuthorNoReply.FindStringSubmatch(email); len(m) == 3 && validGitHubLogin(m[2]) {
+		return m[2], true
+	}
+	return "", false
+}
+
+// relRepoWorklist orders repositories by how much the target contributed to
+// them, so a capped scan reads the most informative repositories first.
+func relRepoWorklist(t *Task) []string {
+	weight := make(map[string]int)
+	for _, rc := range t.SnapshotRepoContribs() {
+		if rc.IsFork {
+			continue
+		}
+		weight[rc.Repo] += rc.Commits + rc.PRs
+	}
+	for _, r := range t.SnapshotRepos() {
+		if r.Fork {
+			continue
+		}
+		if _, ok := weight[r.FullName]; !ok {
+			weight[r.FullName] = 0
+		}
+	}
+	out := make([]string, 0, len(weight))
+	for k := range weight {
+		out = append(out, k)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if weight[out[i]] != weight[out[j]] {
+			return weight[out[i]] > weight[out[j]]
+		}
+		return out[i] < out[j]
+	})
+	return out
+}
+
+// relOwnedByStars lists repositories the target owns, most starred first.
+func relOwnedByStars(t *Task) []string {
+	type rs struct {
+		name  string
+		stars int
+	}
+	var list []rs
+	prefix := strings.ToLower(t.Target) + "/"
+	for _, r := range t.SnapshotRepos() {
+		if r.Fork || !strings.HasPrefix(strings.ToLower(r.FullName), prefix) {
+			continue
+		}
+		list = append(list, rs{r.FullName, r.Stars})
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].stars > list[j].stars })
+	out := make([]string, 0, len(list))
+	for _, v := range list {
+		if v.stars == 0 {
+			continue
+		}
+		out = append(out, v.name)
+	}
+	return out
+}
+
+// relEachRepo runs fn over repos with a bounded worker pool.
+func relEachRepo(ctx context.Context, repos []string, workers int, fn func(string)) {
+	if len(repos) == 0 {
+		return
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	ch := make(chan string)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for full := range ch {
+				if ctx.Err() != nil {
+					return
+				}
+				fn(full)
+			}
+		}()
+	}
+	for _, r := range repos {
+		select {
+		case <-ctx.Done():
+			close(ch)
+			wg.Wait()
+			return
+		case ch <- r:
+		}
+	}
+	close(ch)
+	wg.Wait()
+}
+
+func sortedKeys(m map[string]struct{}) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}

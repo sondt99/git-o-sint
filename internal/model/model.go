@@ -250,6 +250,54 @@ type Gist struct {
 	Prov        Provenance `json:"_prov"`
 }
 
+// RelationSignal is one measurable interaction channel between the target and
+// another account. Every signal keeps its raw Count so a reader can audit the
+// score instead of trusting it.
+type RelationSignal struct {
+	Kind   string  `json:"kind"`
+	Count  int     `json:"count"`
+	Weight float64 `json:"weight"`
+	Score  float64 `json:"score"`
+	Detail string  `json:"detail,omitempty"`
+}
+
+// Relation ranks how strongly the target interacts with one other account.
+//
+// The score is a weighted sum of signals, not a measurement of friendship. The
+// weights are an editorial choice and are published in Signals so the number
+// can be recomputed or disputed. Raw counts are always preserved.
+type Relation struct {
+	Login       string           `json:"login"`
+	Name        string           `json:"name,omitempty"`
+	AvatarURL   string           `json:"avatar_url,omitempty"`
+	Type        string           `json:"type,omitempty"`
+	Rank        int              `json:"rank"`
+	Score       float64          `json:"score"`
+	Normalized  float64          `json:"normalized"`
+	Mutual      bool             `json:"mutual_follow"`
+	Follows     bool             `json:"target_follows_them"`
+	FollowedBy  bool             `json:"they_follow_target"`
+	SharedRepos []string         `json:"shared_repos,omitempty"`
+	SharedOrgs  []string         `json:"shared_orgs,omitempty"`
+	Signals     []RelationSignal `json:"signals,omitempty"`
+	Prov        Provenance       `json:"_prov"`
+}
+
+// RelationStrength labels a score band, so a UI can group without inventing
+// its own thresholds.
+func (r Relation) Strength() string {
+	switch {
+	case r.Normalized >= 70:
+		return "strong"
+	case r.Normalized >= 35:
+		return "moderate"
+	case r.Normalized >= 10:
+		return "weak"
+	default:
+		return "peripheral"
+	}
+}
+
 // Stat is a counter surfaced in the summary pane.
 type Stat struct {
 	Label string `json:"label"`
@@ -284,6 +332,7 @@ type Report struct {
 	Keys         []Key              `json:"keys,omitempty"`
 	Social       []SocialAccount    `json:"social,omitempty"`
 	Identities   []Identity         `json:"identities,omitempty"`
+	Relations    []Relation         `json:"relations,omitempty"`
 	Gists        []Gist             `json:"gists,omitempty"`
 	Stats        []Stat             `json:"stats,omitempty"`
 	Warnings     []Warning          `json:"warnings,omitempty"`
