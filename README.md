@@ -19,7 +19,9 @@ git clone https://github.com/sondt99/git-o-sint && cd git-o-sint
 go build -o gosint ./cmd/gosint
 ```
 
-A token is required. Unauthenticated GitHub is 60 calls per hour, which cannot finish a scan. `gosint` reads `GITHUB_TOKEN`, `GH_TOKEN` or `GITOSINT_TOKEN`, and falls back to `gh auth token`.
+`gosint` reads `GITHUB_TOKEN`, `GH_TOKEN` or `GITOSINT_TOKEN`, and falls back to `gh auth token`.
+
+**It also runs with no token at all**, on a much smaller budget. See below.
 
 ## Use
 
@@ -32,6 +34,45 @@ gosint serve torvalds                     # local web UI on 127.0.0.1:7788
 gosint runs                               # previous runs held in the cache
 gosint show 3 --format md                 # re-render a stored run
 ```
+
+## Running without a token
+
+A token is not required, but it changes the scan enormously. Measured against the live API on 2026-12-11:
+
+| | With a token | Anonymous |
+|---|---:|---:|
+| core REST | 5000 per hour | **60 per hour** |
+| search | 30 per minute | 10 per minute |
+| GraphQL | 5000 points per hour | **0, completely unavailable** |
+
+The GraphQL figure is the one that matters. It is not a smaller budget, it is no access:
+
+```console
+$ curl -s https://api.github.com/rate_limit | jq .resources.graphql.limit
+0
+```
+
+The contributions calendar is GraphQL only, and it is the backbone for "which repositories did this person commit to, including ones they do not own". Without a token that question cannot be answered at all, so `contribs` skips itself and says so in the report warnings rather than returning an empty section that looks like an empty truth.
+
+### What still works with zero credentials
+
+These cost no API quota whatsoever, because they are plain `github.com` pages rather than API calls:
+
+| Source | Gives |
+|---|---|
+| `github.com/{user}.keys` | Public SSH keys. Used automatically in anonymous mode instead of the API endpoint |
+| `github.com/{user}.gpg` | Public GPG key block |
+| `github.com/{user}.atom` | The account's recent public activity feed, 30 entries |
+| `github.com/advisories?query=credit:{user}` | Advisory credits. Verified working with no token |
+| `github.com/{o}/{r}/commit/{sha}.patch` | Commit author email |
+
+Plus the public REST endpoints, which do spend the 60 per hour budget: profile, repositories, organizations, gists, followers and following.
+
+```bash
+gosint scan octocat --anonymous      # force anonymous even if a token is available
+```
+
+A real anonymous run of `octocat` returned the profile, 197 repositories and 8 gists, and warned clearly about everything it could not reach.
 
 ## What it collects
 

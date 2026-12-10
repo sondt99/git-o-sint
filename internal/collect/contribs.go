@@ -185,6 +185,15 @@ type contribTally struct {
 
 // Collect implements Collector.
 func (c Contribs) Collect(ctx context.Context, t *Task) error {
+	// GraphQL is not merely rate limited for an anonymous caller, it is
+	// unavailable: /rate_limit reports a graphql limit of 0 and every query
+	// returns 403. Attempting it would only produce noise.
+	if t.Anonymous() {
+		t.Warn(c.Name(), "skipped entirely: the contributions calendar is GraphQL only and GitHub gives an "+
+			"anonymous caller a GraphQL limit of 0. Without a token there is no way to enumerate which "+
+			"repositories the target committed to, which is the single biggest loss in an anonymous scan")
+		return nil
+	}
 	from, to, err := contribRange(t)
 	if err != nil {
 		return err

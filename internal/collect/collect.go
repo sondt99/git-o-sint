@@ -114,6 +114,9 @@ func (t *Task) Finish() model.Report {
 	return t.report
 }
 
+// Anonymous reports whether the scan is running without a GitHub credential.
+func (t *Task) Anonymous() bool { return t.Client.Anonymous() }
+
 // Say reports progress to whatever UI is attached.
 func (t *Task) Say(collector, format string, args ...any) {
 	if t.Progress != nil {

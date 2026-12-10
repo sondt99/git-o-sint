@@ -122,6 +122,31 @@ func (l *Limiter) Acquire(ctx context.Context, name Bucket) error {
 	}
 }
 
+// SetAnonymous switches to the budgets GitHub gives an unauthenticated
+// caller. Measured against the live API on 2026-12-11:
+//
+//	core     60 per hour   (an authenticated caller gets 5000)
+//	search   10 per minute (authenticated gets 30)
+//	graphql   0            GraphQL is entirely unavailable without a token
+//
+// Without this, an anonymous run would pace itself as if it had 5000 core
+// calls, burn its 60 in seconds and then hammer a wall it cannot see.
+func (l *Limiter) SetAnonymous() {
+	set := func(name Bucket, limit int, window, gap time.Duration) {
+		b, ok := l.buckets[name]
+		if !ok {
+			return
+		}
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		b.limit, b.remaining, b.window, b.minGap = limit, limit, window, gap
+		b.resetAt = time.Now().Add(window)
+	}
+	set(Core, 60, time.Hour, 900*time.Millisecond)
+	set(Search, 10, time.Minute, 6200*time.Millisecond)
+	set(GraphQL, 0, time.Hour, time.Second)
+}
+
 // Observe folds the server's own accounting back into our local view. The
 // server is authoritative, our counters are only a prediction.
 func (l *Limiter) Observe(name Bucket, remaining int, resetUnix int64) {

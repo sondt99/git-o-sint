@@ -135,12 +135,21 @@ func (o Orgs) enrich(ctx context.Context, t *Task, org *model.Org) {
 // collectOrgRepos pulls the organization's full repository inventory and files
 // it under the "org" relation.
 //
-// type=all is explicit because the default for this endpoint is "all" only for
-// unauthenticated callers, and a token changes what GitHub considers a sensible
-// default. Pinning it keeps results stable across authenticated and
-// unauthenticated runs.
+// type=public is deliberate, and it is a correctness decision rather than a
+// performance one.
+//
+// This endpoint answers relative to the CALLER. Measured on 2026-12-11 with a
+// token holding repo and read:org: /orgs/{org}/repos?type=all returned 27 of
+// 27 repositories as private, because the token holder is a member of that
+// organization. Those repositories would have landed in the report looking
+// exactly like public findings.
+//
+// That is backwards. This tool measures a target's PUBLIC exposure, so the
+// answer must not change depending on who happens to be running the scan. A
+// private repository is also not the target's exposure to report on, it is
+// somebody else's confidential data.
 func (o Orgs) collectOrgRepos(ctx context.Context, t *Task, org *model.Org) {
-	path := "/orgs/" + url.PathEscape(org.Login) + "/repos?type=all"
+	path := "/orgs/" + url.PathEscape(org.Login) + "/repos?type=public"
 	raw, err := ghclient.PaginateInto[orgRepoPayload](ctx, t.Client, path, 0)
 	if err != nil {
 		t.Warn(o.Name(), "org repo listing incomplete for %s (%s): %v", org.Login, path, err)
@@ -150,7 +159,14 @@ func (o Orgs) collectOrgRepos(ctx context.Context, t *Task, org *model.Org) {
 		return
 	}
 	repos := make([]model.Repo, 0, len(raw))
+	var dropped int
 	for _, r := range raw {
+		// Belt and braces behind type=public: if GitHub ever hands back a
+		// private repository, drop it rather than publish it.
+		if r.Private {
+			dropped++
+			continue
+		}
 		repos = append(repos, model.Repo{
 			FullName:      r.FullName,
 			Owner:         r.Owner.Login,
@@ -177,9 +193,12 @@ func (o Orgs) collectOrgRepos(ctx context.Context, t *Task, org *model.Org) {
 			Prov:          Prov("GET /orgs/"+org.Login+"/repos", model.Verified, "repository of an organization the target publicly belongs to"),
 		})
 	}
+	if dropped > 0 {
+		t.Warn(o.Name(), "dropped %d private repository/repositories from %s: they are visible only because the scanning token is a member of that organization, and they are not the target's public exposure", dropped, org.Login)
+	}
 	org.RepoCount = len(repos)
 	t.AddRepos(repos...)
-	t.Say(o.Name(), "%s: %d repositories", org.Login, len(repos))
+	t.Say(o.Name(), "%s: %d public repositories", org.Login, len(repos))
 }
 
 // spdxOf flattens the nullable license object into its SPDX identifier.

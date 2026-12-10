@@ -70,10 +70,6 @@ func (r *Runner) Run(ctx context.Context, target string, opts Options) (model.Re
 	if r.Client == nil {
 		return model.Report{}, errors.New("scan: nil client")
 	}
-	if r.Client.Token == "" {
-		return model.Report{}, errors.New("scan: no GitHub token found. Set GITHUB_TOKEN or run `gh auth login`. Unauthenticated is 60 calls per hour, which cannot complete a scan")
-	}
-
 	var runID int64
 	if r.Store != nil && opts.Persist {
 		if id, err := r.Store.StartRun(target); err == nil {
@@ -83,6 +79,17 @@ func (r *Runner) Run(ctx context.Context, target string, opts Options) (model.Re
 
 	task := collect.NewTask(r.Client, target, opts.Collect)
 	task.Progress = func(c, m string) { r.emit(Event{Collector: c, Message: m}) }
+
+	// An anonymous run is supported on purpose, but it is a different and much
+	// smaller thing, and the report has to say so before anyone reads it as a
+	// complete picture.
+	if r.Client.Anonymous() {
+		task.Warn("runner", "running with NO GitHub token. Measured anonymous budgets: 60 core calls per hour, "+
+			"10 search calls per minute, and GraphQL completely unavailable (limit 0). The contributions "+
+			"backbone is GraphQL only, so cross repository commit history is missing from this report. "+
+			"Set GITHUB_TOKEN or run `gh auth login` for a complete scan")
+		r.emit(Event{Collector: "runner", Message: "no token: running in reduced anonymous mode"})
+	}
 
 	pipeline := filterPipeline(collect.Pipeline(), opts.Only, opts.Skip)
 	total := len(pipeline)

@@ -187,6 +187,14 @@ func (p Profile) collectSocial(ctx context.Context, t *Task, login string) {
 }
 
 func (p Profile) collectSSHKeys(ctx context.Context, t *Task, login string) {
+	// github.com/{login}.keys serves the same key material over plain HTTP and
+	// costs no API quota at all. That is worth very little with a token and a
+	// great deal without one, where the entire hourly budget is 60 calls.
+	if t.Anonymous() {
+		if p.collectSSHKeysFree(ctx, t, login) {
+			return
+		}
+	}
 	path := "/users/" + login + "/keys"
 	var raw []sshKeyPayload
 	if err := t.Client.GetJSON(ctx, path, &raw); err != nil {
@@ -210,6 +218,38 @@ func (p Profile) collectSSHKeys(ctx context.Context, t *Task, login string) {
 	}
 	t.AddKeys(out...)
 	t.Say(p.Name(), "%d ssh key(s)", len(out))
+}
+
+// collectSSHKeysFree reads the quota free github.com/{login}.keys endpoint.
+// It reports whether it succeeded, so the caller can fall back to the API.
+func (p Profile) collectSSHKeysFree(ctx context.Context, t *Task, login string) bool {
+	const src = "https://github.com/{login}.keys"
+	body, err := t.Client.GetRaw(ctx, "https://github.com/"+login+".keys")
+	if err != nil {
+		return false
+	}
+	var out []model.Key
+	for _, line := range strings.Split(string(body), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		alg, bits := parseSSHKey(line)
+		out = append(out, model.Key{
+			Kind:      "ssh",
+			Algorithm: alg,
+			BitLength: bits,
+			Material:  line,
+			Prov: Prov(src, model.Verified,
+				"public authorized key, read from github.com rather than the API because it costs no rate limit quota"),
+		})
+	}
+	if len(out) == 0 {
+		return false
+	}
+	t.AddKeys(out...)
+	t.Say(p.Name(), "%d ssh key(s) via the quota free endpoint", len(out))
+	return true
 }
 
 // parseSSHKey splits an OpenSSH public key blob into its algorithm name and,

@@ -69,6 +69,9 @@ type Client struct {
 	Lim     *limiter.Limiter
 	Store   Cache
 	Verbose bool
+	// ForceAnonymous suppresses token discovery, for deliberately running
+	// against only the surfaces that need no credential.
+	ForceAnonymous bool
 
 	// OnCall is an optional hook for UI progress reporting.
 	OnCall func(bucket limiter.Bucket, method, url string, status int, cached bool)
@@ -86,6 +89,10 @@ func WithToken(t string) Option { return func(c *Client) { c.Token = t } }
 // WithVerbose logs every call to stderr.
 func WithVerbose(v bool) Option { return func(c *Client) { c.Verbose = v } }
 
+// WithAnonymous runs with no credential at all, using only the surfaces that
+// need none.
+func WithAnonymous(v bool) Option { return func(c *Client) { c.ForceAnonymous = v } }
+
 // New builds a client, discovering a token if one was not supplied.
 func New(opts ...Option) *Client {
 	c := &Client{
@@ -95,11 +102,22 @@ func New(opts ...Option) *Client {
 	for _, o := range opts {
 		o(c)
 	}
-	if c.Token == "" {
+	if c.Token == "" && !c.ForceAnonymous {
 		c.Token = DiscoverToken()
+	}
+	if c.Token == "" {
+		// GitHub answers an unauthenticated caller with a far smaller budget,
+		// so the limiter has to be told before the first call rather than
+		// discovering it through 403s.
+		c.Lim.SetAnonymous()
 	}
 	return c
 }
+
+// Anonymous reports whether this client has no credential. Collectors use it
+// to skip surfaces that cannot work at all without one, instead of generating
+// a storm of 403s.
+func (c *Client) Anonymous() bool { return c.Token == "" }
 
 // DiscoverToken looks for a token in the environment, then falls back to the
 // gh CLI. Running unauthenticated is 60 calls per hour and makes this tool

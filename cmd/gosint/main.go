@@ -59,9 +59,11 @@ COLLECTORS
   %s
 
 AUTH
-  A token is required. Unauthenticated GitHub is 60 calls per hour, which
-  cannot finish a scan. gosint reads GITHUB_TOKEN, GH_TOKEN or GITOSINT_TOKEN,
-  and falls back to "gh auth token".
+  gosint reads GITHUB_TOKEN, GH_TOKEN or GITOSINT_TOKEN, and falls back to
+  "gh auth token". It also runs with no token at all, on a much smaller
+  budget: 60 core calls per hour, 10 search calls per minute, and no GraphQL,
+  which means no cross repository contribution history. Use --anonymous to
+  force that mode even when a token is available.
 
 Run "gosint <command> -h" for the flags of one command.
 `, version, strings.Join(scan.Names(), ", "))
@@ -105,6 +107,7 @@ type commonFlags struct {
 	fs *flag.FlagSet
 
 	token     string
+	anonymous bool
 	cachePath string
 	noCache   bool
 	verbose   bool
@@ -132,6 +135,7 @@ type commonFlags struct {
 func newCommonFlags(name string) *commonFlags {
 	c := &commonFlags{fs: flag.NewFlagSet(name, flag.ContinueOnError)}
 	c.fs.StringVar(&c.token, "token", "", "GitHub token (default: GITHUB_TOKEN, GH_TOKEN, or gh auth token)")
+	c.fs.BoolVar(&c.anonymous, "anonymous", false, "run with no credential at all, using only surfaces that need none (heavily reduced)")
 	c.fs.StringVar(&c.cachePath, "cache", "", "cache database path (default: user cache dir)")
 	c.fs.BoolVar(&c.noCache, "no-cache", false, "ignore the cache and refetch everything")
 	c.fs.BoolVar(&c.verbose, "verbose", false, "log every API call to stderr")
@@ -205,19 +209,22 @@ func (c *commonFlags) build() (*ghclient.Client, *store.Store, error) {
 		}
 		st = s
 	}
-	opts := []ghclient.Option{ghclient.WithVerbose(c.verbose)}
-	if c.token != "" {
+	opts := []ghclient.Option{ghclient.WithVerbose(c.verbose), ghclient.WithAnonymous(c.anonymous)}
+	if c.token != "" && !c.anonymous {
 		opts = append(opts, ghclient.WithToken(c.token))
 	}
 	if st != nil {
 		opts = append(opts, ghclient.WithStore(st))
 	}
 	client := ghclient.New(opts...)
-	if client.Token == "" {
-		if st != nil {
-			st.Close()
-		}
-		return nil, nil, errors.New("no GitHub token found. Set GITHUB_TOKEN or run `gh auth login`")
+	if client.Anonymous() {
+		// Supported, but it is a much smaller scan and the operator should
+		// know that before they read the report, not after.
+		fmt.Fprintln(os.Stderr,
+			"warning: no GitHub token. Anonymous budgets are 60 core calls per hour, 10 search\n"+
+				"         calls per minute, and GraphQL is unavailable, so cross repository\n"+
+				"         contribution history cannot be collected. Run `gh auth login` or set\n"+
+				"         GITHUB_TOKEN for a full scan.")
 	}
 	return client, st, nil
 }
