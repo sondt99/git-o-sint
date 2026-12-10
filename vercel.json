@@ -3,7 +3,7 @@
   "buildCommand": "mkdir -p public && cp web/assets/index.html public/index.html",
   "outputDirectory": "public",
   "functions": {
-    "api/scan/index.go": { "maxDuration": 300, "memory": 1024 },
+    "api/scan/index.go": { "maxDuration": 300, "memory": 512 },
     "api/meta/index.go": { "maxDuration": 15, "memory": 512 }
   },
   "headers": [
