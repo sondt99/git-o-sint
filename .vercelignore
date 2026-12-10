@@ -1,7 +1,9 @@
+# Keep the function bundle small. Anything the Go build genuinely needs must
+# stay: the handlers under api/, the packages they import, go.mod and go.sum.
 .github/
 docs/
 *.md
 !README.md
 cache.db
-gosint
-dist/
+/gosint
+/dist/

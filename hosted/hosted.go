@@ -7,10 +7,19 @@
 // cache. So the hosted path runs a BOUNDED scan and says so in the response,
 // rather than pretending it did the same work the CLI does.
 //
-// The entrypoints under api/ are one line each: Vercel's Go runtime wants one
-// exported handler per file, and two exported handlers in one package is
-// ambiguous, so each route gets its own directory and the real work lives
-// here.
+// The entrypoints under api/ are one line each, for two reasons measured on a
+// real deployment:
+//
+//  1. Vercel's Go runtime wants exactly one exported handler per file, so two
+//     exported handlers in one package is ambiguous. Each route gets its own
+//     directory.
+//  2. That runtime compiles the handler inside a SYNTHETIC module (the build
+//     log shows "imports handler/api/meta"), not inside this one. Go's
+//     internal rule is evaluated against the importing path, so an entrypoint
+//     cannot import anything under internal/. That is why this package sits at
+//     the module root rather than in internal/, while everything it depends on
+//     may stay internal: the edge from here into internal/ is still inside
+//     this module and remains legal.
 package hosted
 
 import (

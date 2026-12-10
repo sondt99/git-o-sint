@@ -4,7 +4,7 @@ package handler
 import (
 	"net/http"
 
-	"github.com/sondt99/git-o-sint/internal/hosted"
+	"github.com/sondt99/git-o-sint/hosted"
 )
 
 // Handler reports the deployment mode and its limits.
