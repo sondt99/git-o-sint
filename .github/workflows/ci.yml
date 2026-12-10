@@ -41,7 +41,7 @@ jobs:
       # Project style rule: em-dash and en-dash are banned everywhere.
       - name: No em-dash or en-dash
         run: |
-          if grep -rnP '[\x{2013}\x{2014}]' --exclude-dir=.git --exclude-dir=.github . ; then
+          if grep -rnP '[\x{2013}\x{2014}]' --exclude-dir=.git --exclude-dir=.github --exclude-dir=node_modules . ; then
             echo "Found an em-dash or en-dash. Use a colon, a comma, parentheses or a plain hyphen."
             exit 1
           fi
@@ -54,6 +54,25 @@ jobs:
             echo "A serverless function has no disk, so the transport must stay decoupled from the store."
             exit 1
           fi
+
+  # The web UI is TypeScript, and its build output is committed so the Go
+  # binary can embed it without Node. This job proves the source still type
+  # checks and builds; it does not gate on the committed output matching.
+  ui:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web/ui
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/ui/package-lock.json
+      - run: npm ci
+      - name: Type check and build
+        run: npm run build
 
   # The advisory credit search is the only HTML surface in the tool, so it is
   # the only thing that can break silently when GitHub changes a page. This

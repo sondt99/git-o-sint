@@ -28,3 +28,10 @@ vendor/
 out/
 output/
 *.log
+
+# Front end toolchain. The built assets under web/assets are committed on
+# purpose, so `go build` works with no Node installed.
+web/ui/node_modules/
+web/ui/.vite/
+public/
+.vercel/

@@ -1,0 +1,777 @@
+import {
+  confidenceOf,
+  day,
+  escapeHtml,
+  num,
+  repoPath,
+  safeUrl,
+  subject,
+  uniq,
+} from "./format";
+import type { Provenance, Relation, Report } from "./types";
+
+/**
+ * The same records are set two ways. On a wide screen they are a table. On a
+ * narrow one a ten column table does not become readable by scrolling
+ * sideways, so each record is re-set as an entry: its name first, then only
+ * the facts that actually have a value.
+ */
+export type Layout = "table" | "entries";
+
+export interface Section {
+  key: string;
+  title: string;
+  count(report: Report): number;
+  /** Name of the matching CSV table on the server, when this section has one. */
+  csv?: string;
+}
+
+export const SECTIONS: Section[] = [
+  { key: "summary", title: "Summary", count: () => 0 },
+  { key: "advisories", title: "Advisories", count: (r) => r.advisories?.length ?? 0, csv: "advisories" },
+  { key: "relations", title: "Relationships", count: (r) => r.relations?.length ?? 0, csv: "relations" },
+  { key: "orgs", title: "Organizations", count: (r) => r.orgs?.length ?? 0, csv: "orgs" },
+  { key: "repos", title: "Repositories", count: (r) => r.repos?.length ?? 0, csv: "repos" },
+  { key: "contributions", title: "Contributions", count: (r) => r.contributions?.length ?? 0, csv: "contribs" },
+  { key: "commits", title: "Commits", count: (r) => r.commits?.length ?? 0, csv: "commits" },
+  { key: "prs", title: "Pull requests", count: (r) => r.pull_requests?.length ?? 0, csv: "prs" },
+  { key: "releases", title: "Releases", count: (r) => r.releases?.length ?? 0 },
+  { key: "emails", title: "Email addresses", count: (r) => r.emails?.length ?? 0, csv: "emails" },
+  { key: "identities", title: "Other accounts", count: (r) => r.identities?.length ?? 0 },
+  { key: "keys", title: "Published keys", count: (r) => r.keys?.length ?? 0 },
+  { key: "warnings", title: "Gaps", count: (r) => r.warnings?.length ?? 0 },
+];
+
+export function sectionByKey(key: string): Section {
+  return SECTIONS.find((s) => s.key === key) ?? (SECTIONS[0] as Section);
+}
+
+/* ------------------------------------------------------------- ledger --- */
+
+/**
+ * How a column behaves once the table becomes a list of entries:
+ * title is the entry's name, aside sits beside the name, fact is a labelled
+ * value, plain is a value clear enough to stand without its label.
+ */
+type Role = "title" | "aside" | "fact" | "plain";
+
+interface Column {
+  label: string;
+  role: Role;
+  /** Label used in an entry. Defaults to the column label, lower cased. */
+  short?: string;
+  num?: boolean;
+  width?: string;
+  /** Supporting text, set in the secondary colour. */
+  quiet?: boolean;
+}
+
+interface LedgerOptions {
+  /** A reference list rather than records about the account. */
+  quiet?: boolean;
+}
+
+interface Cell {
+  html: string;
+  /** Nothing worth showing: an empty string or a zero count. */
+  blank: boolean;
+}
+
+interface Row {
+  cells: Cell[];
+  prov?: Provenance;
+}
+
+const text = (value: string | undefined): Cell => ({
+  html: escapeHtml(value ?? ""),
+  blank: !value,
+});
+
+const code = (value: string | undefined): Cell => ({
+  html: value ? `<span class="data">${escapeHtml(value)}</span>` : "",
+  blank: !value,
+});
+
+const count = (value: number | undefined): Cell => ({ html: num(value), blank: !value });
+
+const raw = (html: string, blank = false): Cell => ({ html, blank });
+
+/** A link, but only to an inert http or https address. Anything else is text. */
+function link(href: string | undefined, label: string, extra = ""): string {
+  const url = safeUrl(href);
+  if (!url) return escapeHtml(label);
+  return `<a class="link${extra ? ` ${extra}` : ""}" href="${escapeHtml(url)}" target="_blank" rel="noreferrer noopener">${escapeHtml(label)}</a>`;
+}
+
+function github(path: string, label: string, extra = ""): string {
+  const clean = path
+    .split("/")
+    .map((part) => encodeURIComponent(part))
+    .join("/");
+  return link(`https://github.com/${clean}`, label, extra);
+}
+
+function markOf(prov: Provenance | undefined): string {
+  if (!prov) return "";
+  return confidenceOf(prov) === "inferred" ? "mark mark-inferred" : "mark mark-verified";
+}
+
+/** The mark is visual only, so the same fact is spoken for screen readers. */
+function spoken(prov: Provenance | undefined): string {
+  return prov && confidenceOf(prov) === "inferred"
+    ? `<span class="sr-only">Inferred, not confirmed: </span>`
+    : "";
+}
+
+function ledger(cols: Column[], rows: Row[], layout: Layout, options: LedgerOptions = {}): string {
+  return layout === "entries" ? asEntries(cols, rows, options) : asTable(cols, rows);
+}
+
+function asTable(allCols: Column[], allRows: Row[]): string {
+  // A column that is empty in every row is dropped rather than drawn as a
+  // strip of blank cells, for example organization names when none were read.
+  const keep = allCols.map((_, i) => i === 0 || allRows.some((r) => !(r.cells[i]?.blank ?? true)));
+  const cols = allCols.filter((_, i) => keep[i]);
+  const rows = allRows.map((r) => ({ ...r, cells: r.cells.filter((_, i) => keep[i]) }));
+
+  const marked = rows.some((r) => r.prov);
+  const head = cols
+    .map(
+      (c) =>
+        `<th scope="col"${c.num ? ' class="num"' : ""}${c.width ? ` style="width:${c.width}"` : ""}>${escapeHtml(c.label)}</th>`,
+    )
+    .join("");
+  const body = rows
+    .map((row) => {
+      const cells = row.cells
+        .map((cell, i) => {
+          const col = cols[i];
+          const classes = [col?.num ? "num" : "", col?.quiet ? "quiet" : "", i === 0 ? markOf(row.prov) : ""]
+            .filter(Boolean)
+            .join(" ");
+          const lead = i === 0 ? spoken(row.prov) : "";
+          // A zero in a count column is left visually empty so the non zero
+          // values stand out, and is still announced to a screen reader.
+          const inner = cell.blank && col?.num ? `<span class="sr-only">0</span>` : cell.html;
+          return `<td${classes ? ` class="${classes}"` : ""}>${lead}${inner}</td>`;
+        })
+        .join("");
+      return `<tr data-row>${cells}</tr>`;
+    })
+    .join("");
+  // A table with only a few columns is held to a readable width. Stretched
+  // across a wide screen, its first and last columns end up so far apart
+  // that the eye loses the row in between.
+  const width = cols.length <= 4 ? " max-w-[62rem]" : "";
+  return `<div class="overflow-x-auto${width}"><table class="ledger${marked ? "" : " ledger-plain"}"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`;
+}
+
+function asEntries(cols: Column[], rows: Row[], options: LedgerOptions): string {
+  const titleAt = Math.max(0, cols.findIndex((c) => c.role === "title"));
+  const asideAt = cols.findIndex((c) => c.role === "aside");
+
+  const items = rows
+    .map((row) => {
+      const title = row.cells[titleAt]?.html ?? "";
+      const asideCell = asideAt >= 0 ? row.cells[asideAt] : undefined;
+      const asideCol = asideAt >= 0 ? cols[asideAt] : undefined;
+      const aside =
+        asideCell && asideCol && !asideCell.blank
+          ? `<div class="entry-aside">${
+              asideCol.short ? `<span class="k">${escapeHtml(asideCol.short)}</span>` : ""
+            }${asideCell.html}</div>`
+          : "";
+
+      const facts = row.cells
+        .map((cell, i) => {
+          const col = cols[i];
+          if (!col || i === titleAt || i === asideAt || cell.blank) return "";
+          if (col.role === "plain") return `<li>${cell.html}</li>`;
+          const label = col.short ?? col.label.toLowerCase();
+          return `<li><span class="k">${escapeHtml(label)}</span>${cell.html}</li>`;
+        })
+        .join("");
+
+      return `<li class="entry ${markOf(row.prov)}" data-row>
+        <div class="entry-head"><div class="entry-title">${spoken(row.prov)}${title}</div>${aside}</div>
+        ${facts ? `<ul class="entry-facts">${facts}</ul>` : ""}
+      </li>`;
+    })
+    .join("");
+  return `<ul class="entries${options.quiet ? " entries-quiet" : ""}">${items}</ul>`;
+}
+
+/* ---------------------------------------------------------- furniture --- */
+
+/**
+ * A section heading. The note is the one thing a reader needs before the
+ * records; anything longer goes behind `more`, so a phone shows data on the
+ * first screen instead of eight lines of method.
+ */
+function heading(title: string, note?: string, more?: { label: string; body: string }): string {
+  return `<header class="mb-5 max-w-[64ch]">
+    <h2 id="pane-title" class="text-2xl font-semibold tracking-tight">${escapeHtml(title)}</h2>
+    ${note ? `<p class="mt-2 text-[0.9375rem] leading-relaxed text-ink-soft">${note}</p>` : ""}
+    ${
+      more
+        ? `<details class="disclosure mt-2 text-[0.9375rem] leading-relaxed">
+             <summary class="link">${escapeHtml(more.label)}</summary>
+             <p class="mt-2 text-ink-soft">${more.body}</p>
+           </details>`
+        : ""
+    }
+  </header>`;
+}
+
+/** An empty section always says why it is empty and, where it can, what would fill it. */
+function nothing(message: string): string {
+  return `<p class="mark mark-blocked max-w-[60ch] py-0.5 text-[0.9375rem] leading-relaxed text-ink-soft">${message}</p>`;
+}
+
+function bar(percent: number, tone: "signal" | "ink"): string {
+  const width = Math.max(3, Math.min(100, Math.round(percent)));
+  const colour = tone === "signal" ? "bg-signal" : "bg-ink-soft";
+  return `<span aria-hidden="true" class="meter"><span class="${colour}" style="width:${width}%"></span></span>`;
+}
+
+function severityHtml(severity: string | undefined): Cell {
+  const value = severity ?? "";
+  const level = value.toLowerCase();
+  const tone =
+    level === "critical" || level === "high"
+      ? "text-alert font-medium"
+      : level === "medium"
+        ? "text-caution"
+        : "";
+  return raw(`<span class="${tone}">${escapeHtml(value)}</span>`, !value);
+}
+
+/**
+ * The band comes from the server. The fallback mirrors its absolute
+ * thresholds for reports saved before the field existed.
+ */
+function strengthOf(r: Relation): string {
+  if (r.strength) return r.strength;
+  if (r.score >= 40) return "strong";
+  if (r.score >= 20) return "moderate";
+  if (r.score >= 10) return "weak";
+  return "peripheral";
+}
+
+function signalCounts(r: Relation): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const s of r.signals ?? []) out[s.kind] = s.count;
+  return out;
+}
+
+function sentence(value: string): string {
+  return value ? value.charAt(0).toUpperCase() + value.slice(1) : value;
+}
+
+/* ------------------------------------------------------------ sections --- */
+
+export function renderSection(key: string, report: Report, layout: Layout): string {
+  switch (key) {
+    case "advisories":
+      return advisories(report, layout);
+    case "relations":
+      return relations(report, layout);
+    case "orgs":
+      return orgs(report, layout);
+    case "repos":
+      return repos(report, layout);
+    case "contributions":
+      return contributions(report, layout);
+    case "commits":
+      return commits(report, layout);
+    case "prs":
+      return pullRequests(report, layout);
+    case "releases":
+      return releases(report, layout);
+    case "emails":
+      return emails(report, layout);
+    case "identities":
+      return identities(report, layout);
+    case "keys":
+      return keys(report, layout);
+    case "warnings":
+      return gaps(report);
+    default:
+      return summary(report, layout);
+  }
+}
+
+function summary(r: Report, layout: Layout): string {
+  const p = r.profile;
+  const facts: Array<[string, string]> = [];
+  if (p) {
+    const add = (label: string, html: string) => {
+      if (html) facts.push([label, html]);
+    };
+    add("Name", escapeHtml(p.name ?? ""));
+    add("Account number", code(String(p.id)).html);
+    add("Company", escapeHtml(p.company ?? ""));
+    add("Based in", escapeHtml(p.location ?? ""));
+    add("Joined", code(day(p.created_at)).html);
+    add("Website", p.blog ? link(p.blog, p.blog) : "");
+    add("Public email", p.email ? code(p.email).html : "");
+    add(
+      "Elsewhere",
+      (r.social ?? []).map((s) => link(s.url, s.provider)).join(", "),
+    );
+  }
+
+  const statRows: Row[] = (r.stats ?? []).map((s) => ({
+    cells: [text(sentence(s.label)), count(s.value), text(sentence(s.note ?? ""))],
+  }));
+  // A zero is a finding here, so counts are never treated as blank.
+  for (const row of statRows) {
+    const value = row.cells[1];
+    if (value) value.blank = false;
+  }
+
+  return `<h2 id="pane-title" class="sr-only">Summary</h2>
+    ${p?.bio ? `<p class="mb-7 max-w-[56ch] text-lg leading-relaxed">${escapeHtml(p.bio)}</p>` : ""}
+    ${
+      facts.length
+        ? `<dl class="mb-10 grid max-w-[64ch] grid-cols-[minmax(6.5rem,auto)_minmax(0,1fr)] gap-x-6 text-[0.9375rem]">
+            ${facts
+              .map(
+                ([k, v]) =>
+                  `<dt class="border-t border-rule-soft py-2 text-ink-soft">${escapeHtml(k)}</dt>
+                   <dd class="border-t border-rule-soft py-2 [overflow-wrap:anywhere]">${v}</dd>`,
+              )
+              .join("")}
+          </dl>`
+        : ""
+    }
+    ${
+      statRows.length
+        ? `<div class="max-w-[60rem]"><h3 class="mb-3 text-base font-semibold">What the scan counted</h3>${ledger(
+            [
+              { label: "Measure", role: "title" },
+              { label: "Count", role: "aside", num: true, width: "7rem" },
+              { label: "What it means", role: "plain", quiet: true },
+            ],
+            statRows,
+            layout,
+            { quiet: true },
+          )}</div>`
+        : nothing("The scan produced no counts. Open Gaps to see what stopped it.")
+    }`;
+}
+
+function advisories(r: Report, layout: Layout): string {
+  const rows: Row[] = (r.advisories ?? []).map((a) => ({
+    prov: a._prov,
+    cells: [
+      raw(link(a.url ?? `https://github.com/advisories/${a.ghsa_id}`, a.ghsa_id, "data")),
+      severityHtml(a.severity),
+      code(a.cve_id),
+      raw(a.repository ? link(a.repository, repoPath(a.repository)) : "", !a.repository),
+      text(a.target_role),
+      code(day(a.published_at)),
+    ],
+  }));
+  return (
+    heading(
+      "Security advisories crediting this account",
+      "Each one names this account in its credits. A dashed mark means the advisory was listed by the credit search but its full record was not read.",
+      {
+        label: "How these were found",
+        body: "GitHub has no API for finding advisories by who is credited: its GraphQL advisory type has no credits field, and the credit parameter on the REST list is silently ignored. So the advisory database is searched for the login, and each match is then read through the API for its credits, severity and the repository it affects. Any match whose credits turn out not to include the account is dropped.",
+      },
+    ) +
+    (rows.length
+      ? ledger(
+          [
+            { label: "Advisory", role: "title" },
+            { label: "Severity", role: "aside" },
+            { label: "CVE", role: "plain" },
+            { label: "Affected repository", role: "fact", short: "in" },
+            { label: "Role", role: "fact", short: "as" },
+            { label: "Published", role: "plain" },
+          ],
+          rows,
+          layout,
+        )
+      : nothing("No advisory credits. The advisory search ran and matched nothing, which is a real answer and not a gap."))
+  );
+}
+
+function relations(r: Report, layout: Layout): string {
+  const rows: Row[] = (r.relations ?? []).map((v) => {
+    const sig = signalCounts(v);
+    const follow = v.mutual_follow
+      ? "follow each other"
+      : v.target_follows_them
+        ? "followed by this account"
+        : v.they_follow_target
+          ? "follows this account"
+          : "";
+    return {
+      prov: v._prov,
+      cells: [
+        raw(`<span class="data">${num(v.rank)}</span>`),
+        raw(
+          // The person's name where it is known, with the username beside it.
+          // Without a token only the username is available.
+          v.name
+            ? `${escapeHtml(v.name)} <span class="text-ink-soft">${github(v.login, v.login)}</span>`
+            : github(v.login, v.login),
+        ),
+        raw(
+          `${bar(v.normalized, "signal")} <span class="data ml-1.5">${Math.round(v.score)}</span>`,
+        ),
+        text(strengthOf(v)),
+        count(sig["co_author"]),
+        count(sig["co_contributor"]),
+        count(sig["pr_into_their_repo"]),
+        count(sig["shared_org"]),
+        count(sig["starred_their_repos"]),
+        text(follow),
+      ],
+    };
+  });
+  return (
+    heading(
+      "Who this account actually works with",
+      "Ranked by a score built from measured interactions. It is a weighted sum, not a measurement of a real relationship, and every count behind it is shown so it can be recomputed or disputed.",
+      {
+        label: "How the score is worked out",
+        body: "Each interaction adds a fixed weight. A commit written together adds 12, following each other 10, a pull request into their repository 6, a repository both committed to 5, a shared organization 4, a one way follow 3, and a star 1. Strength is read straight off the score: 40 or more is strong, 20 moderate, 10 weak. Ten is where weak begins because following each other, with no measured work together, scores exactly that.",
+      },
+    ) +
+    (rows.length
+      ? ledger(
+          [
+            { label: "Rank", role: "fact", width: "3.5rem" },
+            { label: "Account", role: "title" },
+            { label: "Score", role: "aside", num: true, width: "9.5rem" },
+            { label: "Strength", role: "plain" },
+            { label: "Co-authored", role: "fact", num: true },
+            { label: "Shared repos", role: "fact", num: true },
+            { label: "Pull requests", role: "fact", num: true },
+            { label: "Shared orgs", role: "fact", num: true },
+            { label: "Stars", role: "fact", num: true },
+            { label: "Follow", role: "plain" },
+          ],
+          rows,
+          layout,
+        )
+      : nothing("No interactions were measured for this account."))
+  );
+}
+
+function orgs(r: Report, layout: Layout): string {
+  const rows: Row[] = (r.orgs ?? []).map((o) => ({
+    prov: o._prov,
+    cells: [
+      raw(github(o.login, o.login)),
+      text(o.name),
+      text(o.membership === "inferred" ? "inferred from commits" : "listed publicly"),
+      count(o.repo_count),
+    ],
+  }));
+  return (
+    heading(
+      "Organizations",
+      "A dashed mark is an inferred membership: the account commits into that organization without listing it publicly. Treat it as a lead, never as a confirmed fact.",
+    ) +
+    (rows.length
+      ? ledger(
+          [
+            { label: "Organization", role: "title" },
+            { label: "Name", role: "plain" },
+            { label: "Membership", role: "plain" },
+            { label: "Repositories", role: "fact", num: true, short: "repositories" },
+          ],
+          rows,
+          layout,
+        )
+      : nothing("No organizations surfaced. GitHub hides memberships unless the member publishes them, so this is a floor and not a count."))
+  );
+}
+
+function repos(r: Report, layout: Layout): string {
+  const list = [...(r.repos ?? [])].sort((a, b) => b.stargazers_count - a.stargazers_count);
+  const rows: Row[] = list.map((x) => {
+    const flags = [x.fork ? "fork" : "", x.archived ? "archived" : ""].filter(Boolean).join(", ");
+    const relation =
+      x.relation === "org" ? "organization" : x.relation === "contributed" ? "contributed to" : x.relation;
+    return {
+      prov: x._prov,
+      cells: [
+        raw(github(x.full_name, x.full_name)),
+        count(x.stargazers_count),
+        text(relation),
+        text(x.language),
+        code(day(x.pushed_at)),
+        text(flags),
+      ],
+    };
+  });
+  return (
+    heading("Repositories", "Owned, organization and contributed repositories, most starred first. Private repositories are never included.") +
+    (rows.length
+      ? ledger(
+          [
+            { label: "Repository", role: "title" },
+            { label: "Stars", role: "aside", num: true, short: "stars" },
+            { label: "Relation", role: "plain" },
+            { label: "Language", role: "plain" },
+            { label: "Last push", role: "fact", short: "pushed" },
+            { label: "State", role: "plain" },
+          ],
+          rows,
+          layout,
+        )
+      : nothing("No repositories were read."))
+  );
+}
+
+function contributions(r: Report, layout: Layout): string {
+  const years = [...(r.contributions ?? [])].sort((a, b) => b.year - a.year);
+  const hidden = years.reduce((sum, c) => sum + (c.private_contributions || 0), 0);
+  const peak = Math.max(1, ...years.map((c) => c.commits));
+  const rows: Row[] = years.map((c) => ({
+    prov: c._prov,
+    cells: [
+      raw(`<span class="data">${c.year}</span>`),
+      raw(`${bar((c.commits / peak) * 100, "ink")} <span class="data ml-1.5">${num(c.commits)}</span>`),
+      count(c.prs),
+      count(c.reviews),
+      count(c.issues),
+      count(c.private_contributions),
+      raw(c.saturated ? `<span class="text-caution">over 100 repositories, list cut short</span>` : "", !c.saturated),
+    ],
+  }));
+  const note = hidden
+    ? `${num(hidden)} contributions are private. GitHub exposes that count and nothing else: which repositories they belong to is not available at any permission level, not even to the account's owner.`
+    : "Yearly volume from the contributions calendar, which also covers repositories this account does not own.";
+  return (
+    heading("Contributions by year", note) +
+    (rows.length
+      ? ledger(
+          [
+            { label: "Year", role: "title" },
+            { label: "Commits", role: "aside", num: true, width: "11rem", short: "commits" },
+            { label: "Pull requests", role: "fact", num: true },
+            { label: "Reviews", role: "fact", num: true },
+            { label: "Issues", role: "fact", num: true },
+            { label: "Private", role: "fact", num: true },
+            { label: "Note", role: "plain" },
+          ],
+          rows,
+          layout,
+        )
+      : nothing("Contribution history could not be read. It comes from GraphQL only, and GitHub gives a caller without a token a GraphQL allowance of zero. Scan again with a token to fill this in."))
+  );
+}
+
+function commits(r: Report, layout: Layout): string {
+  const all = r.commits ?? [];
+  const shown = all.slice(0, 1500);
+  const rows: Row[] = shown.map((c) => ({
+    prov: c._prov,
+    cells: [
+      raw(
+        `${code(c.sha.slice(0, 8)).html}${c.gpg_verified ? ` <span class="text-good">signed</span>` : ""}`,
+      ),
+      text(c.repo),
+      code(day(c.authored_at)),
+      code(c.author_email),
+      text(subject(c.message).slice(0, 110)),
+    ],
+  }));
+  return (
+    heading(
+      "Commits",
+      `Counted once per commit hash. A commit reachable through many forks is still one commit, which is why this is far smaller than a raw search would claim.${
+        all.length > shown.length ? ` Showing the newest ${num(shown.length)} of ${num(all.length)}; the data file has them all.` : ""
+      }`,
+    ) +
+    (rows.length
+      ? ledger(
+          [
+            { label: "Hash", role: "plain" },
+            { label: "Repository", role: "plain" },
+            { label: "Authored", role: "aside" },
+            { label: "Author address", role: "plain" },
+            { label: "Subject", role: "title" },
+          ],
+          rows,
+          layout,
+        )
+      : nothing("Commit detail was not collected. A hosted scan skips it to stay inside the time limit; the command line tool walks it in full."))
+  );
+}
+
+function pullRequests(r: Report, layout: Layout): string {
+  const rows: Row[] = (r.pull_requests ?? []).map((p) => ({
+    prov: p._prov,
+    cells: [
+      text(p.repo),
+      raw(link(p.url, `#${p.number}`, "data")),
+      raw(
+        p.merged
+          ? `<span class="text-good">merged</span>`
+          : `<span class="text-ink-soft">${escapeHtml(p.state)}</span>`,
+      ),
+      text(p.title),
+      code(day(p.created_at)),
+    ],
+  }));
+  return (
+    heading("Pull requests") +
+    (rows.length
+      ? ledger(
+          [
+            { label: "Repository", role: "plain" },
+            { label: "Number", role: "aside" },
+            { label: "State", role: "plain" },
+            { label: "Title", role: "title" },
+            { label: "Opened", role: "plain" },
+          ],
+          rows,
+          layout,
+        )
+      : nothing("Pull request history was not collected. It needs the search API, which a hosted scan skips; the command line tool reads it in full."))
+  );
+}
+
+function releases(r: Report, layout: Layout): string {
+  const rows: Row[] = (r.releases ?? []).map((x) => ({
+    prov: x._prov,
+    cells: [text(x.repo), code(x.tag_name), text(x.name), code(day(x.published_at))],
+  }));
+  return (
+    heading("Releases cut by this account") +
+    (rows.length
+      ? ledger(
+          [
+            { label: "Repository", role: "title" },
+            { label: "Tag", role: "aside" },
+            { label: "Name", role: "plain" },
+            { label: "Published", role: "plain" },
+          ],
+          rows,
+          layout,
+        )
+      : nothing("No releases are attributed to this account in the repositories that were checked."))
+  );
+}
+
+function emails(r: Report, layout: Layout): string {
+  const rows: Row[] = (r.emails ?? []).map((e) => ({
+    prov: e._prov,
+    cells: [
+      raw(
+        `${code(e.address).html}${e.github_noreply ? ` <span class="text-ink-soft">privacy address</span>` : ""}`,
+      ),
+      count(e.count),
+      text((e.names ?? []).join(", ")),
+      text(uniq((e.sources ?? []).map((s) => s.kind)).join(", ")),
+      code(day(e.first_seen)),
+      code(day(e.last_seen)),
+    ],
+  }));
+  return (
+    heading(
+      "Email addresses",
+      "Read from commit metadata, published GPG keys and the profile. A privacy address carries the account's permanent number, which survives a change of username.",
+    ) +
+    (rows.length
+      ? ledger(
+          [
+            { label: "Address", role: "title" },
+            { label: "Sightings", role: "aside", num: true, short: "seen" },
+            { label: "Names used", role: "fact", short: "as" },
+            { label: "Found in", role: "fact", short: "from" },
+            { label: "First seen", role: "fact", short: "first" },
+            { label: "Last seen", role: "fact", short: "last" },
+          ],
+          rows,
+          layout,
+        )
+      : nothing("No addresses surfaced. Commit metadata is the main source, so this fills in once commit detail is collected."))
+  );
+}
+
+function identities(r: Report, layout: Layout): string {
+  const rows: Row[] = (r.identities ?? []).map((i) => ({
+    prov: i._prov,
+    cells: [raw(github(i.login, i.login)), text(i.pivot), code(i.via)],
+  }));
+  return (
+    heading(
+      "Possible other accounts",
+      "A matching name is a lead, not an identity, and is marked dashed. Only a matching address is treated as confirmed, because GitHub itself resolved that address to the account.",
+    ) +
+    (rows.length
+      ? ledger(
+          [
+            { label: "Account", role: "title" },
+            { label: "Matched on", role: "fact", short: "matched on" },
+            { label: "Value", role: "plain" },
+          ],
+          rows,
+          layout,
+        )
+      : nothing("No other accounts were matched. Identity matching uses the search API and is skipped in a hosted scan."))
+  );
+}
+
+function keys(r: Report, layout: Layout): string {
+  const rows: Row[] = (r.keys ?? []).map((k) => ({
+    prov: k._prov,
+    cells: [
+      text(k.kind.toUpperCase()),
+      text(k.algorithm),
+      code(k.fingerprint),
+      text((k.emails ?? []).join(", ")),
+    ],
+  }));
+  return (
+    heading(
+      "Published keys",
+      "Keys the account publishes itself. They are public by design, and they tie one person to several hosts.",
+    ) +
+    (rows.length
+      ? ledger(
+          [
+            { label: "Kind", role: "title" },
+            { label: "Algorithm", role: "aside" },
+            { label: "Fingerprint", role: "plain" },
+            { label: "Bound addresses", role: "fact", short: "bound to" },
+          ],
+          rows,
+          layout,
+        )
+      : nothing("This account publishes no SSH or GPG keys."))
+  );
+}
+
+function gaps(r: Report): string {
+  const warnings = r.warnings ?? [];
+  if (warnings.length === 0) {
+    return (
+      heading("Gaps") +
+      `<p class="mark mark-verified max-w-[60ch] py-0.5 text-[0.9375rem] leading-relaxed">Every collector finished without being cut short. Nothing was skipped, capped or blocked.</p>`
+    );
+  }
+  return (
+    heading(
+      "Gaps",
+      "Everywhere this scan fell short. An empty section elsewhere may be a limit rather than an absence, and this is where the difference is written down.",
+    ) +
+    `<ul class="max-w-[70ch] space-y-4">${warnings
+      .map(
+        (w) => `<li class="mark mark-blocked" data-row>
+          <div class="text-sm font-medium">${escapeHtml(sentence(w.collector))}</div>
+          <p class="mt-0.5 text-[0.9375rem] leading-relaxed text-ink-soft">${escapeHtml(w.message)}</p>
+        </li>`,
+      )
+      .join("")}</ul>`
+  );
+}

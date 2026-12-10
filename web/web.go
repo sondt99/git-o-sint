@@ -29,6 +29,8 @@ import (
 //go:embed assets
 var assets embed.FS
 
+const contentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+
 // Config configures the server.
 type Config struct {
 	Addr          string
@@ -65,6 +67,7 @@ func Serve(ctx context.Context, cfg Config) error {
 	mux.HandleFunc("/api/scan", s.handleScan)
 	mux.HandleFunc("/api/report", s.handleReport)
 	mux.HandleFunc("/api/export", s.handleExport)
+	mux.HandleFunc("/api/render", export.ServeRendered)
 	mux.HandleFunc("/api/runs", s.handleRuns)
 	mux.HandleFunc("/api/run", s.handleRun)
 	mux.HandleFunc("/api/quota", s.handleQuota)
@@ -111,6 +114,11 @@ func localOnly(next http.Handler) http.Handler {
 		}
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("X-Frame-Options", "DENY")
+		// The page renders text that scanned accounts control. With this
+		// policy, an escaping mistake still cannot become a running script
+		// or a javascript: link, and nothing can be sent to another origin.
+		w.Header().Set("Content-Security-Policy", contentSecurityPolicy)
 		next.ServeHTTP(w, r)
 	})
 }

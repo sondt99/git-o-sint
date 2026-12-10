@@ -1,0 +1,20 @@
+{
+  "name": "git-o-sint-ui",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "4.1.14",
+    "tailwindcss": "4.1.14",
+    "typescript": "5.7.3",
+    "vite": "6.0.11"
+  },
+  "dependencies": {
+    "@fontsource/ibm-plex-mono": "5.1.1",
+    "@fontsource/ibm-plex-sans": "5.1.1"
+  }
+}
