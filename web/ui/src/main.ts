@@ -1,16 +1,19 @@
 import "./styles.css";
 import {
   ScanCancelled,
+  StoredMissing,
   downloadHistoryJson,
   downloadJson,
   downloadRendered,
   fetchChanges,
   fetchExistingReport,
   fetchMeta,
+  fetchPublished,
   fetchQuota,
   fetchRepoHistory,
   fetchRun,
   fetchRuns,
+  fetchStored,
   loadToken,
   scanHosted,
   scanLocal,
@@ -22,9 +25,10 @@ import { clock, duration, escapeHtml, num, when } from "./format";
 import { renderMarkdown } from "./markdown";
 import { wireCharts } from "./charts";
 import { cleanRepoName, isRepoName, isUsername, scanInSteps } from "./scan";
+import { missingNote, publishedList, setRobots, storedAddress, storedNote } from "./stored";
 import { SECTIONS, gapCount, kindOf, renderRepoHistory, renderSection, sectionByKey } from "./views";
 import type { Layout } from "./views";
-import type { Changes, Meta, QuotaBucket, RepoHistory, Report } from "./types";
+import type { Changes, Meta, QuotaBucket, RepoHistory, Report, StoredScan } from "./types";
 
 interface State {
   meta: Meta;
@@ -46,6 +50,13 @@ interface State {
    * that was not stored, or the first scan of an account.
    */
   changes: Changes | null;
+  /**
+   * The scan on screen when it came from this deployment's store rather than
+   * from a scan run here. It carries the date, which is the whole difference.
+   */
+  stored: StoredScan | null;
+  /** The account asked for at /{login} that this deployment holds nothing for. */
+  missing: string;
 }
 
 const state: State = {
@@ -60,6 +71,8 @@ const state: State = {
   errorFrom: "scan",
   quota: [],
   changes: null,
+  stored: null,
+  missing: "",
 };
 
 /** The key of the pane that shows what changed. It is not a report section. */
@@ -110,7 +123,9 @@ function topBar(onReport: boolean): string {
 
 function mountCover(): void {
   window.clearInterval(ticker);
-  document.title = "gosint";
+  document.title = state.missing ? `${state.missing} | gosint` : "gosint";
+  // The cover is never a published page, whatever the reader came from.
+  setRobots(false);
   const saved = loadToken();
 
   const tokenBlock = asksForToken()
@@ -184,7 +199,7 @@ function mountCover(): void {
             autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="39"
             aria-describedby="target-help"
             class="w-full min-w-0 border-0 bg-transparent p-0 text-5xl font-semibold leading-none tracking-[-0.035em] outline-none placeholder:font-medium placeholder:text-ink-faint sm:text-7xl"
-            placeholder="username" value="${escapeHtml(state.target || state.meta.target || "")}">
+            placeholder="username" value="${escapeHtml(state.target || state.missing || state.meta.target || "")}">
         </div>
         <p id="target-help" class="mt-2.5 min-h-5 text-sm text-alert" role="alert"></p>
 
@@ -201,8 +216,10 @@ function mountCover(): void {
              </div>`
           : ""
       }
+      ${state.missing ? missingNote(state.missing) : ""}
       ${repoBlock}
       <section id="stored" class="mt-12 max-w-[36rem]" aria-labelledby="stored-title" hidden></section>
+      <section id="published" class="mt-12 max-w-[36rem] border-t border-rule-soft pt-8" aria-labelledby="published-title" hidden></section>
     </main>
   </div>`;
 
@@ -231,6 +248,21 @@ function mountCover(): void {
   // over the page before the visitor has read anything.
   if (!window.matchMedia("(pointer: coarse)").matches) input?.focus();
   void showStored();
+  void showPublished();
+}
+
+/**
+ * Lists the accounts this deployment publishes, under the scans kept in this
+ * browser and clearly apart from them. One is a page anyone can open at its
+ * own address; the other is something only this machine has.
+ */
+async function showPublished(): Promise<void> {
+  const profiles = await fetchPublished();
+  // The cover may have been replaced while the list was on its way.
+  const box = byId("published");
+  if (!box || profiles.length === 0) return;
+  box.innerHTML = publishedList(profiles);
+  box.hidden = box.innerHTML === "";
 }
 
 /** How many stored scans the cover lists before pointing at the command line. */
@@ -284,7 +316,7 @@ async function openStored(id: number, button: HTMLButtonElement): Promise<void> 
     state.report = report;
     state.target = report.target;
     state.error = null;
-    history.replaceState(null, "", window.location.pathname);
+    history.replaceState(null, "", "/");
     mountDossier(report);
   } catch (error) {
     button.disabled = false;
@@ -469,6 +501,9 @@ function changesPane(): string {
 function mountDossier(report: Report): void {
   window.clearInterval(ticker);
   document.title = `${report.target} | gosint`;
+  // A stored page may be indexed only when somebody published it. Every other
+  // report on this screen was run in this browser and is nobody's page.
+  setRobots(!!state.stored?.published);
   const gaps = gapCount(report);
   const took = duration(report.started_at, report.finished_at);
   const name = report.profile?.name;
@@ -505,6 +540,7 @@ function mountDossier(report: Report): void {
                 : ", with no gaps"
             }.
           </p>
+          ${state.stored ? storedNote(state.stored) : ""}
         </div>
         <div class="grid w-full grid-cols-2 gap-2 sm:flex sm:w-auto">
           <button id="dl-report" type="button" class="btn">Download report</button>
@@ -651,7 +687,12 @@ function newScan(): void {
   state.error = null;
   state.target = "";
   state.history = null;
-  history.replaceState(null, "", window.location.pathname);
+  state.stored = null;
+  state.missing = "";
+  state.report = null;
+  // Back to the root, not to the address of the stored page the reader came
+  // from: a new scan is not that page, and reloading there would show it again.
+  history.replaceState(null, "", "/");
   mountCover();
 }
 
@@ -698,6 +739,8 @@ async function startRepoHistory(): Promise<void> {
   state.error = null;
   state.errorFrom = "repo";
   state.report = null;
+  state.stored = null;
+  state.missing = "";
 
   const started = Date.now();
   const line = (seconds: number) =>
@@ -713,7 +756,7 @@ async function startRepoHistory(): Promise<void> {
   try {
     const read = await fetchRepoHistory(repo, author, token, abort.signal);
     state.history = read;
-    history.replaceState(null, "", window.location.pathname);
+    history.replaceState(null, "", "/");
     mountHistory(read);
   } catch (error) {
     window.clearInterval(ticker);
@@ -734,6 +777,8 @@ function historyGaps(read: RepoHistory): number {
 function mountHistory(read: RepoHistory): void {
   window.clearInterval(ticker);
   document.title = `${read.repo} | gosint`;
+  // Read in this browser, at nobody's address: not a page to index.
+  setRobots(false);
   const gaps = historyGaps(read);
   const took = duration(read.started_at, read.finished_at);
 
@@ -794,6 +839,10 @@ async function startScan(): Promise<void> {
   state.error = null;
   state.errorFrom = "scan";
   state.history = null;
+  // Whatever is about to be shown was run here and now, so it is not the
+  // stored page the reader may have arrived on.
+  state.stored = null;
+  state.missing = "";
 
   try {
     let report: Report;
@@ -829,7 +878,7 @@ async function startScan(): Promise<void> {
     }
     state.report = report;
     state.section = "summary";
-    history.replaceState(null, "", window.location.pathname);
+    history.replaceState(null, "", "/");
     mountDossier(report);
   } catch (error) {
     window.clearInterval(ticker);
@@ -895,11 +944,47 @@ async function runStepScan(target: string, token: string): Promise<Report> {
 
 /* ----------------------------------------------------------------- boot --- */
 
+/**
+ * Shows the scan this deployment kept for the account in the address.
+ *
+ * Nothing runs: the report comes from the store and is rendered by the same
+ * code a live scan is, so there is one renderer and not two. An account
+ * nothing is stored for gets the cover with an explanation, never an empty
+ * report, which a reader would take for an account with nothing to find.
+ */
+async function openStoredPage(login: string, id: number): Promise<void> {
+  try {
+    const scan = await fetchStored(login, id);
+    state.stored = scan;
+    state.report = scan.report;
+    state.target = scan.report.target || login;
+    state.section = "summary";
+    mountDossier(scan.report);
+  } catch (error) {
+    state.stored = null;
+    if (error instanceof StoredMissing) {
+      state.missing = login;
+    } else {
+      state.error = error instanceof Error ? error.message : String(error);
+      state.errorFrom = "scan";
+      state.target = login;
+    }
+    mountCover();
+  }
+}
+
 async function boot(): Promise<void> {
   try {
     state.meta = await fetchMeta();
   } catch {
     state.meta = { mode: "local", collectors: [] };
+  }
+  // The address decides first. /{login} is a page of its own on a deployment
+  // that keeps scans, and on one that does not it is the cover saying so.
+  const address = storedAddress(window.location.pathname);
+  if (address) {
+    await openStoredPage(address.login, address.id);
+    return;
   }
   if (!hosted()) {
     state.quota = await fetchQuota();

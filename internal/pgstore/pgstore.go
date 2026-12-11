@@ -31,6 +31,13 @@ import (
 	"time"
 )
 
+// EnvURL is the one name the connection string reaches a process under. It
+// is written out here, once, so that nothing else has to spell it and so
+// that there is a single place to look for where the credential comes from.
+// There is deliberately no flag and no configuration file for it: a
+// connection string on a command line ends up in a shell history.
+const EnvURL = "GOSINT_DATABASE_URL"
+
 // ErrNoRow is returned when nothing is stored under the name asked for. It
 // is an answer, not a failure: an account nobody has scanned here is not an
 // account with nothing to find.
@@ -94,6 +101,22 @@ func (s *Store) Close() {
 
 // ready reports whether the store can be used at all.
 func (s *Store) ready() bool { return s != nil && s.c != nil && s.c.secret != "" }
+
+// Safe is how a database error is worded for somebody who is not the
+// operator. Everything that can reach a visitor has to go through it.
+//
+// Errors raised inside this package are already clean: every one of them
+// passes through scrubErr on the way out, because the transport writes the
+// address it was asking into its own error text. This is the same path, named
+// for callers outside the package, and it runs the pattern again rather than
+// trusting that: the cost is one regexp over a short string, and the thing it
+// guards against is a connection string in an HTTP response body.
+func Safe(err error) string {
+	if err == nil {
+		return ""
+	}
+	return scrubErr(err, "").Error()
+}
 
 // SafeURL reports whether a connection string is one this package will use,
 // and returns a form of it fit for a log line. Nothing anywhere else may

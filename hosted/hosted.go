@@ -273,6 +273,11 @@ func Scan(w http.ResponseWriter, r *http.Request) {
 	if time.Since(started) > deadline-5*time.Second {
 		report.AddWarning("hosted", "the scan used its entire time budget, so later collectors may be incomplete")
 	}
+	// The scan is finished here, so this is where a deployment that keeps
+	// scans keeps this one. It cannot fail the scan: see keepScan. The request's
+	// context and not the scan's, which may have just spent its whole budget;
+	// Budget leaves headroom under the platform's own limit for this.
+	keepScan(r.Context(), &report)
 	writeJSON(w, Envelope{Mode: "hosted", Report: report})
 }
 
@@ -409,7 +414,11 @@ func Step(w http.ResponseWriter, r *http.Request) {
 	if at+1 < len(names) {
 		next = names[at+1]
 	} else {
+		// The last collector has run, so the report the page holds is the
+		// finished one. There is no later request to keep it in: the page
+		// posts a report back only to continue a scan, and this scan is over.
 		addBoundedNotice(&report)
+		keepScan(r.Context(), &report)
 	}
 	writeJSON(w, StepResult{
 		Mode: "hosted", Collector: name, Next: next,

@@ -1,0 +1,430 @@
+package hosted
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/sondt99/gosint/internal/model"
+	"github.com/sondt99/gosint/internal/pgstore"
+)
+
+// This file is everything the deployment does with the shared database: it
+// opens it, decides whether a finished scan may be kept, and serves what was
+// kept at /api/stored.
+//
+// Three rules shape it, and none of them is negotiable.
+//
+//   - The connection string is a credential. It reaches this process in one
+//     environment variable, is handed to pgstore and is never read anywhere
+//     else. Every message built from a database error goes through
+//     pgstore.Safe, because the transport writes the address it was asking
+//     into its own error text and those errors reach a visitor.
+//   - Storing must never cost a visitor their scan. A database that is down,
+//     asleep or absent changes nothing about what a scan returns: the report
+//     comes back with a note saying the copy was not kept, and that is all.
+//   - Nothing is stored unless the owner said so. An empty list stores
+//     nothing, which is the safe end of the choice issue #41 leaves open.
+
+const (
+	// The connection string arrives under pgstore.EnvURL and is read in one
+	// place, below. Nothing here spells it out again.
+	//
+	// publishVar holds the logins that may be stored and published.
+	publishVar = "GOSINT_PUBLISH"
+	// publishAllVar switches that list off and stores every finished scan.
+	// It exists so the owner can open the deployment up without a release.
+	publishAllVar = "GOSINT_PUBLISH_ALL"
+	// adminTokenVar holds the bearer token the removal route asks for. With
+	// no token configured the route refuses everything.
+	adminTokenVar = "GOSINT_ADMIN_TOKEN"
+)
+
+const (
+	// openTimeout bounds opening the store, which is one request to check
+	// that the database answers plus the migration step. A serverless
+	// function has its own wall clock and must not spend it waiting here.
+	openTimeout = 30 * time.Second
+	// storedTimeout bounds one read or write made for a visitor.
+	storedTimeout = 20 * time.Second
+	// publishedShown is how many published accounts the cover lists.
+	publishedShown = 50
+)
+
+// scanStore is what this package needs of the shared database, and nothing
+// more. It is an interface rather than *pgstore.Store for one reason: the
+// transport underneath pgstore speaks to one host over HTTPS and cannot be
+// pointed at a server that exists only in a test, so without this seam the
+// handlers here could only be tested against a real database.
+type scanStore interface {
+	Save(ctx context.Context, r *model.Report) (int64, error)
+	SetPublished(ctx context.Context, login string, published bool) error
+	Latest(ctx context.Context, login string) (pgstore.ScanInfo, *model.Report, error)
+	One(ctx context.Context, login string, id int64) (pgstore.ScanInfo, *model.Report, error)
+	ListProfiles(ctx context.Context, limit int, publishedOnly bool) ([]pgstore.Profile, error)
+	Delete(ctx context.Context, login string) error
+}
+
+var (
+	storeOnce   sync.Once
+	storeHandle *pgstore.Store
+	storeErr    error
+)
+
+// sharedStore opens the database once per process and keeps the result, the
+// failure included.
+//
+// Caching the failure is the point: a serverless instance serves many
+// requests, and an instance that cannot reach the database would otherwise
+// spend a connect timeout on every one of them. A new instance tries again,
+// which is the retry this needs.
+//
+// The request's own context is deliberately not used. A visitor who closes
+// the tab while the first scan of a cold instance is being stored would
+// otherwise cancel the open, and every later request served by that instance
+// would believe the database is unreachable.
+func sharedStore(context.Context) (scanStore, error) {
+	storeOnce.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), openTimeout)
+		defer cancel()
+		s, err := pgstore.Open(ctx, os.Getenv(pgstore.EnvURL))
+		if err != nil {
+			storeErr = err
+			return
+		}
+		// The schema is brought up on the first successful open rather than
+		// by a deployment step: there is no step to hang it on, and Migrate
+		// does nothing at all once the database is current.
+		if err := s.Migrate(ctx); err != nil {
+			s.Close()
+			storeErr = err
+			return
+		}
+		storeHandle = s
+	})
+	// Returned as nil and not as a nil handle in an interface: a typed nil in
+	// an interface is not nil, and every caller here tests the error first
+	// anyway, so the only thing that would do is turn a clear failure into a
+	// panic somewhere further down.
+	if storeErr != nil {
+		return nil, storeErr
+	}
+	return storeHandle, nil
+}
+
+// storeFor is sharedStore, as a variable so a test can point the handlers at
+// a database that exists only in the test. The same seam as sessionFor.
+var storeFor = sharedStore
+
+// storingOff reports whether an error from storeFor means this deployment
+// simply keeps nothing. It is never a failure anyone is shown: a deployment
+// with no database behaves exactly as one that was never given storage.
+func storingOff(err error) bool { return errors.Is(err, pgstore.ErrNotConfigured) }
+
+// policy says what may happen to a finished scan of one account.
+type policy struct {
+	// keep is true when the scan may be written to the database at all.
+	keep bool
+	// publish is true when the account's page may be listed and indexed.
+	publish bool
+}
+
+// publishPolicy answers issue #41 for one login, from the environment alone.
+//
+// The default is the safe end of that question: an account is stored only
+// when the owner named it, and naming it is also what publishes it. An empty
+// or unset list stores nothing, so a deployment nobody configured publishes
+// nobody's dossier at a stable address.
+//
+// GOSINT_PUBLISH_ALL stores every finished scan without publishing any of
+// them: they are readable by anyone who knows the login, carry noindex, and
+// are not on the list the cover shows. Publishing stays a decision somebody
+// made by name.
+func publishPolicy(login string) policy {
+	login = strings.TrimSpace(login)
+	if !ValidTarget(login) {
+		return policy{}
+	}
+	for _, named := range strings.Split(os.Getenv(publishVar), ",") {
+		if strings.EqualFold(strings.TrimSpace(named), login) {
+			return policy{keep: true, publish: true}
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(publishAllVar))) {
+	case "1", "true", "yes":
+		return policy{keep: true}
+	}
+	return policy{}
+}
+
+// keepScan writes a finished scan to the shared database, if this deployment
+// stores anything and this account is one it stores.
+//
+// It can fail in any number of ways and none of them may fail the scan. A
+// report that was not kept comes back with a note saying so: a note and not
+// a gap, because nothing is missing from the report itself. Reading it as a
+// gap would tell a reader the scan fell short when it did not.
+//
+// The visitor is charged nothing for this. The scan they just ran already
+// cost them their share of the deployment's allowance, and storing it spends
+// no GitHub quota at all.
+func keepScan(ctx context.Context, report *model.Report) {
+	rule := publishPolicy(report.Target)
+	if !rule.keep {
+		return
+	}
+	// A scan driven step by step is handed its earlier parts by the page, so
+	// the report arriving here is partly client supplied. Step cleans it of
+	// everything a collector could turn into a request; this is the one check
+	// storing adds. A real scan cannot get past its first collector without a
+	// profile record, so a report with none, or one naming another account,
+	// was not produced by a scan of this account and is not kept under its
+	// name.
+	if report.Profile == nil || !strings.EqualFold(report.Profile.Login, report.Target) {
+		report.AddNotice(model.KindNote, "hosted",
+			"this scan was not kept on this deployment: a report with no profile record for the account it names is not one this deployment stores")
+		return
+	}
+	s, err := storeFor(ctx)
+	if err != nil {
+		if !storingOff(err) {
+			notKept(report, err)
+		}
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, storedTimeout)
+	defer cancel()
+	if _, err := s.Save(ctx, report); err != nil {
+		notKept(report, err)
+		return
+	}
+	if rule.publish {
+		// A failure here leaves the scan stored and unpublished, which is the
+		// safe way round: the page carries noindex until it is published.
+		if err := s.SetPublished(ctx, report.Target, true); err != nil {
+			report.AddNotice(model.KindNote, "hosted",
+				"this scan was kept on this deployment but its page was not marked as published, so it is not listed and carries noindex: "+pgstore.Safe(err))
+		}
+	}
+}
+
+func notKept(report *model.Report, err error) {
+	report.AddNotice(model.KindNote, "hosted",
+		"this scan was not kept on this deployment: "+pgstore.Safe(err)+
+			". Nothing is missing from the report itself, and there will be no stored copy of it to read later")
+}
+
+// StoredScan is one stored scan as the page reads it: the report in the shape
+// the page already renders, and beside it the things only the store knows.
+//
+// The date is here and not left to the report alone because it is the whole
+// difference between this and a live scan. A stored report is a photograph,
+// and a reader who takes it for the present is being misled by it.
+type StoredScan struct {
+	Mode  string `json:"mode"`
+	Login string `json:"login"`
+	ID    int64  `json:"id"`
+	// ScannedAt is when the scan itself finished, not when it was written.
+	ScannedAt time.Time `json:"scanned_at"`
+	StoredAt  time.Time `json:"stored_at"`
+	// Published says whether this page may be listed and indexed. The page
+	// sets its robots meta from it, so the default has to be false.
+	Published   bool         `json:"published"`
+	Anonymous   bool         `json:"anonymous"`
+	Gaps        int          `json:"gaps"`
+	DisplayName string       `json:"display_name,omitempty"`
+	Report      model.Report `json:"report"`
+}
+
+// StoredList is the listing of accounts this deployment publishes.
+type StoredList struct {
+	Mode     string            `json:"mode"`
+	Profiles []pgstore.Profile `json:"profiles"`
+}
+
+// Stored serves /api/stored.
+//
+//	GET    /api/stored                      the accounts this deployment publishes
+//	GET    /api/stored?login=<login>        the newest stored scan of that account
+//	GET    /api/stored?login=<login>&id=<n> one particular stored scan
+//	DELETE /api/stored?login=<login>        removes the account and every scan of it
+//
+// Nothing here spends GitHub quota, so nothing here is charged against the
+// visitor's share of the deployment's allowance: that limit exists to share
+// out a GitHub allowance, and a read of the database spends none of it.
+func Stored(w http.ResponseWriter, r *http.Request) {
+	setHeaders(w)
+	// A dossier served at a stable address is exactly what a crawler should
+	// not index on its own initiative. The page carries the same decision in
+	// its robots meta; this covers the JSON a crawler could reach directly.
+	w.Header().Set("X-Robots-Tag", "noindex")
+	switch r.Method {
+	case http.MethodGet:
+		storedRead(w, r)
+	case http.MethodDelete:
+		storedRemove(w, r)
+	default:
+		fail(w, http.StatusMethodNotAllowed, "use GET to read a stored scan, or DELETE to remove one")
+	}
+}
+
+func storedRead(w http.ResponseWriter, r *http.Request) {
+	login := strings.TrimSpace(strings.TrimPrefix(r.URL.Query().Get("login"), "@"))
+	if login == "" {
+		storedProfiles(w, r)
+		return
+	}
+	if !ValidTarget(login) {
+		fail(w, http.StatusBadRequest, "login must be a valid GitHub username")
+		return
+	}
+	var id int64
+	if raw := strings.TrimSpace(r.URL.Query().Get("id")); raw != "" {
+		n, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || n <= 0 {
+			fail(w, http.StatusBadRequest, "id must be the number of a stored scan")
+			return
+		}
+		id = n
+	}
+
+	s, err := storeFor(r.Context())
+	if err != nil {
+		if storingOff(err) {
+			// Said the same way as an account that was never scanned, because
+			// from the reader's side it is the same thing: there is nothing
+			// here to read. An empty report would read as an account with
+			// nothing to find, which is a different claim altogether.
+			notStored(w, login)
+			return
+		}
+		fail(w, http.StatusServiceUnavailable, "the store for kept scans could not be reached: "+pgstore.Safe(err))
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), storedTimeout)
+	defer cancel()
+	var (
+		info   pgstore.ScanInfo
+		report *model.Report
+	)
+	if id > 0 {
+		info, report, err = s.One(ctx, login, id)
+	} else {
+		info, report, err = s.Latest(ctx, login)
+	}
+	switch {
+	case errors.Is(err, pgstore.ErrNoRow):
+		notStored(w, login)
+		return
+	case err != nil:
+		fail(w, http.StatusServiceUnavailable, "that stored scan could not be read: "+pgstore.Safe(err))
+		return
+	case report == nil:
+		fail(w, http.StatusServiceUnavailable, "that stored scan could not be read back")
+		return
+	}
+
+	if id > 0 && info.Published {
+		// One stored scan asked for by its own id never changes again, and a
+		// published one is meant to be read by anyone. Everything else keeps
+		// the no-store this deployment answers with by default.
+		w.Header().Set("Cache-Control", "public, max-age=600")
+	}
+	writeJSON(w, StoredScan{
+		Mode: "stored", Login: info.Login, ID: info.ID,
+		ScannedAt: info.FinishedAt, StoredAt: info.CreatedAt,
+		Published: info.Published, Anonymous: info.Anonymous,
+		Gaps: info.Gaps, DisplayName: info.DisplayName, Report: *report,
+	})
+}
+
+// notStored is the answer for a login this deployment holds nothing for. It
+// is a 404 that says so in words, and never an empty report: a reader handed
+// an empty report would take it for an account with nothing to find.
+func notStored(w http.ResponseWriter, login string) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusNotFound)
+	_ = json.NewEncoder(w).Encode(map[string]string{
+		"code":  "not_scanned",
+		"login": login,
+		"error": login + " has not been scanned here. This address serves scans this deployment kept, " +
+			"and there is none for that account: it is not a report of an account with nothing to find.",
+	})
+}
+
+func storedProfiles(w http.ResponseWriter, r *http.Request) {
+	s, err := storeFor(r.Context())
+	if err != nil {
+		// A deployment that keeps nothing publishes nobody, which is a list
+		// and not a failure. The page draws nothing and says nothing.
+		if storingOff(err) {
+			writeJSON(w, StoredList{Mode: "stored", Profiles: []pgstore.Profile{}})
+			return
+		}
+		fail(w, http.StatusServiceUnavailable, "the store for kept scans could not be reached: "+pgstore.Safe(err))
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), storedTimeout)
+	defer cancel()
+	profiles, err := s.ListProfiles(ctx, publishedShown, true)
+	if err != nil {
+		fail(w, http.StatusServiceUnavailable, "the published accounts could not be listed: "+pgstore.Safe(err))
+		return
+	}
+	if profiles == nil {
+		profiles = []pgstore.Profile{}
+	}
+	writeJSON(w, StoredList{Mode: "stored", Profiles: profiles})
+}
+
+// storedRemove is the removal route issue #41 requires. It really deletes:
+// the account row goes and the foreign key takes every scan of it.
+func storedRemove(w http.ResponseWriter, r *http.Request) {
+	want := strings.TrimSpace(os.Getenv(adminTokenVar))
+	if want == "" {
+		// Not "unauthorized": there is no token that would work, and saying
+		// so saves whoever is asking from trying to find one.
+		fail(w, http.StatusForbidden, "removal is not configured on this deployment")
+		return
+	}
+	got := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(r.Header.Get("Authorization")), "Bearer "))
+	// Constant time, so the answer cannot be used to read the token back one
+	// character at a time.
+	if subtle.ConstantTimeCompare([]byte(got), []byte(want)) != 1 {
+		fail(w, http.StatusUnauthorized, "removal needs the deployment's own token")
+		return
+	}
+	login := strings.TrimSpace(strings.TrimPrefix(r.URL.Query().Get("login"), "@"))
+	if !ValidTarget(login) {
+		fail(w, http.StatusBadRequest, "login must be a valid GitHub username")
+		return
+	}
+
+	s, err := storeFor(r.Context())
+	if err != nil {
+		if storingOff(err) {
+			notStored(w, login)
+			return
+		}
+		fail(w, http.StatusServiceUnavailable, "the store for kept scans could not be reached: "+pgstore.Safe(err))
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), storedTimeout)
+	defer cancel()
+	switch err := s.Delete(ctx, login); {
+	case errors.Is(err, pgstore.ErrNoRow):
+		notStored(w, login)
+	case err != nil:
+		fail(w, http.StatusServiceUnavailable, "that account could not be removed: "+pgstore.Safe(err))
+	default:
+		writeJSON(w, map[string]any{"removed": login})
+	}
+}

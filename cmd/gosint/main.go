@@ -61,6 +61,8 @@ COMMANDS
   show <run-id>   Re-render a stored run
   diff <user>     Show what changed between two stored scans
   repo <o>/<n>    Read one repository's whole commit history
+  publish <user>  Push the newest stored scan to the shared database a
+                  deployment serves, or take it down with --remove
   cache purge     Drop cached HTTP responses
   version         Print the version
 
@@ -101,6 +103,8 @@ func run() error {
 		return cmdDiff(os.Args[2:])
 	case "repo":
 		return cmdRepo(ctx, os.Args[2:])
+	case "publish":
+		return cmdPublish(ctx, os.Args[2:])
 	case "cache":
 		return cmdCache(os.Args[2:])
 	case "version", "-v", "--version":

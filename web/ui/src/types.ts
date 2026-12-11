@@ -527,6 +527,41 @@ export interface Report {
   warnings?: Warning[];
 }
 
+/**
+ * One account whose scan this deployment kept and published, as the listing
+ * at /api/stored returns one. It mirrors pgstore.Profile on the Go side.
+ */
+export interface PublishedProfile {
+  login: string;
+  display_name?: string;
+  avatar_url?: string;
+  first_seen: string;
+  updated_at: string;
+  scan_count: number;
+  published: boolean;
+}
+
+/**
+ * A scan this deployment kept, as /api/stored returns one: the report in the
+ * shape the page already renders, and beside it what only the store knows.
+ *
+ * `scanned_at` is when the scan itself finished. It is the whole difference
+ * between this and a live scan, and the page says it out loud.
+ */
+export interface StoredScan {
+  mode: "stored";
+  login: string;
+  id: number;
+  scanned_at: string;
+  stored_at: string;
+  /** False on a page nobody deliberately published, which then asks not to be indexed. */
+  published: boolean;
+  anonymous?: boolean;
+  gaps?: number;
+  display_name?: string;
+  report: Report;
+}
+
 export type Mode = "local" | "hosted";
 
 export interface Meta {

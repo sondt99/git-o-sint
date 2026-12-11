@@ -22,8 +22,22 @@
     "api/repo/index.go": {
       "maxDuration": 300,
       "memory": 512
+    },
+    "api/stored/index.go": {
+      "maxDuration": 30,
+      "memory": 512
     }
   },
+  "rewrites": [
+    {
+      "source": "/:login([A-Za-z0-9](?:[A-Za-z0-9]|-[A-Za-z0-9]){0,38})",
+      "destination": "/index.html"
+    },
+    {
+      "source": "/:login([A-Za-z0-9](?:[A-Za-z0-9]|-[A-Za-z0-9]){0,38})/:id(\\d+)",
+      "destination": "/index.html"
+    }
+  ],
   "headers": [
     {
       "source": "/(.*)",

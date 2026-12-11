@@ -310,3 +310,91 @@ func TestEveryAnswerCarriesTheSecurityHeaders(t *testing.T) {
 }
 
 func itoa(v int64) string { return strconv.FormatInt(v, 10) }
+
+// TestTheAddressOfAStoredScanIsReadTheSameWayEverywhere pins the rule three
+// places apply to the same path: the rewrite on the deployment, this server,
+// and the page in the browser. A login is one path segment, GitHub's own
+// shape, optionally followed by the number of one stored scan.
+func TestTheAddressOfAStoredScanIsReadTheSameWayEverywhere(t *testing.T) {
+	cases := []struct {
+		path  string
+		login string
+		id    int64
+		ok    bool
+	}{
+		{"/octocat", "octocat", 0, true},
+		{"/octocat/", "octocat", 0, true},
+		{"/a-b-c", "a-b-c", 0, true},
+		{"/octocat/42", "octocat", 42, true},
+		// Not a login, or not an address this page serves.
+		{"/", "", 0, false},
+		{"/api/stored", "", 0, false},
+		{"/static/main.js", "", 0, false},
+		{"/index.html", "", 0, false},
+		{"/favicon.ico", "", 0, false},
+		{"/not--valid", "", 0, false},
+		{"/-leading", "", 0, false},
+		{"/octocat/not-a-number", "", 0, false},
+		{"/octocat/0", "", 0, false},
+		{"/octocat/-1", "", 0, false},
+		{"/octocat/42/more", "", 0, false},
+	}
+	for _, c := range cases {
+		login, id, ok := loginPath(c.path)
+		if ok != c.ok || login != c.login || id != c.id {
+			t.Errorf("loginPath(%q) = %q, %d, %v, want %q, %d, %v", c.path, login, id, ok, c.login, c.id, c.ok)
+		}
+	}
+}
+
+// TestTheHostedServerServesThePageAtALogin walks the route this server has
+// so the deployment's rewrite can be exercised without deploying anything.
+// What matters is what it must NOT swallow: the API and the built assets.
+func TestTheHostedServerServesThePageAtALogin(t *testing.T) {
+	// No database, whatever is in the environment of whoever runs the tests:
+	// a test must never reach somebody's real one.
+	t.Setenv("GOSINT_DATABASE_URL", "")
+	handler, err := (&server{cfg: Config{Hosted: true}}).routes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ask := func(path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Host = "127.0.0.1:7788"
+		req.RemoteAddr = "127.0.0.1:50000"
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	page := ask("/")
+	if page.Code != http.StatusOK {
+		t.Fatalf("the page itself answered %d", page.Code)
+	}
+	for _, path := range []string{"/octocat", "/octocat/42"} {
+		rec := ask(path)
+		if rec.Code != http.StatusOK {
+			t.Errorf("%s answered %d, want the page", path, rec.Code)
+		}
+		if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+			t.Errorf("%s answered %q, want HTML", path, ct)
+		}
+		if rec.Body.String() != page.Body.String() {
+			t.Errorf("%s is not the same page the root serves, and there is only one renderer", path)
+		}
+	}
+
+	// The API keeps its own routes. /api/stored is the one the page asks.
+	stored := ask("/api/stored?login=octocat")
+	if ct := stored.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		t.Errorf("/api/stored answered %q, so the page route swallowed it", ct)
+	}
+	if stored.Code == http.StatusOK {
+		t.Errorf("a server with no database answered %d for a stored scan, want a refusal in words", stored.Code)
+	}
+
+	// A path that is not a possible login falls through as it always did.
+	if rec := ask("/not--valid"); rec.Code != http.StatusNotFound {
+		t.Errorf("/not--valid answered %d, want the 404 the file server gives", rec.Code)
+	}
+}

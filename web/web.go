@@ -69,15 +69,21 @@ func (s *server) routes() (http.Handler, error) {
 		return nil, err
 	}
 	mux := http.NewServeMux()
-	mux.Handle("/", http.FileServer(http.FS(sub)))
+	files := http.FileServer(http.FS(sub))
 	if s.cfg.Hosted {
+		// The deployment serves the page at /{login} through a rewrite in
+		// vercel.json, which exists only there. This is the same route, so
+		// that path can be walked, and debugged, without deploying anything.
+		mux.Handle("/", pageAtLogin(sub, files))
 		// Exactly the handlers the serverless entrypoints under api/ call.
 		mux.HandleFunc("/api/meta", hosted.Meta)
 		mux.HandleFunc("/api/scan", hosted.Scan)
 		mux.HandleFunc("/api/step", hosted.Step)
 		mux.HandleFunc("/api/repo", hosted.RepoHistory)
 		mux.HandleFunc("/api/render", hosted.Render)
+		mux.HandleFunc("/api/stored", hosted.Stored)
 	} else {
+		mux.Handle("/", files)
 		mux.HandleFunc("/api/meta", s.handleMeta)
 		mux.HandleFunc("/api/scan", s.handleScan)
 		mux.HandleFunc("/api/repo", s.handleRepoHistory)
@@ -90,6 +96,64 @@ func (s *server) routes() (http.Handler, error) {
 		mux.HandleFunc("/api/quota", s.handleQuota)
 	}
 	return localOnly(mux), nil
+}
+
+// pageAtLogin serves the page itself for a path that is a GitHub login and
+// nothing else, so /{login} renders the newest stored scan of that account
+// (issue #42). The page reads the path and asks /api/stored for it.
+//
+// The order matters and is the same order the deployment uses: a real file
+// wins, so the assets are served as they are, and only a path with no file
+// behind it is considered. /api/ never reaches here, because the mux routes
+// those paths to their own handlers first. A path that is not a possible
+// login falls through to the file server, which answers 404 as before.
+func pageAtLogin(assets fs.FS, files http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, _, serves := loginPath(r.URL.Path); !serves {
+			files.ServeHTTP(w, r)
+			return
+		}
+		if _, err := fs.Stat(assets, strings.TrimPrefix(r.URL.Path, "/")); err == nil {
+			files.ServeHTTP(w, r)
+			return
+		}
+		page, err := fs.ReadFile(assets, "index.html")
+		if err != nil {
+			http.Error(w, "the page is not in this build", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		// The page is a stored dossier here, and whether it may be indexed is
+		// a decision the page makes from what /api/stored says. Nothing is
+		// cached in between.
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(page)
+	})
+}
+
+// loginPath reads /{login} and /{login}/{id}, the two addresses a stored scan
+// is served at. It returns the login, the scan id when one was given, and
+// whether the path is one of those two at all.
+//
+// It is the Go half of the same rule the page applies in the browser and the
+// deployment applies in its rewrite. GitHub's own rule for a login: one to
+// thirty nine characters, letters and digits, single hyphens between them.
+func loginPath(path string) (login string, id int64, ok bool) {
+	parts := strings.Split(strings.Trim(path, "/"), "/")
+	if len(parts) == 0 || len(parts) > 2 {
+		return "", 0, false
+	}
+	if !hosted.ValidTarget(parts[0]) {
+		return "", 0, false
+	}
+	if len(parts) == 2 {
+		n, err := strconv.ParseInt(parts[1], 10, 64)
+		if err != nil || n <= 0 {
+			return "", 0, false
+		}
+		id = n
+	}
+	return parts[0], id, true
 }
 
 // Serve starts the HTTP server and blocks until ctx is cancelled.

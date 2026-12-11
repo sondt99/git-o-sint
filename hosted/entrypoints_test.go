@@ -1,4 +1,4 @@
-// The four entrypoints under api/ are the only callers of this package in a
+// The entrypoints under api/ are the only callers of this package in a
 // deployment, and nothing ran them. They are one line each, which is exactly
 // why a mistake in them is invisible: a route wired to the wrong function, or
 // a handler that stops matching the shape Vercel's runtime wants, compiles.
@@ -35,6 +35,7 @@ import (
 	renderapi "github.com/sondt99/gosint/api/render"
 	scanapi "github.com/sondt99/gosint/api/scan"
 	stepapi "github.com/sondt99/gosint/api/step"
+	storedapi "github.com/sondt99/gosint/api/stored"
 	"github.com/sondt99/gosint/hosted"
 	"github.com/sondt99/gosint/internal/export"
 	"github.com/sondt99/gosint/internal/model"
@@ -43,7 +44,7 @@ import (
 
 // Vercel's Go runtime wants one exported function of exactly this shape per
 // entrypoint. A signature that drifts fails here instead of in a deployment.
-var _ = []http.HandlerFunc{scanapi.Handler, stepapi.Handler, metaapi.Handler, renderapi.Handler}
+var _ = []http.HandlerFunc{scanapi.Handler, stepapi.Handler, metaapi.Handler, renderapi.Handler, storedapi.Handler}
 
 // routes is every entrypoint, by the path it is served at.
 var routes = map[string]http.HandlerFunc{
@@ -51,6 +52,7 @@ var routes = map[string]http.HandlerFunc{
 	"/api/step":   stepapi.Handler,
 	"/api/meta":   metaapi.Handler,
 	"/api/render": renderapi.Handler,
+	"/api/stored": storedapi.Handler,
 }
 
 // offline makes sure nothing in this file can reach GitHub by accident. Every
@@ -64,6 +66,12 @@ func offline(t *testing.T) {
 		t.Setenv(k, "")
 	}
 	t.Setenv("GOSINT_VISITOR_RUNS", "0")
+	// The storing variables too, for the same reason: a database configured
+	// in the environment of whoever runs the tests must not turn a refusal
+	// these tests are about into a request to somebody's database.
+	for _, k := range []string{"GOSINT_DATABASE_URL", "GOSINT_PUBLISH", "GOSINT_PUBLISH_ALL", "GOSINT_ADMIN_TOKEN"} {
+		t.Setenv(k, "")
+	}
 }
 
 // call runs one entrypoint as an http.Handler.
@@ -170,6 +178,13 @@ func TestEntrypointsRefuseWhatTheyMust(t *testing.T) {
 		{"render refuses a format it cannot write", "/api/render", http.MethodPost, "/api/render?format=xml", encode(t, model.Report{Target: "octocat"}), http.StatusBadRequest, "md or csv"},
 		{"render refuses a table it does not have", "/api/render", http.MethodPost, "/api/render?format=csv&section=nothing", encode(t, model.Report{Target: "octocat"}), http.StatusBadRequest, "unknown table"},
 		{"render refuses a body that is not a report", "/api/render", http.MethodPost, "/api/render", bytes.NewBufferString("<html>"), http.StatusBadRequest, "could not be read"},
+		{"stored refuses a method it does not serve", "/api/stored", http.MethodPut, "/api/stored?login=octocat", nil, http.StatusMethodNotAllowed, "GET to read"},
+		{"stored refuses a login GitHub could not have", "/api/stored", http.MethodGet, "/api/stored?login=not--valid", nil, http.StatusBadRequest, "valid GitHub username"},
+		{"stored refuses an id that is not one", "/api/stored", http.MethodGet, "/api/stored?login=octocat&id=seven", nil, http.StatusBadRequest, "number of a stored scan"},
+		// Never an empty report: a reader handed one would take it for an
+		// account with nothing to find.
+		{"stored says so when it holds nothing", "/api/stored", http.MethodGet, "/api/stored?login=octocat", nil, http.StatusNotFound, "has not been scanned here"},
+		{"removal refuses when no token is configured", "/api/stored", http.MethodDelete, "/api/stored?login=octocat", nil, http.StatusForbidden, "not configured"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -360,6 +375,7 @@ var entrypointFiles = []entrypointFile{
 	{"meta", "Meta"},
 	{"render", "Render"},
 	{"repo", "RepoHistory"},
+	{"stored", "Stored"},
 }
 
 func TestEntrypointSourceKeepsWhatTheRuntimeNeeds(t *testing.T) {
@@ -483,5 +499,72 @@ func TestEveryEntrypointIsConfiguredForTheDeployment(t *testing.T) {
 	}
 	if len(found) != len(entrypointFiles) {
 		t.Errorf("api/ holds %d Go files, and %d entrypoints are known here: %v", len(found), len(entrypointFiles), found)
+	}
+}
+
+// TestThePageRouteCannotSwallowTheApiOrTheAssets reads the rewrite that serves
+// the page at /{login} (issue #42).
+//
+// The platform applies a rewrite only after it has looked for a file and a
+// function, so /api/scan and /static/... are served before this is consulted.
+// That ordering is the platform's and cannot be tested here, so what is
+// tested is the other half: the pattern itself matches a login and nothing
+// else. A pattern that matched a path with a slash or a dot in it would take
+// the API and the assets with it the day the ordering changed.
+func TestThePageRouteCannotSwallowTheApiOrTheAssets(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "vercel.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var config struct {
+		Rewrites []struct {
+			Source      string `json:"source"`
+			Destination string `json:"destination"`
+		} `json:"rewrites"`
+	}
+	if err := json.Unmarshal(raw, &config); err != nil {
+		t.Fatalf("vercel.json is not JSON: %v", err)
+	}
+	if len(config.Rewrites) == 0 {
+		t.Fatal("vercel.json has no rewrite, so /{login} would be a 404 on the deployment")
+	}
+
+	// The platform's pattern language puts the path segment's own rule in
+	// parentheses after the parameter. Read it out and ask Go the same
+	// questions, anchored the way one path segment is.
+	// One segment, so nothing with a slash in it: the rewrite that serves a
+	// particular stored scan at /{login}/{id} is a different pattern.
+	param := regexp.MustCompile(`^/:[a-z]+\(([^/]*)\)$`)
+	var page *regexp.Regexp
+	for _, rw := range config.Rewrites {
+		if rw.Destination != "/index.html" {
+			continue
+		}
+		m := param.FindStringSubmatch(rw.Source)
+		if m == nil {
+			continue
+		}
+		compiled, err := regexp.Compile("^" + m[1] + "$")
+		if err != nil {
+			t.Fatalf("the page route %q does not compile: %v", rw.Source, err)
+		}
+		page = compiled
+	}
+	if page == nil {
+		t.Fatal("no rewrite of a single path segment to the page: /{login} would not render")
+	}
+
+	for _, login := range []string{"octocat", "a", "sondt99", "a-b-c", strings.Repeat("a", 39)} {
+		if !page.MatchString(login) {
+			t.Errorf("the page route does not match the login %q", login)
+		}
+	}
+	for _, other := range []string{
+		"", "api/scan", "api/stored", "static/main.js", "index.html", "favicon.ico",
+		"-leading", "trailing-", "doub--le", strings.Repeat("a", 40), "has space", ".well-known",
+	} {
+		if page.MatchString(other) {
+			t.Errorf("the page route swallows %q, which is not a login", other)
+		}
 	}
 }

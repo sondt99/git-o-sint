@@ -129,6 +129,25 @@ func TestErrorsNeverCarryTheCredential(t *testing.T) {
 	}
 }
 
+// TestSafeIsTheSamePathForCallersOutsideThisPackage. Everything that puts a
+// database error in front of a visitor, wherever it lives, goes through Safe,
+// so the rule above holds past the edge of this package too.
+func TestSafeIsTheSamePathForCallersOutsideThisPackage(t *testing.T) {
+	const secret = "postgresql://neondb_owner:hunter2@ep-secret-pooler.c-5.example.neon.tech/neondb"
+	out := Safe(errors.New(`Post "https://ep-secret-pooler.c-5.example.neon.tech/sql": dial tcp: no such host, using ` + secret))
+	for _, part := range []string{secret, "hunter2", "neondb_owner", "ep-secret-pooler", "neon.tech"} {
+		if strings.Contains(out, part) {
+			t.Errorf("Safe kept %q: %s", part, out)
+		}
+	}
+	if !strings.Contains(out, "the database") {
+		t.Errorf("Safe says nothing useful: %s", out)
+	}
+	if Safe(nil) != "" {
+		t.Errorf("Safe(nil) = %q, want nothing to say", Safe(nil))
+	}
+}
+
 func TestTheCredentialGoesInOneHeaderAndNowhereElse(t *testing.T) {
 	const secret = "postgresql://u:p@h.example.neon.tech/db"
 	f := newFakeDB(t)
