@@ -197,13 +197,17 @@ The repository ships `vercel.json` and one small Go function per route under `ap
 
 A hosted scan runs **one collector per request**. The page holds the report so far and posts it back with each step, which is what lets it show a real log line as each collector returns, and gives every collector the platform's full time limit to itself. The server keeps no state, so the report it is handed is untrusted input: before a collector can build a request from it, every repository name and login in it is checked against the shape GitHub allows and anything else is dropped.
 
+**One repository's commit history is on the page too**, under the username field: a repository as `owner/name`, and optionally one account. It is the same read `gosint repo` does, through `/api/repo`, with the same rule about other people's addresses: named an account, the answer carries that account's own addresses and commits; named none, it counts authors by the account GitHub links their commits to and carries nobody's address. The repository must be public, which the server establishes against GitHub's own record rather than trusting what it can see with its own token.
+
+A hosted read is capped at 2,000 commits, which is what fits in one invocation with room to spare, and a history that stops there says so in its own warnings rather than coming back silently short. The command line reads 10,000 by default and has no wall clock. Locally, `gosint serve` reads the whole history and keeps it the way `gosint repo` does, so `gosint runs` lists it afterwards.
+
 `gosint serve --hosted` runs that same stateless interface on your own machine, for testing it without deploying.
 
 **Sharing a deployment.** A visitor who pastes their own token spends their own GitHub allowance. A visitor who does not spends something shared: GitHub's allowance for callers with no token, 60 requests an hour for everyone leaving through the same address, or the owner's own allowance if the deployment was given a token. So those scans are limited per visitor address, to about six an hour by default. A visitor past the limit is told so and told that their own token lifts it.
 
 | Setting | Effect |
 |---|---|
-| `GOSINT_VISITOR_RUNS` | Collector runs one visitor may spend an hour on the shared allowance. A scan is one run per collector. `0` turns the limit off |
+| `GOSINT_VISITOR_RUNS` | Collector runs one visitor may spend an hour on the shared allowance. A scan is one run per collector, and one repository history is five, because reading two thousand commits is twenty one requests where a collector spends a handful. `0` turns the limit off |
 | a key value store attached to the project (`KV_REST_API_URL` and `KV_REST_API_TOKEN`, or the `UPSTASH_REDIS_REST_*` pair) | The count is shared by every instance, and the limit is exact |
 
 Without a store the count is kept in the running instance. That stops one visitor scanning again and again, which is the ordinary case, but it does not hold across instances or a cold start. The store path is written to the documented REST interface and tested against a stand in for it, not against a live store. For a deployment meant for one person or one team, the platform's Deployment Protection in front of it is simpler than either.

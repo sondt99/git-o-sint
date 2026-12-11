@@ -380,13 +380,72 @@ export interface Warning {
   at: string;
 }
 
-/** One scan in the local store. */
+/**
+ * What a stored run holds. A repository history and an account scan share one
+ * run history, and only this says which of the two a row is.
+ */
+export type RunKind = "scan" | "repo_history";
+
+/** One run in the local store. */
 export interface RunInfo {
   id: number;
   target: string;
+  /** Absent only on a listing from a server that predates the field. */
+  kind?: RunKind;
   started_at: string;
   finished_at: string;
   complete: boolean;
+}
+
+/** One author of a repository's commits, by the account GitHub linked them to. */
+export interface RepoAuthor {
+  /** Empty when GitHub linked the commits to no account: then names is all there is. */
+  login?: string;
+  names?: string[];
+  commits: number;
+  signed: number;
+  first: string;
+  last: string;
+}
+
+/** One address the account asked about committed under in the repository. */
+export interface RepoAddress {
+  address: string;
+  names?: string[];
+  commits: number;
+  github_noreply: boolean;
+  first: string;
+  last: string;
+}
+
+/**
+ * One repository's commit history. It is not a Report: a report is about an
+ * account and takes a little from each of its repositories, this is about one
+ * repository and reads it to the end.
+ *
+ * `addresses` and `commits` are filled only when an account was asked about.
+ * Read for everyone, the history lists authors by account and nobody's
+ * address: the tool was not asked about those people.
+ */
+export interface RepoHistory {
+  schema: number;
+  tool: string;
+  repo: string;
+  repo_id?: number;
+  fork?: boolean;
+  /** The account whose commits were read in full. Absent means every author. */
+  author?: string;
+  started_at: string;
+  finished_at: string;
+  commits_read: number;
+  /** False when the read stopped at its cap, or ran out of time, with more behind it. */
+  complete: boolean;
+  oldest?: string;
+  newest?: string;
+  authors?: RepoAuthor[];
+  addresses?: RepoAddress[];
+  commits?: Commit[];
+  warnings?: Warning[];
 }
 
 /** One verdict of a comparison: a part that was looked at, and how it came out. */
@@ -480,6 +539,8 @@ export interface Meta {
   anonymous_ok?: boolean;
   /** The server can run a scan one collector at a time. */
   steps?: boolean;
+  /** The server reads one repository's commit history at /api/repo. */
+  repo_history?: boolean;
   max_duration_s?: number;
   notice?: string;
   whoami?: string;

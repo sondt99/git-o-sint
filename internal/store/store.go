@@ -45,7 +45,8 @@ CREATE TABLE IF NOT EXISTS runs (
   target      TEXT    NOT NULL,
   started_at  INTEGER NOT NULL,
   finished_at INTEGER,
-  report      BLOB
+  report      BLOB,
+  kind        TEXT    NOT NULL DEFAULT 'scan'
 );
 CREATE INDEX IF NOT EXISTS runs_target_idx ON runs(target, started_at DESC);
 CREATE TABLE IF NOT EXISTS progress (
@@ -56,6 +57,21 @@ CREATE TABLE IF NOT EXISTS progress (
   PRIMARY KEY (run_target, collector)
 );
 `
+
+// RunKind says what a stored run holds. A run is keyed on a target string,
+// and the kind is what says how to read that string and the blob beside it:
+// without it, a repository history and an account scan are the same row.
+type RunKind string
+
+const (
+	// KindScan is a scan of one account. Its target is a login and its
+	// report is a model.Report. It is the default, so every run stored
+	// before this column existed reads as one, which is what they are.
+	KindScan RunKind = "scan"
+	// KindRepoHistory is one repository's commit history. Its target is
+	// owner/name and its report is a model.RepoHistory.
+	KindRepoHistory RunKind = "repo_history"
+)
 
 // legacyDir is the cache directory name from before the project was renamed.
 const legacyDir = "git-o-sint"
@@ -108,7 +124,12 @@ func Open(path string) (*Store, error) {
 		}
 		db.SetMaxOpenConns(1)
 		if _, err = db.Exec(schema); err == nil {
-			return &Store{db: db, path: path}, nil
+			// CREATE TABLE IF NOT EXISTS does nothing to a table that is
+			// already there, so a database written by an older version still
+			// has the old columns and has to be brought forward.
+			if err = migrate(db); err == nil {
+				return &Store{db: db, path: path}, nil
+			}
 		}
 		db.Close()
 		lastErr = err
@@ -118,6 +139,43 @@ func Open(path string) (*Store, error) {
 		time.Sleep(25 * time.Millisecond)
 	}
 	return nil, fmt.Errorf("store: schema: %w", lastErr)
+}
+
+// migrate adds to an existing database what a newer schema expects.
+//
+// It only ever adds a column with a default, never rewrites or drops one: a
+// database here holds scans a person cannot collect again at the same moment
+// in time, so an upgrade that could lose a row is not an upgrade. SQLite
+// fills the new column of every existing row with the default, which is why
+// runs stored before the kind existed read as account scans, which is what
+// they are.
+func migrate(db *sql.DB) error {
+	has, err := hasColumn(db, "runs", "kind")
+	if err != nil || has {
+		return err
+	}
+	_, err = db.Exec(`ALTER TABLE runs ADD COLUMN kind TEXT NOT NULL DEFAULT 'scan'`)
+	return err
+}
+
+func hasColumn(db *sql.DB, table, column string) (bool, error) {
+	// The table name cannot be a placeholder in a pragma, and both names here
+	// are written in this file, never taken from a caller.
+	rows, err := db.Query(`SELECT name FROM pragma_table_info(?)`, table)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return false, err
+		}
+		if name == column {
+			return true, rows.Err()
+		}
+	}
+	return false, rows.Err()
 }
 
 // dsn is how the driver is told which file to open and with what settings.
@@ -221,9 +279,17 @@ func (s *Store) PurgeCache(maxAge time.Duration) (int64, error) {
 	return n, nil
 }
 
-// StartRun records the beginning of a scan and returns its id.
+// StartRun records the beginning of a scan of an account and returns its id.
 func (s *Store) StartRun(target string) (int64, error) {
-	res, err := s.db.Exec(`INSERT INTO runs (target, started_at) VALUES (?,?)`, target, time.Now().Unix())
+	return s.StartRunKind(target, KindScan)
+}
+
+// StartRunKind records the beginning of a run of a given kind.
+func (s *Store) StartRunKind(target string, kind RunKind) (int64, error) {
+	if kind == "" {
+		kind = KindScan
+	}
+	res, err := s.db.Exec(`INSERT INTO runs (target, started_at, kind) VALUES (?,?,?)`, target, time.Now().Unix(), string(kind))
 	if err != nil {
 		return 0, err
 	}
@@ -250,8 +316,12 @@ func (s *Store) FinishRun(id int64, report any) error {
 
 // RunInfo summarises a stored run.
 type RunInfo struct {
-	ID         int64     `json:"id"`
-	Target     string    `json:"target"`
+	ID     int64  `json:"id"`
+	Target string `json:"target"`
+	// Kind says what the run holds, and so how its target and its report are
+	// to be read. A listing that does not say it would show a repository
+	// beside an account as if they were the same thing.
+	Kind       RunKind   `json:"kind"`
 	StartedAt  time.Time `json:"started_at"`
 	FinishedAt time.Time `json:"finished_at"`
 	Complete   bool      `json:"complete"`
@@ -285,9 +355,9 @@ func (s *Store) listRuns(target string, limit int) ([]RunInfo, error) {
 	// The id breaks ties: start times are whole seconds, and two runs in
 	// the same second would otherwise come back in no particular order.
 	if target == "" {
-		rows, err = s.db.Query(`SELECT id, target, started_at, COALESCE(finished_at,0) FROM runs ORDER BY started_at DESC, id DESC LIMIT ?`, limit)
+		rows, err = s.db.Query(`SELECT id, target, kind, started_at, COALESCE(finished_at,0) FROM runs ORDER BY started_at DESC, id DESC LIMIT ?`, limit)
 	} else {
-		rows, err = s.db.Query(`SELECT id, target, started_at, COALESCE(finished_at,0) FROM runs WHERE target = ? COLLATE NOCASE ORDER BY started_at DESC, id DESC LIMIT ?`, target, limit)
+		rows, err = s.db.Query(`SELECT id, target, kind, started_at, COALESCE(finished_at,0) FROM runs WHERE target = ? COLLATE NOCASE ORDER BY started_at DESC, id DESC LIMIT ?`, target, limit)
 	}
 	if err != nil {
 		return nil, err
@@ -297,8 +367,11 @@ func (s *Store) listRuns(target string, limit int) ([]RunInfo, error) {
 	for rows.Next() {
 		var r RunInfo
 		var st, fin int64
-		if err := rows.Scan(&r.ID, &r.Target, &st, &fin); err != nil {
+		if err := rows.Scan(&r.ID, &r.Target, &r.Kind, &st, &fin); err != nil {
 			return nil, err
+		}
+		if r.Kind == "" {
+			r.Kind = KindScan
 		}
 		// The collation SQLite matched with stops at a NUL, so two names
 		// that differ only after one were both returned. The name is
@@ -317,46 +390,72 @@ func (s *Store) listRuns(target string, limit int) ([]RunInfo, error) {
 }
 
 // LoadRun returns the raw stored report JSON for a run id.
+//
+// What that JSON holds depends on the run's kind, so anything that decodes it
+// into a particular type has to ask LoadRunKind instead.
 func (s *Store) LoadRun(id int64) ([]byte, error) {
+	blob, _, err := s.LoadRunKind(id)
+	return blob, err
+}
+
+// LoadRunKind returns a run's stored JSON together with what it holds.
+func (s *Store) LoadRunKind(id int64) ([]byte, RunKind, error) {
 	var blob []byte
-	err := s.db.QueryRow(`SELECT report FROM runs WHERE id = ?`, id).Scan(&blob)
+	var kind RunKind
+	err := s.db.QueryRow(`SELECT report, kind FROM runs WHERE id = ?`, id).Scan(&blob, &kind)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, fmt.Errorf("%w: run %d", ErrNoRun, id)
+		return nil, "", fmt.Errorf("%w: run %d", ErrNoRun, id)
+	}
+	if kind == "" {
+		kind = KindScan
 	}
 	if err == nil && blob == nil {
 		// Started and never finished. It used to come back as no report
 		// and no error, and the caller decoded nothing into an empty report.
-		return nil, fmt.Errorf("%w: run %d", ErrUnfinished, id)
+		return nil, kind, fmt.Errorf("%w: run %d", ErrUnfinished, id)
 	}
-	return blob, err
+	return blob, kind, err
 }
 
 // LatestRun returns the most recent completed report for a target.
 func (s *Store) LatestRun(target string) ([]byte, error) {
-	var blob []byte
+	blob, _, err := s.LatestRunKind(target)
+	return blob, err
+}
+
+// LatestRunKind returns the most recent completed run for a target together
+// with what it holds. A target names an account or a repository, never both,
+// so there is nothing to choose between here: the newest run under that name
+// is the answer, and its kind says how to read it.
+func (s *Store) LatestRunKind(target string) ([]byte, RunKind, error) {
 	// The same matching and the same order as ListRuns: any letter case, the
 	// newest first, and the id settling two runs started in one second. The
 	// two disagreed, so `gosint show Octocat` found nothing that `gosint
 	// runs Octocat` listed.
 	rows, err := s.db.Query(
-		`SELECT target, report FROM runs WHERE target = ? COLLATE NOCASE AND report IS NOT NULL ORDER BY started_at DESC, id DESC`, target)
+		`SELECT target, kind, report FROM runs WHERE target = ? COLLATE NOCASE AND report IS NOT NULL ORDER BY started_at DESC, id DESC`, target)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var name string
-		if err := rows.Scan(&name, &blob); err != nil {
-			return nil, err
+		var kind RunKind
+		var blob []byte
+		if err := rows.Scan(&name, &kind, &blob); err != nil {
+			return nil, "", err
+		}
+		if kind == "" {
+			kind = KindScan
 		}
 		if strings.EqualFold(name, target) {
-			return blob, nil
+			return blob, kind, nil
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	return nil, fmt.Errorf("store: no completed run for %q", target)
+	return nil, "", fmt.Errorf("store: no completed run for %q", target)
 }
 
 // SaveProgress persists a collector cursor so a stalled scan can resume.

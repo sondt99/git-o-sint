@@ -1,12 +1,14 @@
 import "./styles.css";
 import {
   ScanCancelled,
+  downloadHistoryJson,
   downloadJson,
   downloadRendered,
   fetchChanges,
   fetchExistingReport,
   fetchMeta,
   fetchQuota,
+  fetchRepoHistory,
   fetchRun,
   fetchRuns,
   loadToken,
@@ -19,17 +21,24 @@ import type { ScanProgress } from "./api";
 import { clock, duration, escapeHtml, num, when } from "./format";
 import { renderMarkdown } from "./markdown";
 import { wireCharts } from "./charts";
-import { isUsername, scanInSteps } from "./scan";
-import { SECTIONS, gapCount, renderSection, sectionByKey } from "./views";
+import { cleanRepoName, isRepoName, isUsername, scanInSteps } from "./scan";
+import { SECTIONS, gapCount, kindOf, renderRepoHistory, renderSection, sectionByKey } from "./views";
 import type { Layout } from "./views";
-import type { Changes, Meta, QuotaBucket, Report } from "./types";
+import type { Changes, Meta, QuotaBucket, RepoHistory, Report } from "./types";
 
 interface State {
   meta: Meta;
   report: Report | null;
+  /** The repository history on screen, when that is what is on screen. */
+  history: RepoHistory | null;
   section: string;
   target: string;
+  /** What was typed into the repository form, kept so a failure does not lose it. */
+  repo: string;
+  repoAuthor: string;
   error: string | null;
+  /** Which of the two forms the error came from, so the cover names it right. */
+  errorFrom: "scan" | "repo";
   quota: QuotaBucket[];
   /**
    * What changed since the scan before the one on screen. Null until it is
@@ -42,9 +51,13 @@ interface State {
 const state: State = {
   meta: { mode: "local", collectors: [] },
   report: null,
+  history: null,
   section: "summary",
   target: "",
+  repo: "",
+  repoAuthor: "",
   error: null,
+  errorFrom: "scan",
   quota: [],
   changes: null,
 };
@@ -64,11 +77,6 @@ const byId = <T extends HTMLElement>(id: string): T | null =>
 
 function hosted(): boolean {
   return state.meta.mode === "hosted";
-}
-
-/** True when the server can only answer a whole scan in one request, with nothing to show meanwhile. */
-function oneShot(): boolean {
-  return hosted() && !state.meta.steps;
 }
 
 function asksForToken(): boolean {
@@ -130,6 +138,35 @@ function mountCover(): void {
         Walk commit and pull request history, which takes a few minutes
       </label>`;
 
+  // A second question this tool answers, and a different one: not what an
+  // account has left in public, but what one repository's commits say.
+  const repoBlock = state.meta.repo_history
+    ? `<section class="mt-12 max-w-[36rem] border-t border-rule-soft pt-8" aria-labelledby="repo-title">
+        <h2 id="repo-title" class="text-sm font-medium">Or read one repository's commit history</h2>
+        <p class="mt-1.5 text-sm leading-relaxed text-ink-soft">
+          Every commit one account made in one repository, with the names and addresses it committed
+          under over the years. Name no account and it is who commits there and how much, counted by
+          account, with nobody's address.
+        </p>
+        <form id="repo-form" class="mt-4 grid gap-3" novalidate>
+          <div class="grid gap-1.5">
+            <label for="repo" class="text-sm font-medium">Repository</label>
+            <input id="repo" name="repo" type="text" inputmode="text" enterkeyhint="go"
+              autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="140"
+              class="field data w-full" placeholder="owner/name" value="${escapeHtml(state.repo)}">
+          </div>
+          <div class="grid gap-1.5">
+            <label for="repo-author" class="text-sm font-medium">Account <span class="font-normal text-ink-soft">optional</span></label>
+            <input id="repo-author" name="author" type="text" inputmode="text" enterkeyhint="go"
+              autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="39"
+              class="field data w-full" placeholder="username" value="${escapeHtml(state.repoAuthor)}">
+          </div>
+          <p id="repo-help" class="min-h-5 text-sm text-alert" role="alert"></p>
+          <button type="submit" class="btn justify-self-start px-5">Read history</button>
+        </form>
+      </section>`
+    : "";
+
   root.innerHTML = `<div class="flex min-h-dvh flex-col">
     <header class="gutter pt-4">${topBar(false)}</header>
     <main class="gutter lift mx-auto flex w-full max-w-[74rem] flex-1 flex-col pb-20 pt-12 sm:justify-center sm:pt-10">
@@ -159,11 +196,12 @@ function mountCover(): void {
       ${
         state.error
           ? `<div class="mark mark-blocked mt-9 max-w-[60ch] py-0.5" role="alert">
-               <p class="text-[0.9375rem] font-medium">The scan stopped</p>
+               <p class="text-[0.9375rem] font-medium">${state.errorFrom === "repo" ? "The read stopped" : "The scan stopped"}</p>
                <p class="mt-1 text-[0.9375rem] leading-relaxed text-ink-soft">${escapeHtml(state.error)}</p>
              </div>`
           : ""
       }
+      ${repoBlock}
       <section id="stored" class="mt-12 max-w-[36rem]" aria-labelledby="stored-title" hidden></section>
     </main>
   </div>`;
@@ -178,6 +216,16 @@ function mountCover(): void {
     const help = byId("target-help");
     if (help) help.textContent = "";
   });
+  byId<HTMLFormElement>("repo-form")?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    void startRepoHistory();
+  });
+  for (const id of ["repo", "repo-author"]) {
+    byId<HTMLInputElement>(id)?.addEventListener("input", () => {
+      const help = byId("repo-help");
+      if (help) help.textContent = "";
+    });
+  }
   // Typing a name is the whole point of this screen, so the field takes focus
   // on a device with a keyboard. On a phone that would throw the keyboard up
   // over the page before the visitor has read anything.
@@ -195,7 +243,9 @@ const STORED_SHOWN = 8;
  */
 async function showStored(): Promise<void> {
   if (hosted()) return;
-  const runs = (await fetchRuns()).filter((r) => r.complete);
+  // Account scans only. A repository history is kept in the same run history
+  // and is a different kind of report, which this list does not open.
+  const runs = (await fetchRuns()).filter((r) => r.complete && (r.kind ?? "scan") === "scan");
   // The cover may have been replaced while the list was on its way.
   const box = byId("stored");
   if (!box || runs.length === 0) return;
@@ -248,16 +298,28 @@ async function openStored(id: number, button: HTMLButtonElement): Promise<void> 
 
 /* ------------------------------------------------------------- scanning --- */
 
-function mountScanning(note: string): void {
+/**
+ * The screen a read runs on. The heading is HTML the caller has escaped: a
+ * scan is headed by an account, a repository history by a repository, and the
+ * two are not written the same way. A read with no steps to report sweeps the
+ * bar instead of filling it.
+ */
+/** An account, written the way this page writes one. */
+function accountHeading(target: string): string {
+  return `<span aria-hidden="true" class="font-mono font-normal text-ink-faint">@</span>${escapeHtml(target)}`;
+}
+
+function mountScanning(opts: { heading: string; note: string; sweep: boolean }): void {
+  const { heading, note, sweep } = opts;
   root.innerHTML = `<div class="flex min-h-dvh flex-col">
     <header class="gutter pt-4">${topBar(false)}</header>
     <main class="gutter mx-auto w-full max-w-[74rem] flex-1 pb-16 pt-10">
       <h1 class="text-4xl font-semibold leading-none tracking-[-0.03em] [overflow-wrap:anywhere] sm:text-5xl">
-        <span aria-hidden="true" class="font-mono font-normal text-ink-faint">@</span>${escapeHtml(state.target)}
+        ${heading}
       </h1>
-      <div class="mt-7 h-0.5 w-full overflow-hidden bg-rule-soft" role="progressbar" aria-label="Scan progress"
+      <div class="mt-7 h-0.5 w-full overflow-hidden bg-rule-soft" role="progressbar" aria-label="Progress"
         aria-valuemin="0" aria-valuemax="100" id="bar-track">
-        <div id="bar" class="h-full bg-signal ${oneShot() ? "sweep w-1/4" : "transition-[width] duration-300"}"${oneShot() ? "" : ' style="width:0%"'}></div>
+        <div id="bar" class="h-full bg-signal ${sweep ? "sweep w-1/4" : "transition-[width] duration-300"}"${sweep ? "" : ' style="width:0%"'}></div>
       </div>
       <p id="scan-status" class="mt-4 max-w-[60ch] text-[0.9375rem] leading-relaxed text-ink-soft" aria-live="polite">${escapeHtml(note)}</p>
       <ol id="scan-log" class="mt-5 space-y-1.5 text-sm"></ol>
@@ -588,8 +650,123 @@ async function rendered(button: HTMLButtonElement, format: "md" | "csv", section
 function newScan(): void {
   state.error = null;
   state.target = "";
+  state.history = null;
   history.replaceState(null, "", window.location.pathname);
   mountCover();
+}
+
+/* ------------------------------------------------- one repository's past --- */
+
+/**
+ * Reads one repository's commit history and shows it.
+ *
+ * One request, with nothing to show until it returns: there are no collectors
+ * to report in, only commits being paged through. So this screen is the clock
+ * and the cancel button, and the answer is a page of its own.
+ */
+async function startRepoHistory(): Promise<void> {
+  const repoInput = byId<HTMLInputElement>("repo");
+  const authorInput = byId<HTMLInputElement>("repo-author");
+  const help = byId("repo-help");
+  const repo = cleanRepoName(repoInput?.value ?? "");
+  const author = (authorInput?.value ?? "").trim().replace(/^@/, "");
+
+  const complain = (message: string, field: HTMLInputElement | null) => {
+    if (help) help.textContent = message;
+    field?.focus();
+  };
+  if (!repo) return complain("Type the repository to read, as owner/name.", repoInput);
+  if (!isRepoName(repo)) {
+    return complain(
+      "A repository is written owner/name, the way it appears in its address on GitHub.",
+      repoInput,
+    );
+  }
+  if (author && !isUsername(author)) {
+    return complain(
+      "A GitHub username has only letters, digits and single hyphens, and is at most 39 characters. Leave it empty to read every author.",
+      authorInput,
+    );
+  }
+
+  const token = byId<HTMLInputElement>("pat")?.value.trim() ?? "";
+  const remember = byId<HTMLInputElement>("remember")?.checked ?? false;
+  if (asksForToken()) storeToken(token, remember);
+
+  state.repo = repo;
+  state.repoAuthor = author;
+  state.error = null;
+  state.errorFrom = "repo";
+  state.report = null;
+
+  const started = Date.now();
+  const line = (seconds: number) =>
+    `Reading the commits of ${repo}${author ? ` by ${author}` : ""}, a hundred at a time. There is no progress to show until it returns. ${clock(seconds)} so far.`;
+  mountScanning({ heading: escapeHtml(repo), note: line(0), sweep: true });
+  ticker = window.setInterval(() => {
+    const status = byId("scan-status");
+    if (status) status.textContent = line(Math.round((Date.now() - started) / 1000));
+  }, 1000);
+  const abort = new AbortController();
+  cancelScan = () => abort.abort();
+
+  try {
+    const read = await fetchRepoHistory(repo, author, token, abort.signal);
+    state.history = read;
+    history.replaceState(null, "", window.location.pathname);
+    mountHistory(read);
+  } catch (error) {
+    window.clearInterval(ticker);
+    state.error =
+      error instanceof ScanCancelled ? null : error instanceof Error ? error.message : String(error);
+    mountCover();
+  } finally {
+    window.clearInterval(ticker);
+    cancelScan = null;
+  }
+}
+
+/** How many of a history's own remarks mean it may be missing something. */
+function historyGaps(read: RepoHistory): number {
+  return (read.warnings ?? []).filter((w) => kindOf(w) === "gap").length;
+}
+
+function mountHistory(read: RepoHistory): void {
+  window.clearInterval(ticker);
+  document.title = `${read.repo} | gosint`;
+  const gaps = historyGaps(read);
+  const took = duration(read.started_at, read.finished_at);
+
+  root.innerHTML = `<div class="lift flex min-h-dvh flex-col">
+    <header class="gutter border-b border-rule pb-5 pt-4">
+      ${topBar(true)}
+      <div class="mt-6 flex flex-wrap items-end justify-between gap-x-10 gap-y-5">
+        <div class="min-w-0">
+          <h1 class="text-3xl font-semibold leading-none tracking-[-0.03em] [overflow-wrap:anywhere] sm:text-4xl">${escapeHtml(read.repo)}</h1>
+          <p class="mt-2.5 text-sm leading-relaxed text-ink-soft">
+            ${num(read.commits_read)} ${read.commits_read === 1 ? "commit" : "commits"} read${took ? ` in ${escapeHtml(took)}` : ""}${
+              gaps
+                ? `, with ${num(gaps)} recorded ${gaps === 1 ? "gap" : "gaps"}`
+                : ", with no gaps"
+            }.
+          </p>
+        </div>
+        <div class="grid w-full grid-cols-2 gap-2 sm:flex sm:w-auto">
+          <button id="dl-history" type="button" class="btn">Download data</button>
+          <button id="restart" type="button" class="btn btn-primary hidden sm:inline-flex">New scan</button>
+        </div>
+      </div>
+    </header>
+
+    <div class="gutter mx-auto w-full max-w-[104rem] flex-1 pb-16 pt-7 lg:pt-9">
+      <section id="pane" tabindex="-1" aria-labelledby="pane-title" class="min-w-0 max-w-[90rem] outline-none">${renderRepoHistory(read, layout())}</section>
+    </div>
+  </div>`;
+
+  byId("home")?.addEventListener("click", newScan);
+  byId("restart")?.addEventListener("click", newScan);
+  byId("restart-top")?.addEventListener("click", newScan);
+  byId("dl-history")?.addEventListener("click", () => downloadHistoryJson(read));
 }
 
 /* ----------------------------------------------------------------- scan --- */
@@ -615,6 +792,8 @@ async function startScan(): Promise<void> {
 
   state.target = target;
   state.error = null;
+  state.errorFrom = "scan";
+  state.history = null;
 
   try {
     let report: Report;
@@ -625,7 +804,7 @@ async function startScan(): Promise<void> {
       const started = Date.now();
       const line = (seconds: number) =>
         `${anonymous ? "Scanning without a token, on a reduced plan. " : ""}This is one request with no progress to show until it returns. ${clock(seconds)} so far${anonymous ? "." : "; a large account can take a few minutes."}`;
-      mountScanning(line(0));
+      mountScanning({ heading: accountHeading(target), note: line(0), sweep: true });
       ticker = window.setInterval(() => {
         const status = byId("scan-status");
         if (status) status.textContent = line(Math.round((Date.now() - started) / 1000));
@@ -634,7 +813,11 @@ async function startScan(): Promise<void> {
       cancelScan = () => abort.abort();
       report = await scanHosted(target, token, abort.signal);
     } else {
-      mountScanning("Collectors run in order. Each line below is one of them reporting in.");
+      mountScanning({
+        heading: accountHeading(target),
+        note: "Collectors run in order. Each line below is one of them reporting in.",
+        sweep: false,
+      });
       const run = scanLocal(target, deep, {
         onProgress: logProgress,
         onQuota(buckets) {
@@ -684,7 +867,7 @@ async function runStepScan(target: string, token: string): Promise<Report> {
     if (status) status.textContent = line(at);
   };
 
-  mountScanning(line(0));
+  mountScanning({ heading: accountHeading(target), note: line(0), sweep: false });
   ticker = window.setInterval(() => refreshStatus(step), 1000);
 
   const abort = new AbortController();
@@ -732,7 +915,12 @@ async function boot(): Promise<void> {
 }
 
 narrow.addEventListener("change", () => {
-  if (state.report && byId("pane")) showSection(state.section, false);
+  const pane = byId("pane");
+  if (!pane) return;
+  // The same records are set differently at phone width, so the pane on
+  // screen is drawn again rather than left in the other shape.
+  if (state.report) showSection(state.section, false);
+  else if (state.history) pane.innerHTML = renderRepoHistory(state.history, layout());
 });
 
 // Sections live in the address, so the browser's back and forward buttons,

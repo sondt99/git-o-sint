@@ -418,6 +418,111 @@ func Step(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// What a hosted read of one repository's commit history may spend.
+//
+// The cap is a time limit turned into requests. The commits endpoint serves a
+// hundred commits per request, so 2000 commits is twenty requests plus one for
+// the repository record, which finishes well inside the function's budget even
+// on a slow day. The command line has no such wall clock and reads 10,000.
+//
+// The cost is what the visitor throttle charges for one history, counted in
+// collector runs, because that is the unit the limit is kept in. A collector
+// on the hosted plan spends a handful of requests; this spends twenty one. So
+// one history is about four collector runs, and five is that rounded against
+// the visitor rather than in their favour. At the default allowance it leaves
+// a visitor about two dozen histories an hour on the server's own credential.
+const (
+	repoHistoryCommits = 2000
+	repoHistoryCost    = 5
+)
+
+// RepoEnvelope wraps a hosted repository history, so the page can tell it
+// from a report without guessing.
+type RepoEnvelope struct {
+	Mode    string            `json:"mode"`
+	History model.RepoHistory `json:"history"`
+}
+
+// hostedRepoNotice is the line every hosted history carries. A history read
+// here is not the one the command line reads, and must never be mistaken for
+// it: this says so even when the cap was not reached.
+var hostedRepoNotice = fmt.Sprintf(
+	"this is a hosted read, capped at %d commits by the server's time limit. Run the command line tool for a repository with more history than that",
+	repoHistoryCommits)
+
+// sessionFor builds the client one request runs on. It is a variable so that
+// a test can point a handler at a GitHub that exists only in the test, which
+// is the only way to exercise what the handler does with an answer.
+var sessionFor = session
+
+// RepoHistory serves GET or POST /api/repo: one repository's commit history.
+//
+// Named with an author it is that account's own commits there, with the names
+// and addresses it committed under. Named without one it is who committed and
+// how much, by account, with nobody's address: the same rule the command line
+// follows, and the reason it is not a per account setting.
+//
+// Nothing is posted to this endpoint, so there is no client supplied report to
+// clean: the two query parameters are the whole input, and both are checked
+// against the shape GitHub allows before any request is built from them. The
+// repository must be public, which ReadRepoHistory establishes against
+// GitHub's own record. That check matters most here, because the server's own
+// token may see repositories the visitor cannot.
+func RepoHistory(w http.ResponseWriter, r *http.Request) {
+	setHeaders(w)
+	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		fail(w, http.StatusMethodNotAllowed, "use GET or POST")
+		return
+	}
+	full := strings.TrimSpace(r.URL.Query().Get("repo"))
+	if !collect.ValidRepoName(full) {
+		fail(w, http.StatusBadRequest, "repo must be a repository, written as owner/name")
+		return
+	}
+	author := strings.TrimSpace(strings.TrimPrefix(r.URL.Query().Get("author"), "@"))
+	if author != "" && !ValidTarget(author) {
+		fail(w, http.StatusBadRequest, "author must be a valid GitHub username")
+		return
+	}
+	// Counted only once the request is known to be one that will read
+	// something: a malformed request costs the visitor nothing.
+	if !admit(w, r, repoHistoryCost) {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), Budget())
+	defer cancel()
+
+	client, _, anonymous := sessionFor(r)
+	history, err := collect.ReadRepoHistory(ctx, client, full,
+		collect.RepoHistoryOptions{Author: author, MaxCommits: repoHistoryCommits}, nil)
+	if err != nil {
+		code, msg := explainRepo(err, full, anonymous)
+		fail(w, code, msg)
+		return
+	}
+	history.Warnings = append(history.Warnings, model.Warning{
+		Collector: "hosted", Kind: model.KindNote, Message: hostedRepoNotice, At: time.Now().UTC(),
+	})
+	writeJSON(w, RepoEnvelope{Mode: "hosted", History: history})
+}
+
+// explainRepo turns a failed read of a repository into a status and a
+// sentence. The repository's own refusals are its own: the rest of the
+// failures a hosted request can meet are the same ones a scan meets.
+func explainRepo(err error, full string, anonymous bool) (int, string) {
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "no public repository"):
+		return http.StatusNotFound, "GitHub has no public repository " + full + ". Check the spelling, and note that a private repository is not read here even if the server could see it."
+	case strings.Contains(msg, "is a private repository"):
+		return http.StatusNotFound, full + " is a private repository, and gosint reads public data only."
+	case errors.Is(err, context.DeadlineExceeded):
+		return http.StatusGatewayTimeout, "The server's time limit was reached before any of this repository's history could be read. It is a large repository: run the command line tool for it."
+	}
+	return explain(err, full, anonymous)
+}
+
 // repoName matches owner/name as GitHub allows them. It is deliberately
 // strict: this is the check that stops a posted report from steering a
 // collector's request somewhere else.
@@ -595,7 +700,9 @@ func Meta(w http.ResponseWriter, _ *http.Request) {
 		"server_token": os.Getenv("GITHUB_TOKEN") != "",
 		"anonymous_ok": true,
 		// The page runs the scan one collector at a time when this is set.
-		"steps":          true,
+		"steps": true,
+		// The page offers the repository history form when this is set.
+		"repo_history":   true,
 		"max_duration_s": int(PlatformLimit().Seconds()),
 		"notice": "Hosted scans are bounded by the server's time limit. Commit and pull request " +
 			"history come from a search sample here. Run the command line tool for a complete scan.",

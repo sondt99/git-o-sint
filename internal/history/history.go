@@ -18,7 +18,25 @@ import (
 // Store is the part of the run store this package reads.
 type Store interface {
 	AllRuns() ([]store.RunInfo, error)
-	LoadRun(id int64) ([]byte, error)
+	LoadRunKind(id int64) ([]byte, store.RunKind, error)
+}
+
+// kindOf reads a run's kind, treating the empty one as a scan. A run stored
+// before the store knew about kinds holds an account scan, which is all it
+// could hold then.
+func kindOf(r store.RunInfo) store.RunKind {
+	if r.Kind == "" {
+		return store.KindScan
+	}
+	return r.Kind
+}
+
+// describe names a run the way a refusal has to: what it holds and what of.
+func describe(r store.RunInfo) string {
+	if kindOf(r) == store.KindRepoHistory {
+		return "a commit history of the repository " + r.Target
+	}
+	return "a scan of the account " + r.Target
 }
 
 // Latest picks the two most recent completed scans of user, older first.
@@ -27,15 +45,23 @@ type Store interface {
 // that way, while the store files a run under whatever spelling was typed.
 func Latest(runs []store.RunInfo, user string) (older, newer store.RunInfo, err error) {
 	var done []store.RunInfo
-	unfinished := 0
+	unfinished, histories := 0, 0
 	for _, r := range runs {
 		switch {
 		case !strings.EqualFold(r.Target, user):
+		case kindOf(r) != store.KindScan:
+			// Stored under the same name, but not the same thing. Counted so
+			// that a repository asked for by name is answered with what is
+			// actually stored under it, not with "nothing is stored".
+			histories++
 		case r.Complete:
 			done = append(done, r)
 		default:
 			unfinished++
 		}
+	}
+	if len(done) == 0 && histories > 0 {
+		return older, newer, fmt.Errorf("%d run(s) stored under %s are repository commit histories, not scans of an account, and `gosint diff` compares two scans of one account. `gosint show` re-renders a stored history.", histories, user)
 	}
 	sort.SliceStable(done, func(i, j int) bool { return startedAfter(done[i], done[j]) })
 	switch len(done) {
@@ -75,6 +101,14 @@ func Named(runs []store.RunInfo, user string, fromID, toID int64) (older, newer 
 		return older, newer, err
 	}
 	switch {
+	case kindOf(older) != kindOf(newer):
+		// Comparing them would read one shape of report as the other, and
+		// what came out would look like a result rather than a mistake.
+		return older, newer, fmt.Errorf("run %d is %s and run %d is %s. They hold different kinds of report and cannot be compared. `gosint runs` says which kind each run is.",
+			fromID, describe(older), toID, describe(newer))
+	case kindOf(older) != store.KindScan:
+		return older, newer, fmt.Errorf("runs %d and %d are commit histories of %s. `gosint diff` compares two scans of one account, and cannot compare two repository histories.",
+			fromID, toID, older.Target)
 	case !strings.EqualFold(older.Target, newer.Target):
 		return older, newer, fmt.Errorf("run %d is a scan of %s and run %d is a scan of %s. Comparing them would describe the difference between two accounts, not a change in one. Pick two runs of the same account.",
 			fromID, older.Target, toID, newer.Target)
@@ -105,7 +139,8 @@ func Previous(runs []store.RunInfo, of store.RunInfo) (store.RunInfo, bool) {
 	var best store.RunInfo
 	found := false
 	for _, r := range runs {
-		if r.ID == of.ID || !r.Complete || !strings.EqualFold(r.Target, of.Target) || !startedAfter(of, r) {
+		if r.ID == of.ID || !r.Complete || kindOf(r) != kindOf(of) ||
+			!strings.EqualFold(r.Target, of.Target) || !startedAfter(of, r) {
 			continue
 		}
 		if !found || startedAfter(r, best) {
@@ -125,11 +160,18 @@ func Find(runs []store.RunInfo, id int64) (store.RunInfo, bool) {
 	return store.RunInfo{}, false
 }
 
-// Load reads one stored report.
+// Load reads one stored account scan.
+//
+// A run of another kind is refused rather than decoded: a repository history
+// read as a report parses, because JSON ignores what it does not know, and
+// comes out as an empty scan of an account that was never scanned.
 func Load(st Store, id int64) (*model.Report, error) {
-	blob, err := st.LoadRun(id)
+	blob, kind, err := st.LoadRunKind(id)
 	if err != nil {
 		return nil, err
+	}
+	if kind != "" && kind != store.KindScan {
+		return nil, fmt.Errorf("run %d is a commit history of a repository, not a scan of an account, so it cannot be read as one. `gosint show %d` renders it", id, id)
 	}
 	r, err := model.Decode(blob)
 	if err != nil {

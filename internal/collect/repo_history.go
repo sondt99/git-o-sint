@@ -142,6 +142,13 @@ func ReadRepoHistory(ctx context.Context, c *ghclient.Client, full string, opts 
 	})
 	switch {
 	case err == nil:
+	case errors.Is(ctx.Err(), context.DeadlineExceeded) && len(raw) > 0:
+		// Out of time with history already in hand. A deadline is how the
+		// caller said how long it has, and on a server that is the function's
+		// wall clock: returning nothing there would mean no history at all for
+		// a large repository. What was read is kept and said to be partial.
+		h.Complete = false
+		warn(model.KindGap, "the time limit was reached after %d commits, so what is here is the newest of the history and not the whole of it", len(raw))
 	case ctx.Err() != nil:
 		return h, ctx.Err()
 	case strings.Contains(err.Error(), "ghclient: 409"):

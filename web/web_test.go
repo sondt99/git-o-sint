@@ -107,6 +107,78 @@ func TestStoredScansCanBeListedAndOpened(t *testing.T) {
 	}
 }
 
+// storedHistory files a finished repository history, as `gosint repo` does.
+func (f *fixture) storedHistory(repo, author string) int64 {
+	f.t.Helper()
+	id, err := f.st.StartRunKind(repo, store.KindRepoHistory)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if err := f.st.FinishRun(id, model.RepoHistory{
+		Schema: model.SchemaVersion, Tool: "gosint", Repo: repo, Author: author, CommitsRead: 2, Complete: true,
+	}); err != nil {
+		f.t.Fatal(err)
+	}
+	return id
+}
+
+// TestRepositoryHistoriesShareTheRunHistory covers what the shared store
+// means for the page: a history is listed as what it is, and the handler that
+// opens a scan refuses one rather than decoding it into an empty report.
+func TestRepositoryHistoriesShareTheRunHistory(t *testing.T) {
+	f := newFixture(t)
+	scanID := f.stored("octocat", "octocat/one")
+	historyID := f.storedHistory("acme-corp/engine", "octocat")
+
+	runs := decode[[]store.RunInfo](t, f.get("/api/runs"))
+	if len(runs) != 2 {
+		t.Fatalf("want both runs listed, got %+v", runs)
+	}
+	for _, r := range runs {
+		want := store.KindScan
+		if r.ID == historyID {
+			want = store.KindRepoHistory
+		}
+		if r.Kind != want {
+			t.Errorf("run %d is listed as kind %q, want %q", r.ID, r.Kind, want)
+		}
+	}
+
+	rec := f.get("/api/run?id=" + itoa(historyID))
+	if rec.Code == http.StatusOK {
+		t.Errorf("a repository history was served as a scan: %s", rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "commit history") {
+		t.Errorf("the refusal does not say what the run is: %s", rec.Body.String())
+	}
+	if rec := f.get("/api/run?id=" + itoa(scanID)); rec.Code != http.StatusOK {
+		t.Errorf("the scan beside it did not open: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestRepoHistoryEndpointRefusesBadArguments: the names go into a request
+// path, so a name that is not a name is turned away before anything is read.
+// The fixture has no GitHub client, so a request that got past these checks
+// would fail the test loudly rather than quietly reach the network.
+func TestRepoHistoryEndpointRefusesBadArguments(t *testing.T) {
+	f := newFixture(t)
+	for _, query := range []string{
+		"",
+		"?repo=octocat",
+		"?repo=acme-corp%2F..%2F..%2Fusers%2Ftarget",
+		"?repo=acme-corp%2Fengine%3Fper_page%3D1",
+		"?repo=acme-corp%2Fengine&author=not--valid",
+	} {
+		if rec := f.get("/api/repo" + query); rec.Code != http.StatusBadRequest {
+			t.Errorf("/api/repo%s answered %d, want 400", query, rec.Code)
+		}
+	}
+	// Nothing was stored for a request that never ran.
+	if runs := decode[[]store.RunInfo](t, f.get("/api/runs")); len(runs) != 0 {
+		t.Errorf("a refused request left %d run(s) behind", len(runs))
+	}
+}
+
 func TestDiffAgainstTheScanBefore(t *testing.T) {
 	f := newFixture(t)
 	older := f.stored("octocat", "octocat/one")

@@ -1,8 +1,20 @@
 // @vitest-environment happy-dom
 import { describe, expect, it } from "vitest";
-import { SECTIONS, renderSection, sectionByKey } from "./views";
+import { SECTIONS, renderRepoHistory, renderSection, sectionByKey } from "./views";
 import type { Layout } from "./views";
-import type { Commit, Issue, Package, Presence, Provenance, Relation, Report, Snapshot, Star, WebMention } from "./types";
+import type {
+  Commit,
+  Issue,
+  Package,
+  Presence,
+  Provenance,
+  Relation,
+  RepoHistory,
+  Report,
+  Snapshot,
+  Star,
+  WebMention,
+} from "./types";
 
 /* ----------------------------------------------------------- fixtures --- */
 
@@ -1823,6 +1835,184 @@ describe("text a scanned account controls stays text", () => {
       run(`${broken.has(key) ? "BUG: " : ""}${key} as ${layout}`, () => {
         expectInert(renderSection(key, attack, layout), renderSection(key, twin, layout));
       });
+    }
+  });
+});
+
+/* --------------------------------------------- one repository's commits --- */
+
+/**
+ * One repository's commit history, written with the same pens the report is,
+ * so the attack reading below has a harmless twin to compare against.
+ *
+ * An empty author means the history was read for everyone: then it carries no
+ * address and no commit, which is the rule this section must not break.
+ */
+function buildHistory(pen: Pen, author: string): RepoHistory {
+  const t = pen.text;
+  const prov: Provenance = {
+    source: "GET /repos/{owner}/{repo}/commits?author={login}",
+    fetched_at: pen.time("2026-03-04T10:00:00Z"),
+    confidence: "verified",
+    note: t("history.prov", "listed by the repository for this author"),
+  };
+  const history: RepoHistory = {
+    schema: 2,
+    tool: "gosint",
+    repo: t("history.repo", "acme-corp/engine"),
+    repo_id: 4242,
+    started_at: pen.time("2026-03-04T10:00:00Z"),
+    finished_at: pen.time("2026-03-04T10:02:00Z"),
+    commits_read: 3,
+    complete: false,
+    oldest: pen.time("2021-01-02T10:00:00Z"),
+    newest: pen.time("2026-03-04T10:00:00Z"),
+    authors: [
+      {
+        login: t("history.login", "a-friend"),
+        names: [t("history.name", "A Friend")],
+        commits: 2,
+        signed: 1,
+        first: pen.time("2021-01-02T10:00:00Z"),
+        last: pen.time("2026-03-04T10:00:00Z"),
+      },
+      {
+        // Linked to no account: the name the committer typed is all there is.
+        names: [t("history.unlinked", "Somebody")],
+        commits: 1,
+        signed: 0,
+        first: pen.time("2024-06-01T10:00:00Z"),
+        last: pen.time("2024-06-01T10:00:00Z"),
+      },
+    ],
+    warnings: [
+      {
+        collector: "repo",
+        kind: "gap",
+        message: t("history.gap", "read the newest 3 commits and stopped at the cap"),
+        at: pen.time("2026-03-04T10:02:00Z"),
+      },
+      {
+        collector: "hosted",
+        kind: "note",
+        message: t("history.note", "dates here are in UTC"),
+        at: pen.time("2026-03-04T10:02:00Z"),
+      },
+    ],
+  };
+  if (!author) return history;
+  return {
+    ...history,
+    author: t("history.author", author),
+    addresses: [
+      {
+        address: t("history.address", "old.address@example.com"),
+        names: [t("history.address.name", "T. Arget")],
+        commits: 2,
+        github_noreply: false,
+        first: pen.time("2021-01-02T10:00:00Z"),
+        last: pen.time("2022-01-02T10:00:00Z"),
+      },
+      {
+        address: t("history.privacy", "1001+target@users.noreply.github.com"),
+        commits: 1,
+        github_noreply: true,
+        first: pen.time("2026-03-04T10:00:00Z"),
+        last: pen.time("2026-03-04T10:00:00Z"),
+      },
+    ],
+    commits: [
+      {
+        sha: t("", "0a1b2c3d4e5f60718293a4b5c6d7e8f901234567"),
+        repo: t("history.commit.repo", "acme-corp/engine"),
+        message: `${t("history.commit.message", "Fix the engine loader")}\n\nA longer body.`,
+        author_name: t("history.commit.author", "T. Arget"),
+        author_email: t("history.commit.email", "old.address@example.com"),
+        authored_at: pen.time("2021-01-02T10:00:00Z"),
+        url: pen.url("history.commit.url", "https://github.com/acme-corp/engine/commit/0a1b2c3d"),
+        _prov: prov,
+      },
+    ],
+  };
+}
+
+describe("one repository's commit history", () => {
+  const forOne = buildHistory(PLAIN, "target");
+  const forEveryone = buildHistory(PLAIN, "");
+
+  it("shows the addresses and commits of the account that was asked about", () => {
+    for (const layout of LAYOUTS) {
+      const text = mount(renderRepoHistory(forOne, layout)).textContent ?? "";
+      expect(text).toContain("old.address@example.com");
+      expect(text).toContain("privacy address");
+      expect(text).toContain("Fix the engine loader");
+      // The subject of a commit, not its body.
+      expect(text).not.toContain("A longer body");
+      expect(text).toContain("0a1b2c3d");
+    }
+  });
+
+  it("counts authors and lists nobody's address when no account was named", () => {
+    for (const layout of LAYOUTS) {
+      const text = mount(renderRepoHistory(forEveryone, layout)).textContent ?? "";
+      expect(text).not.toContain("@example.com");
+      expect(text).not.toContain("users.noreply.github.com");
+      expect(text).toContain("a-friend");
+      expect(text).toContain("no account linked");
+      // A count of commits is also shown as a share of the whole.
+      expect(text).toContain("67%");
+    }
+  });
+
+  it("says that what is shown is not the whole history", () => {
+    const text = mount(renderRepoHistory(forOne, "table")).textContent ?? "";
+    expect(text).toContain("not the whole of it");
+    expect(text).toContain("stopped at the cap");
+    // The three kinds of remark keep their meaning here too.
+    expect(text).toContain("Gaps");
+    expect(text).toContain("Notes");
+  });
+
+  it("says a history that read everything read everything", () => {
+    const whole: RepoHistory = { ...forOne, complete: true, warnings: [] };
+    const text = mount(renderRepoHistory(whole, "table")).textContent ?? "";
+    expect(text).toContain("the whole of it");
+    expect(text).not.toContain("not the whole of it");
+  });
+
+  it("says why a history with nothing in it is empty", () => {
+    const empty: RepoHistory = { ...forOne, commits_read: 0, addresses: [], commits: [], authors: [] };
+    const text = mount(renderRepoHistory(empty, "table")).textContent ?? "";
+    expect(text).toContain("GitHub links no commit in this repository to that account");
+  });
+
+  it("links a commit only to an inert address", () => {
+    const linked = mount(renderRepoHistory(forOne, "table"));
+    expect(all(linked, "a").map((a) => a.getAttribute("href"))).toEqual([
+      "https://github.com/acme-corp/engine/commit/0a1b2c3d",
+    ]);
+    // A refused scheme is not linked, and the commit is still shown.
+    const pane = mount(renderRepoHistory(buildHistory(ATTACK, "target"), "table"));
+    for (const a of all(pane, "a")) expect(a.getAttribute("href")).toMatch(/^https?:\/\//);
+  });
+
+  it("keeps text the repository controls as text", () => {
+    for (const author of ["target", ""]) {
+      for (const layout of LAYOUTS) {
+        expectInert(
+          renderRepoHistory(buildHistory(ATTACK, author), layout),
+          renderRepoHistory(buildHistory(ATTACK_TWIN, author), layout),
+        );
+      }
+    }
+  });
+
+  it("keeps attack text in the timestamps as text as well", () => {
+    for (const author of ["target", ""]) {
+      expectInert(
+        renderRepoHistory(buildHistory(TIMESTAMP_ATTACK, author), "table"),
+        renderRepoHistory(buildHistory(TIMESTAMP_TWIN, author), "table"),
+      );
     }
   });
 });

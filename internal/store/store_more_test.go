@@ -1183,11 +1183,11 @@ func TestListRunsTellsApartTargetsThatDifferAfterANUL(t *testing.T) {
 
 // The web UI serves the listing as JSON and its script reads these names.
 func TestRunInfoJSONFieldNames(t *testing.T) {
-	blob, err := json.Marshal(RunInfo{ID: 7, Target: "octocat", StartedAt: time.Unix(100, 0).UTC(), FinishedAt: time.Unix(200, 0).UTC(), Complete: true})
+	blob, err := json.Marshal(RunInfo{ID: 7, Target: "octocat", Kind: KindScan, StartedAt: time.Unix(100, 0).UTC(), FinishedAt: time.Unix(200, 0).UTC(), Complete: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	const want = `{"id":7,"target":"octocat","started_at":"1970-01-01T00:01:40Z","finished_at":"1970-01-01T00:03:20Z","complete":true}`
+	const want = `{"id":7,"target":"octocat","kind":"scan","started_at":"1970-01-01T00:01:40Z","finished_at":"1970-01-01T00:03:20Z","complete":true}`
 	if string(blob) != want {
 		t.Errorf("RunInfo encodes as\n%s\nwant\n%s", blob, want)
 	}
