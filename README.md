@@ -40,6 +40,7 @@ gosint diff octocat                       # what changed since the previous scan
 gosint repo acme/engine --author octocat  # every commit one account made in one repository
 gosint repo acme/engine                   # who committed to a repository, how much and when
 gosint scan octocat --resume              # continue a scan that was cut short
+gosint publish octocat                    # push the newest stored scan to a shared database
 ```
 
 `gosint` reads `GITHUB_TOKEN`, `GH_TOKEN` or `GOSINT_TOKEN`, and falls back to `gh auth token`. It also runs with no token at all, described below.
@@ -215,6 +216,29 @@ Without a store the count is kept in the running instance. That stops one visito
 Token handling on a hosted deployment: the visitor may paste their own token, which travels with each request in `X-GitHub-Token`, is never stored on the server and never logged. In the browser it is kept for the tab's lifetime unless the visitor ticks "Keep it on this device". With no token the scan still runs, on the anonymous plan above. Set `GITHUB_TOKEN` on the deployment only if you intend everyone who can reach the URL to spend your allowance.
 
 The page renders text that scanned accounts control, so it treats a profile as adversarial input: links are rendered only for plain `http` and `https` addresses, a content security policy stops any injected script from running, and the Markdown and CSV exports neutralise formula and markup injection.
+
+### Keeping scans, and serving one at `/{login}`
+
+A deployment keeps nothing by default. A hosted scan lives in the visitor's browser and is gone when the tab closes, which is the right default and also means there is nothing to serve at a stable address.
+
+Given a Postgres database it can keep finished scans and serve one at `/{login}`, with no scan running and no GitHub quota spent. The page says the scan's own date in its header: a stored report is a photograph, and a reader who takes it for the present is being misled by it. Every warning the scan recorded is carried through, and an account nothing is stored for gets a page that says so, with the scan form offered, rather than an empty report that would read as an account with nothing to find.
+
+**Storing is a decision about publishing.** Every fact in a report is already public on GitHub. What is new is the aggregation: one URL that a search engine will index, holding an account's addresses, the time zone its commits imply, who it works with, what it removed from its branches and the names it used in earlier years. So an account is stored only when the operator names it, and a page carries `noindex` until somebody deliberately published it.
+
+| Variable | Effect |
+|---|---|
+| `GOSINT_DATABASE_URL` | The Postgres database, as `postgres://...`. Unset means storing is off, which is the default and changes nothing about how a scan behaves |
+| `GOSINT_PUBLISH` | Comma separated logins that may be stored and published. Empty or unset stores **nothing at all** |
+| `GOSINT_PUBLISH_ALL` | `1` stores every finished scan instead of only the named ones. Those scans are readable at their address but are not published: they carry `noindex` and are not listed |
+| `GOSINT_ADMIN_TOKEN` | The bearer token `DELETE /api/stored?login=<login>` asks for, which removes an account and every scan of it. With no token configured that route refuses everything |
+
+The connection string is a credential and belongs only in the environment: on the deployment, and in a git ignored `.env` locally. It is never written to a file in this repository, never logged, and never put in an error a visitor can see. Anything that shows a database failure strips it first, because the transport writes the address it was asking into its own error text.
+
+A scan that could not be stored is still a scan. It comes back to the visitor with a note saying the copy was not kept, and nothing about the report itself changes. A deployment with no database behaves exactly as one that was never given storage.
+
+`gosint publish <user>` pushes the newest scan held on your machine to that database and marks its page as published; `gosint publish --remove <user>` deletes the account and every scan of it. It reads `GOSINT_DATABASE_URL` from the environment and says so plainly when none is set. This is the trustworthy end of the write path: a hosted scan is driven from the page, so what a deployment stores from one is only as good as what the page posted back, while a scan run on your own machine was collected from end to end by the tool.
+
+Removal, in words, for the page itself: an account that wants its page taken down asks the operator of that deployment, who runs `gosint publish --remove <user>` or sends the `DELETE` above. Both really delete the rows rather than hiding them.
 
 ### Working on the UI
 

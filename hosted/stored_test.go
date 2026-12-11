@@ -1,0 +1,622 @@
+package hosted
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/sondt99/gosint/internal/model"
+	"github.com/sondt99/gosint/internal/pgstore"
+)
+
+// secret is what a connection string looks like, for the tests that prove one
+// never reaches a visitor. It names no real host: every label here is one
+// reserved for examples, and the password is a joke.
+const (
+	secret     = "postgresql://db_owner:hunter2@ep-made-up-pooler.c-5.example.neon.tech/db?sslmode=require"
+	secretHost = "ep-made-up-pooler.c-5.example.neon.tech"
+)
+
+// fakeDB stands in for the shared database. Nothing here opens a socket.
+type fakeDB struct {
+	saved     []*model.Report
+	published map[string]bool
+
+	saveErr    error
+	readErr    error
+	deleteErr  error
+	listErr    error
+	publishErr error
+
+	info     pgstore.ScanInfo
+	report   *model.Report
+	profiles []pgstore.Profile
+}
+
+func newFakeDB() *fakeDB {
+	return &fakeDB{published: map[string]bool{}}
+}
+
+func (f *fakeDB) Save(_ context.Context, r *model.Report) (int64, error) {
+	if f.saveErr != nil {
+		return 0, f.saveErr
+	}
+	f.saved = append(f.saved, r)
+	return 7, nil
+}
+
+func (f *fakeDB) SetPublished(_ context.Context, login string, published bool) error {
+	if f.publishErr != nil {
+		return f.publishErr
+	}
+	f.published[strings.ToLower(login)] = published
+	return nil
+}
+
+func (f *fakeDB) Latest(_ context.Context, _ string) (pgstore.ScanInfo, *model.Report, error) {
+	if f.readErr != nil {
+		return pgstore.ScanInfo{}, nil, f.readErr
+	}
+	return f.info, f.report, nil
+}
+
+func (f *fakeDB) One(_ context.Context, _ string, id int64) (pgstore.ScanInfo, *model.Report, error) {
+	if f.readErr != nil {
+		return pgstore.ScanInfo{}, nil, f.readErr
+	}
+	if id != f.info.ID {
+		return pgstore.ScanInfo{}, nil, pgstore.ErrNoRow
+	}
+	return f.info, f.report, nil
+}
+
+func (f *fakeDB) ListProfiles(_ context.Context, _ int, publishedOnly bool) ([]pgstore.Profile, error) {
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	out := make([]pgstore.Profile, 0, len(f.profiles))
+	for _, p := range f.profiles {
+		if publishedOnly && !p.Published {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
+func (f *fakeDB) Delete(_ context.Context, login string) error {
+	if f.deleteErr != nil {
+		return f.deleteErr
+	}
+	delete(f.published, strings.ToLower(login))
+	return nil
+}
+
+// useStore points the handlers at a database that exists only in this test.
+// A nil store with an error is how a deployment whose database is down, or
+// which has none at all, is written here.
+func useStore(t *testing.T, s scanStore, err error) {
+	t.Helper()
+	old := storeFor
+	t.Cleanup(func() { storeFor = old })
+	storeFor = func(context.Context) (scanStore, error) { return s, err }
+}
+
+// quiet clears every variable that decides what is stored, so a test says
+// what it means and the environment of whoever runs it changes nothing.
+func quiet(t *testing.T) {
+	t.Helper()
+	for _, k := range []string{pgstore.EnvURL, "GOSINT_PUBLISH", "GOSINT_PUBLISH_ALL", "GOSINT_ADMIN_TOKEN"} {
+		t.Setenv(k, "")
+	}
+}
+
+// finished is a small finished scan, as the last step hands one back.
+func finished(login string) *model.Report {
+	now := time.Now().UTC()
+	return &model.Report{
+		Schema: model.SchemaVersion, Tool: "gosint", Target: login,
+		StartedAt: now.Add(-time.Minute), FinishedAt: now,
+		Profile: &model.Profile{Login: login, Name: "A Name", ID: 7},
+		Plan:    &model.Plan{Collectors: []string{"profile"}},
+	}
+}
+
+func askStored(method, url string, edit ...func(*http.Request)) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(method, url, nil)
+	for _, e := range edit {
+		e(r)
+	}
+	rec := httptest.NewRecorder()
+	Stored(rec, r)
+	return rec
+}
+
+// body reads an answer as the page would.
+func storedBody(t *testing.T, rec *httptest.ResponseRecorder) map[string]any {
+	t.Helper()
+	var out map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("the answer is not a JSON object: %s", rec.Body.String())
+	}
+	return out
+}
+
+// notesOf collects every remark a report carries from one collector.
+func notesOf(r *model.Report, collector string) []string {
+	var out []string
+	for _, w := range r.Warnings {
+		if w.Collector == collector {
+			out = append(out, w.Message)
+		}
+	}
+	return out
+}
+
+/* ------------------------------------------------------ who may publish --- */
+
+// TestWhoMayBeStored is issue #41's decision, written out. The default is the
+// safe end of it: an empty list stores nobody.
+func TestWhoMayBeStored(t *testing.T) {
+	cases := []struct {
+		name        string
+		list        string
+		all         string
+		login       string
+		wantKeep    bool
+		wantPublish bool
+	}{
+		{"nothing configured stores nothing", "", "", "octocat", false, false},
+		{"an account the owner named", "octocat", "", "octocat", true, true},
+		{"the case of the name does not matter", "OctoCat", "", "octocat", true, true},
+		{"spaces around the names are not part of them", " octocat , acme-corp ", "", "acme-corp", true, true},
+		{"an account nobody named", "acme-corp", "", "octocat", false, false},
+		{"every scan, when the owner asked for that", "", "1", "octocat", true, false},
+		{"every scan, written as a word", "", "true", "octocat", true, false},
+		{"a named account is published even then", "octocat", "1", "octocat", true, true},
+		{"anything else is not a yes", "", "maybe", "octocat", false, false},
+		{"a name that cannot be a login is nobody", "octocat", "1", "not--valid", false, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			quiet(t)
+			t.Setenv("GOSINT_PUBLISH", c.list)
+			t.Setenv("GOSINT_PUBLISH_ALL", c.all)
+			got := publishPolicy(c.login)
+			if got.keep != c.wantKeep || got.publish != c.wantPublish {
+				t.Errorf("publishPolicy(%q) = %+v, want keep %v publish %v", c.login, got, c.wantKeep, c.wantPublish)
+			}
+		})
+	}
+}
+
+func TestSavingIsOffUntilTheOwnerTurnsItOn(t *testing.T) {
+	quiet(t)
+	f := newFakeDB()
+	useStore(t, f, nil)
+	report := finished("octocat")
+	keepScan(context.Background(), report)
+	if len(f.saved) != 0 {
+		t.Errorf("%d scan(s) were stored by a deployment that was told to store none", len(f.saved))
+	}
+	// Silence, not a remark: a deployment that keeps nothing is not a
+	// deployment that fell short of anything.
+	if notes := notesOf(report, "hosted"); len(notes) != 0 {
+		t.Errorf("the report carries %v, and storing was simply off", notes)
+	}
+}
+
+func TestSavingAnAccountTheOwnerNamed(t *testing.T) {
+	quiet(t)
+	t.Setenv("GOSINT_PUBLISH", "octocat")
+	f := newFakeDB()
+	useStore(t, f, nil)
+	report := finished("octocat")
+	keepScan(context.Background(), report)
+	if len(f.saved) != 1 || f.saved[0].Target != "octocat" {
+		t.Fatalf("the scan was not stored: %+v", f.saved)
+	}
+	if !f.published["octocat"] {
+		t.Error("an account the owner named is one the owner published, and its page is not marked as such")
+	}
+	if notes := notesOf(report, "hosted"); len(notes) != 0 {
+		t.Errorf("a scan that was stored must say nothing about it: %v", notes)
+	}
+}
+
+// TestSavingEveryScanDoesNotPublishIt. Issue #41 asks for noindex on a page
+// nobody deliberately published, so the variable that stores everything does
+// not also publish everything.
+func TestSavingEveryScanDoesNotPublishIt(t *testing.T) {
+	quiet(t)
+	t.Setenv("GOSINT_PUBLISH_ALL", "1")
+	f := newFakeDB()
+	useStore(t, f, nil)
+	report := finished("octocat")
+	keepScan(context.Background(), report)
+	if len(f.saved) != 1 {
+		t.Fatalf("%d scan(s) stored, want the one that finished", len(f.saved))
+	}
+	if f.published["octocat"] {
+		t.Error("a scan stored because everything is stored is not a page anybody published")
+	}
+}
+
+// TestAScanThatCouldNotBeKeptIsStillAScan is the rule the whole write path
+// rests on: storing may never fail a scan.
+func TestAScanThatCouldNotBeKeptIsStillAScan(t *testing.T) {
+	quiet(t)
+	t.Setenv("GOSINT_PUBLISH", "octocat")
+	f := newFakeDB()
+	f.saveErr = errors.New("pgstore: the database could not be reached: dial tcp " + secretHost + ":443: connect: connection refused")
+	useStore(t, f, nil)
+
+	report := finished("octocat")
+	keepScan(context.Background(), report)
+
+	notes := notesOf(report, "hosted")
+	if len(notes) != 1 || !strings.Contains(notes[0], "not kept") {
+		t.Fatalf("the report does not say it was not kept: %v", notes)
+	}
+	// A failure to store is not a gap in the report. The report is whole, and
+	// counting this as a gap would tell a reader the scan fell short.
+	if report.Gaps() != 0 {
+		t.Errorf("a scan that was not stored reads as having %d gap(s) in what it collected", report.Gaps())
+	}
+	if strings.Contains(notes[0], secretHost) {
+		t.Errorf("the remark the visitor reads names the database host: %q", notes[0])
+	}
+}
+
+func TestADeploymentWithNoDatabaseSaysNothingAtAll(t *testing.T) {
+	quiet(t)
+	t.Setenv("GOSINT_PUBLISH", "octocat")
+	useStore(t, nil, pgstore.ErrNotConfigured)
+	report := finished("octocat")
+	keepScan(context.Background(), report)
+	if notes := notesOf(report, "hosted"); len(notes) != 0 {
+		t.Errorf("a deployment with no database told the visitor %v, and there is nothing to tell", notes)
+	}
+}
+
+// TestAFabricatedReportIsNotStoredUnderAnAccountsName. The page drives a
+// hosted scan and hands its earlier parts back with every step, so the report
+// that finishes a scan is partly client supplied.
+func TestAFabricatedReportIsNotStoredUnderAnAccountsName(t *testing.T) {
+	quiet(t)
+	t.Setenv("GOSINT_PUBLISH", "octocat")
+	f := newFakeDB()
+	useStore(t, f, nil)
+
+	for _, report := range []*model.Report{
+		{Schema: model.SchemaVersion, Target: "octocat", Tool: "gosint"},
+		{Schema: model.SchemaVersion, Target: "octocat", Tool: "gosint", Profile: &model.Profile{Login: "someone-else"}},
+	} {
+		keepScan(context.Background(), report)
+		if len(f.saved) != 0 {
+			t.Fatalf("a report with no profile record of its own account was stored: %+v", f.saved)
+		}
+		if notes := notesOf(report, "hosted"); len(notes) != 1 || !strings.Contains(notes[0], "not kept") {
+			t.Errorf("the visitor is not told it was not kept: %v", notes)
+		}
+	}
+}
+
+/* --------------------------------------------------------------- reading --- */
+
+// storedFixture is a store holding one scan of one account.
+func storedFixture(t *testing.T, login string, published bool) *fakeDB {
+	t.Helper()
+	f := newFakeDB()
+	f.report = finished(login)
+	f.report.AddWarning("repos", "a gap the scan recorded, which a stored scan has to carry through")
+	f.info = pgstore.ScanInfo{
+		ID: 7, Login: login, Kind: "scan",
+		StartedAt:  f.report.StartedAt,
+		FinishedAt: f.report.FinishedAt,
+		CreatedAt:  f.report.FinishedAt.Add(time.Second),
+		Published:  published, Gaps: f.report.Gaps(), DisplayName: "A Name",
+	}
+	f.profiles = []pgstore.Profile{
+		{Login: login, DisplayName: "A Name", ScanCount: 1, Published: published, UpdatedAt: f.info.CreatedAt},
+		{Login: "kept-quiet", ScanCount: 1, Published: false, UpdatedAt: f.info.CreatedAt},
+	}
+	return f
+}
+
+func TestReadingTheNewestStoredScan(t *testing.T) {
+	quiet(t)
+	f := storedFixture(t, "octocat", true)
+	useStore(t, f, nil)
+
+	rec := askStored(http.MethodGet, "/api/stored?login=OctoCat")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+	}
+	var got StoredScan
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("the answer is not a stored scan: %s", rec.Body.String())
+	}
+	if got.Mode != "stored" || got.Login != "octocat" || got.ID != 7 {
+		t.Errorf("answer = %+v", got)
+	}
+	// The date is the whole difference between this and a live scan.
+	if !got.ScannedAt.Equal(f.info.FinishedAt) {
+		t.Errorf("scanned_at = %v, want the date of the scan itself %v", got.ScannedAt, f.info.FinishedAt)
+	}
+	if !got.Published {
+		t.Error("the page sets its robots meta from this, and a published scan did not read as published")
+	}
+	// Every warning the scan recorded, carried through. A stored report that
+	// drops its gaps is worse than no report.
+	if got.Report.Gaps() != 1 {
+		t.Errorf("the stored report came back with %d gap(s), want the one the scan recorded", got.Report.Gaps())
+	}
+	if got.Report.Target != "octocat" {
+		t.Errorf("the report is not the one that was stored: %+v", got.Report)
+	}
+}
+
+func TestReadingOneParticularStoredScan(t *testing.T) {
+	quiet(t)
+	useStore(t, storedFixture(t, "octocat", true), nil)
+
+	rec := askStored(http.MethodGet, "/api/stored?login=octocat&id=7")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+	}
+	// A stored scan asked for by its own id never changes again, so a
+	// published one may be held at the edge.
+	if cc := rec.Header().Get("Cache-Control"); !strings.Contains(cc, "max-age") {
+		t.Errorf("Cache-Control = %q, want one scan by its id to be cacheable", cc)
+	}
+
+	gone := askStored(http.MethodGet, "/api/stored?login=octocat&id=8")
+	if gone.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404 for an id that is not stored", gone.Code)
+	}
+}
+
+// TestAnUnpublishedScanIsNotCachedAtTheEdge. A page that carries noindex is
+// one nobody decided to publish, and it must not be held anywhere.
+func TestAnUnpublishedScanIsNotCachedAtTheEdge(t *testing.T) {
+	quiet(t)
+	useStore(t, storedFixture(t, "octocat", false), nil)
+	rec := askStored(http.MethodGet, "/api/stored?login=octocat&id=7")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+	}
+	if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Errorf("Cache-Control = %q, want no-store on a scan nobody published", cc)
+	}
+	if rec.Header().Get("X-Robots-Tag") != "noindex" {
+		t.Error("a dossier served at a stable address must not be indexed by a crawler's own decision")
+	}
+}
+
+// TestAnUnknownLoginIsSaidInWords is the one that matters most on the read
+// side: an empty report would read as an account with nothing to find.
+func TestAnUnknownLoginIsSaidInWords(t *testing.T) {
+	quiet(t)
+	f := newFakeDB()
+	f.readErr = pgstore.ErrNoRow
+	useStore(t, f, nil)
+
+	rec := askStored(http.MethodGet, "/api/stored?login=octocat")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404 (body: %s)", rec.Code, rec.Body.String())
+	}
+	got := storedBody(t, rec)
+	if got["code"] != "not_scanned" || got["login"] != "octocat" {
+		t.Errorf("the page branches on this: %v", got)
+	}
+	msg, _ := got["error"].(string)
+	if !strings.Contains(msg, "has not been scanned here") {
+		t.Errorf("the refusal does not say why there is nothing: %q", msg)
+	}
+	if _, isReport := got["report"]; isReport {
+		t.Error("a login nothing is stored for came back with a report in the body")
+	}
+}
+
+func TestADeploymentThatKeepsNothingSaysSoRatherThanFailing(t *testing.T) {
+	quiet(t)
+	useStore(t, nil, pgstore.ErrNotConfigured)
+
+	one := askStored(http.MethodGet, "/api/stored?login=octocat")
+	if one.Code != http.StatusNotFound {
+		t.Errorf("status = %d, want 404 (body: %s)", one.Code, one.Body.String())
+	}
+	// The listing is a list, and an empty one is an answer: the cover draws
+	// nothing and says nothing.
+	list := askStored(http.MethodGet, "/api/stored")
+	if list.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body: %s)", list.Code, list.Body.String())
+	}
+	var got StoredList
+	if err := json.Unmarshal(list.Body.Bytes(), &got); err != nil {
+		t.Fatalf("the listing is not JSON: %s", list.Body.String())
+	}
+	if got.Profiles == nil || len(got.Profiles) != 0 {
+		t.Errorf("profiles = %v, want an empty list and never null", got.Profiles)
+	}
+}
+
+func TestTheListingHoldsOnlyWhatWasPublished(t *testing.T) {
+	quiet(t)
+	useStore(t, storedFixture(t, "octocat", true), nil)
+	rec := askStored(http.MethodGet, "/api/stored")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+	}
+	var got StoredList
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("the listing is not JSON: %s", rec.Body.String())
+	}
+	if len(got.Profiles) != 1 || got.Profiles[0].Login != "octocat" {
+		t.Fatalf("profiles = %+v, want only the published account", got.Profiles)
+	}
+	if !got.Profiles[0].Published {
+		t.Error("the listing holds an account nobody published")
+	}
+}
+
+/* -------------------------------------------------------------- removal --- */
+
+func TestRemovalNeedsTheDeploymentsOwnToken(t *testing.T) {
+	quiet(t)
+	t.Setenv("GOSINT_ADMIN_TOKEN", "the-owners-token")
+	f := storedFixture(t, "octocat", true)
+	f.published["octocat"] = true
+	useStore(t, f, nil)
+
+	bearer := func(v string) func(*http.Request) {
+		return func(r *http.Request) { r.Header.Set("Authorization", v) }
+	}
+	for _, c := range []struct {
+		name string
+		edit func(*http.Request)
+		want int
+	}{
+		{"no token at all", func(*http.Request) {}, http.StatusUnauthorized},
+		{"the wrong token", bearer("Bearer not-the-token"), http.StatusUnauthorized},
+		{"a prefix of the token", bearer("Bearer the-owners"), http.StatusUnauthorized},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			rec := askStored(http.MethodDelete, "/api/stored?login=octocat", c.edit)
+			if rec.Code != c.want {
+				t.Fatalf("status = %d, want %d (body: %s)", rec.Code, c.want, rec.Body.String())
+			}
+			if !f.published["octocat"] {
+				t.Error("the account was removed by a request that carried no working token")
+			}
+		})
+	}
+
+	rec := askStored(http.MethodDelete, "/api/stored?login=octocat", bearer("Bearer the-owners-token"))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+	}
+	if f.published["octocat"] {
+		t.Error("removal has to really remove, and the account is still there")
+	}
+	if got := storedBody(t, rec); got["removed"] != "octocat" {
+		t.Errorf("the answer does not say what was removed: %v", got)
+	}
+}
+
+func TestRemovalRefusesWhenNoTokenIsConfigured(t *testing.T) {
+	quiet(t)
+	f := storedFixture(t, "octocat", true)
+	useStore(t, f, nil)
+	rec := askStored(http.MethodDelete, "/api/stored?login=octocat",
+		func(r *http.Request) { r.Header.Set("Authorization", "Bearer anything") })
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403 (body: %s)", rec.Code, rec.Body.String())
+	}
+	if got := storedBody(t, rec); !strings.Contains(got["error"].(string), "not configured") {
+		t.Errorf("the refusal does not say why: %v", got)
+	}
+}
+
+func TestRemovingAnAccountThatIsNotThere(t *testing.T) {
+	quiet(t)
+	t.Setenv("GOSINT_ADMIN_TOKEN", "the-owners-token")
+	f := newFakeDB()
+	f.deleteErr = pgstore.ErrNoRow
+	useStore(t, f, nil)
+	rec := askStored(http.MethodDelete, "/api/stored?login=octocat",
+		func(r *http.Request) { r.Header.Set("Authorization", "Bearer the-owners-token") })
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404 (body: %s)", rec.Code, rec.Body.String())
+	}
+}
+
+/* ---------------------------------------------- a database that is down --- */
+
+// TestNoDatabaseErrorReachingAVisitorCarriesAHost is the credential rule, on
+// every route that can answer with a database error. The transport writes the
+// address it was asking into its own error text, and those errors reach a
+// visitor, so everything built from one goes through pgstore.Safe.
+func TestNoDatabaseErrorReachingAVisitorCarriesAHost(t *testing.T) {
+	quiet(t)
+	t.Setenv("GOSINT_ADMIN_TOKEN", "the-owners-token")
+	// What a real failure looks like when nothing cleans it: the driver puts
+	// the address in, and the database quotes the whole string back.
+	down := errors.New("pgstore: the database could not be reached: Post \"https://" + secretHost +
+		"/sql\": dial tcp: lookup " + secretHost + ": no such host, using " + secret)
+
+	f := newFakeDB()
+	f.readErr, f.listErr, f.deleteErr, f.saveErr, f.publishErr = down, down, down, down, down
+
+	for _, c := range []struct {
+		name  string
+		store scanStore
+		err   error
+	}{
+		{"the database answers with its own address", f, nil},
+		{"the database could not be opened at all", nil, down},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			useStore(t, c.store, c.err)
+			for _, call := range []struct {
+				method, url string
+			}{
+				{http.MethodGet, "/api/stored"},
+				{http.MethodGet, "/api/stored?login=octocat"},
+				{http.MethodGet, "/api/stored?login=octocat&id=7"},
+				{http.MethodDelete, "/api/stored?login=octocat"},
+			} {
+				rec := askStored(call.method, call.url,
+					func(r *http.Request) { r.Header.Set("Authorization", "Bearer the-owners-token") })
+				for _, part := range []string{secret, secretHost, "hunter2", "db_owner", "neon.tech", "sslmode"} {
+					if strings.Contains(rec.Body.String(), part) {
+						t.Errorf("%s %s answered with %q in the body: %s", call.method, call.url, part, rec.Body.String())
+					}
+				}
+				if rec.Code == http.StatusOK && call.method == http.MethodDelete {
+					t.Errorf("%s %s reported success while the database was down", call.method, call.url)
+				}
+			}
+		})
+	}
+
+	// And the same on the write path, where the message is carried in the
+	// report rather than in a status.
+	t.Setenv("GOSINT_PUBLISH", "octocat")
+	useStore(t, f, nil)
+	report := finished("octocat")
+	keepScan(context.Background(), report)
+	for _, note := range notesOf(report, "hosted") {
+		for _, part := range []string{secret, secretHost, "hunter2", "db_owner", "neon.tech"} {
+			if strings.Contains(note, part) {
+				t.Errorf("a remark the visitor reads carries %q: %q", part, note)
+			}
+		}
+	}
+}
+
+// TestASaveThatCannotBePublishedIsStillSaved. The page carries noindex until
+// a page is published, so a failed publish leaves things the safe way round.
+func TestASaveThatCannotBePublishedIsStillSaved(t *testing.T) {
+	quiet(t)
+	t.Setenv("GOSINT_PUBLISH", "octocat")
+	f := newFakeDB()
+	f.publishErr = errors.New("pgstore: the database answered 500")
+	useStore(t, f, nil)
+
+	report := finished("octocat")
+	keepScan(context.Background(), report)
+	if len(f.saved) != 1 {
+		t.Fatalf("%d scan(s) stored, want the one that finished", len(f.saved))
+	}
+	notes := notesOf(report, "hosted")
+	if len(notes) != 1 || !strings.Contains(notes[0], "noindex") {
+		t.Errorf("the visitor is not told the page was not published: %v", notes)
+	}
+}

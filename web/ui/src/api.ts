@@ -1,4 +1,13 @@
-import type { Changes, Meta, QuotaBucket, RepoHistory, Report, RunInfo } from "./types";
+import type {
+  Changes,
+  Meta,
+  PublishedProfile,
+  QuotaBucket,
+  RepoHistory,
+  Report,
+  RunInfo,
+  StoredScan,
+} from "./types";
 
 export interface ScanProgress {
   collector: string;
@@ -286,6 +295,65 @@ export async function fetchChanges(runId: number): Promise<Changes | null> {
     return (await res.json()) as Changes;
   } catch {
     return null;
+  }
+}
+
+/* --------------------------------------------- scans this deployment kept -- */
+
+/**
+ * A stored scan that is not there. It is its own error because the page
+ * answers it with a page of its own: an account nobody has scanned here is
+ * not a failure, and must never be shown as an empty report.
+ */
+export class StoredMissing extends Error {
+  constructor(readonly login: string) {
+    super(`nothing is stored for ${login}`);
+    this.name = "StoredMissing";
+  }
+}
+
+/**
+ * Reads the scan this deployment kept for one account: the newest one, or a
+ * particular one by its id.
+ */
+export async function fetchStored(login: string, id = 0): Promise<StoredScan> {
+  const query = new URLSearchParams({ login });
+  if (id > 0) query.set("id", String(id));
+
+  let res: Response;
+  try {
+    res = await fetch(`/api/stored?${query.toString()}`);
+  } catch (error) {
+    throw new Error(
+      `Could not reach the server (${error instanceof Error ? error.message : String(error)}). Check your connection and try again.`,
+    );
+  }
+  let body: Partial<StoredScan> & { error?: string; code?: string };
+  try {
+    body = (await res.json()) as Partial<StoredScan> & { error?: string; code?: string };
+  } catch {
+    if (res.status === 404) throw new StoredMissing(login);
+    throw new Error(`The server answered ${res.status} without a readable body.`);
+  }
+  if (res.status === 404) throw new StoredMissing(login);
+  if (!res.ok) throw new Error(body.error ?? `The server answered ${res.status}.`);
+  if (!body.report) throw new Error("The server returned no report.");
+  return body as StoredScan;
+}
+
+/**
+ * The accounts this deployment publishes. Anything that goes wrong is an
+ * empty list: the cover shows the block only when there is one, and a server
+ * that keeps nothing is not an error anybody needs to read about.
+ */
+export async function fetchPublished(): Promise<PublishedProfile[]> {
+  try {
+    const res = await fetch("/api/stored");
+    if (!res.ok) return [];
+    const body = (await res.json()) as { profiles?: PublishedProfile[] };
+    return Array.isArray(body.profiles) ? body.profiles : [];
+  } catch {
+    return [];
   }
 }
 
