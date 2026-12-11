@@ -45,6 +45,9 @@ const (
 	// adminTokenVar holds the bearer token the removal route asks for. With
 	// no token configured the route refuses everything.
 	adminTokenVar = "GOSINT_ADMIN_TOKEN"
+	// hostedWriteVar lets a scan run from the page be stored. It is off
+	// unless it is set, for a reason worth spelling out: see hostedMayWrite.
+	hostedWriteVar = "GOSINT_HOSTED_WRITE"
 )
 
 const (
@@ -175,28 +178,61 @@ func publishPolicy(login string) policy {
 // The visitor is charged nothing for this. The scan they just ran already
 // cost them their share of the deployment's allowance, and storing it spends
 // no GitHub quota at all.
+// hostedMayWrite reports whether a scan run from the page may be stored at
+// all. It is off unless the owner turns it on.
+//
+// A scan on this deployment runs a collector at a time, and the page holds
+// the report between steps and hands it back with the next one. Step cleans
+// what comes back of everything a collector could turn into a request, but
+// cleaning is not checking: nothing on this side can tell a report a scan
+// produced from one a visitor wrote. With this on, anyone who can reach the
+// page can put whatever they like under a stored account's name, and
+// /{login} is an address that reads as what this tool found.
+//
+// So the trustworthy way to fill the store is `gosint publish`, run by
+// somebody holding the connection string, against a scan their own machine
+// ran. That path is always open. This one is a convenience, and the owner
+// turns it on knowing what it costs.
+func hostedMayWrite() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(hostedWriteVar))) {
+	case "1", "true", "yes":
+		return true
+	}
+	return false
+}
+
 func keepScan(ctx context.Context, report *model.Report) {
 	rule := publishPolicy(report.Target)
 	if !rule.keep {
 		return
 	}
-	// A scan driven step by step is handed its earlier parts by the page, so
-	// the report arriving here is partly client supplied. Step cleans it of
-	// everything a collector could turn into a request; this is the one check
-	// storing adds. A real scan cannot get past its first collector without a
-	// profile record, so a report with none, or one naming another account,
-	// was not produced by a scan of this account and is not kept under its
-	// name.
-	if report.Profile == nil || !strings.EqualFold(report.Profile.Login, report.Target) {
-		report.AddNotice(model.KindNote, "hosted",
-			"this scan was not kept on this deployment: a report with no profile record for the account it names is not one this deployment stores")
-		return
-	}
+	// The store is reached for first, so that a deployment with no database
+	// at all says nothing to anybody: storing is off there, and an off
+	// switch is not news.
 	s, err := storeFor(ctx)
 	if err != nil {
 		if !storingOff(err) {
 			notKept(report, err)
 		}
+		return
+	}
+	if !hostedMayWrite() {
+		// Said in the report, because an owner who named this account, and
+		// has a database, is owed the reason nothing was stored.
+		report.AddNotice(model.KindNote, "hosted",
+			"this scan was not kept on this deployment: a scan run from the page is handed back by the browser between steps, so it cannot be told apart from one somebody wrote, and this deployment keeps only the scans pushed to it with gosint publish")
+		return
+	}
+	// With the page allowed to write, the report arriving here is partly
+	// client supplied. Step cleans it of everything a collector could turn
+	// into a request; this is the one check storing adds. A real scan cannot
+	// get past its first collector without a profile record, so a report
+	// with none, or one naming another account, was not produced by a scan
+	// of this account and is not kept under its name. It is a check and not
+	// a proof: see hostedMayWrite.
+	if report.Profile == nil || !strings.EqualFold(report.Profile.Login, report.Target) {
+		report.AddNotice(model.KindNote, "hosted",
+			"this scan was not kept on this deployment: a report with no profile record for the account it names is not one this deployment stores")
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, storedTimeout)

@@ -111,7 +111,7 @@ func useStore(t *testing.T, s scanStore, err error) {
 // what it means and the environment of whoever runs it changes nothing.
 func quiet(t *testing.T) {
 	t.Helper()
-	for _, k := range []string{pgstore.EnvURL, "GOSINT_PUBLISH", "GOSINT_PUBLISH_ALL", "GOSINT_ADMIN_TOKEN"} {
+	for _, k := range []string{pgstore.EnvURL, "GOSINT_PUBLISH", "GOSINT_PUBLISH_ALL", "GOSINT_ADMIN_TOKEN", "GOSINT_HOSTED_WRITE"} {
 		t.Setenv(k, "")
 	}
 }
@@ -185,6 +185,7 @@ func TestWhoMayBeStored(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			quiet(t)
+			t.Setenv("GOSINT_HOSTED_WRITE", "1")
 			t.Setenv("GOSINT_PUBLISH", c.list)
 			t.Setenv("GOSINT_PUBLISH_ALL", c.all)
 			got := publishPolicy(c.login)
@@ -213,6 +214,7 @@ func TestSavingIsOffUntilTheOwnerTurnsItOn(t *testing.T) {
 
 func TestSavingAnAccountTheOwnerNamed(t *testing.T) {
 	quiet(t)
+	t.Setenv("GOSINT_HOSTED_WRITE", "1")
 	t.Setenv("GOSINT_PUBLISH", "octocat")
 	f := newFakeDB()
 	useStore(t, f, nil)
@@ -234,6 +236,7 @@ func TestSavingAnAccountTheOwnerNamed(t *testing.T) {
 // not also publish everything.
 func TestSavingEveryScanDoesNotPublishIt(t *testing.T) {
 	quiet(t)
+	t.Setenv("GOSINT_HOSTED_WRITE", "1")
 	t.Setenv("GOSINT_PUBLISH_ALL", "1")
 	f := newFakeDB()
 	useStore(t, f, nil)
@@ -251,6 +254,7 @@ func TestSavingEveryScanDoesNotPublishIt(t *testing.T) {
 // rests on: storing may never fail a scan.
 func TestAScanThatCouldNotBeKeptIsStillAScan(t *testing.T) {
 	quiet(t)
+	t.Setenv("GOSINT_HOSTED_WRITE", "1")
 	t.Setenv("GOSINT_PUBLISH", "octocat")
 	f := newFakeDB()
 	f.saveErr = errors.New("pgstore: the database could not be reached: dial tcp " + secretHost + ":443: connect: connection refused")
@@ -275,6 +279,7 @@ func TestAScanThatCouldNotBeKeptIsStillAScan(t *testing.T) {
 
 func TestADeploymentWithNoDatabaseSaysNothingAtAll(t *testing.T) {
 	quiet(t)
+	t.Setenv("GOSINT_HOSTED_WRITE", "1")
 	t.Setenv("GOSINT_PUBLISH", "octocat")
 	useStore(t, nil, pgstore.ErrNotConfigured)
 	report := finished("octocat")
@@ -289,6 +294,7 @@ func TestADeploymentWithNoDatabaseSaysNothingAtAll(t *testing.T) {
 // that finishes a scan is partly client supplied.
 func TestAFabricatedReportIsNotStoredUnderAnAccountsName(t *testing.T) {
 	quiet(t)
+	t.Setenv("GOSINT_HOSTED_WRITE", "1")
 	t.Setenv("GOSINT_PUBLISH", "octocat")
 	f := newFakeDB()
 	useStore(t, f, nil)
@@ -588,6 +594,7 @@ func TestNoDatabaseErrorReachingAVisitorCarriesAHost(t *testing.T) {
 
 	// And the same on the write path, where the message is carried in the
 	// report rather than in a status.
+	t.Setenv("GOSINT_HOSTED_WRITE", "1")
 	t.Setenv("GOSINT_PUBLISH", "octocat")
 	useStore(t, f, nil)
 	report := finished("octocat")
@@ -605,6 +612,7 @@ func TestNoDatabaseErrorReachingAVisitorCarriesAHost(t *testing.T) {
 // a page is published, so a failed publish leaves things the safe way round.
 func TestASaveThatCannotBePublishedIsStillSaved(t *testing.T) {
 	quiet(t)
+	t.Setenv("GOSINT_HOSTED_WRITE", "1")
 	t.Setenv("GOSINT_PUBLISH", "octocat")
 	f := newFakeDB()
 	f.publishErr = errors.New("pgstore: the database answered 500")
@@ -618,5 +626,66 @@ func TestASaveThatCannotBePublishedIsStillSaved(t *testing.T) {
 	notes := notesOf(report, "hosted")
 	if len(notes) != 1 || !strings.Contains(notes[0], "noindex") {
 		t.Errorf("the visitor is not told the page was not published: %v", notes)
+	}
+}
+
+// TestThePageCannotWriteUnlessItIsTurnedOn is the gate that matters most
+// here. A scan on this deployment runs a collector at a time and the page
+// hands the report back between steps, so nothing on this side can tell a
+// report a scan produced from one a visitor wrote. An address like /{login}
+// reads as what this tool found, so the page may not fill it by default.
+func TestThePageCannotWriteUnlessItIsTurnedOn(t *testing.T) {
+	for _, tc := range []struct {
+		name, hostedWrite string
+		wantStored        int
+	}{
+		{"unset", "", 0},
+		{"off", "0", 0},
+		{"no", "no", 0},
+		{"nonsense", "maybe", 0},
+		{"on", "1", 1},
+		{"true", "true", 1},
+		{"yes, in capitals", "YES", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			quiet(t)
+			t.Setenv("GOSINT_PUBLISH", "octocat")
+			t.Setenv("GOSINT_HOSTED_WRITE", tc.hostedWrite)
+			fake := newFakeDB()
+			useStore(t, fake, nil)
+			report := finished("octocat")
+			keepScan(context.Background(), report)
+			if got := len(fake.saved); got != tc.wantStored {
+				t.Fatalf("%d scan(s) stored, want %d", got, tc.wantStored)
+			}
+			if tc.wantStored == 0 {
+				// The owner named this account and has a database, so the
+				// report has to say why nothing was kept.
+				said := strings.Join(notesOf(report, "hosted"), " ")
+				if !strings.Contains(said, "gosint publish") {
+					t.Errorf("nothing says why the scan was not kept: %v", report.Warnings)
+				}
+				if report.Gaps() != 0 {
+					t.Errorf("not keeping a copy was recorded as a gap in the report itself")
+				}
+			}
+		})
+	}
+}
+
+// TestADeploymentWithNoDatabaseIsSilentWhicheverWayTheGateIsSet: an off
+// switch is not news. A deployment with no database says nothing about
+// storing to anybody, whatever else is configured.
+func TestADeploymentWithNoDatabaseIsSilentWhicheverWayTheGateIsSet(t *testing.T) {
+	for _, hostedWrite := range []string{"", "1"} {
+		quiet(t)
+		t.Setenv("GOSINT_PUBLISH", "octocat")
+		t.Setenv("GOSINT_HOSTED_WRITE", hostedWrite)
+		useStore(t, nil, pgstore.ErrNotConfigured)
+		report := finished("octocat")
+		keepScan(context.Background(), report)
+		if len(report.Warnings) != 0 {
+			t.Errorf("GOSINT_HOSTED_WRITE=%q: a deployment with no database said %v", hostedWrite, report.Warnings)
+		}
 	}
 }

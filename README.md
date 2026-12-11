@@ -230,13 +230,14 @@ Given a Postgres database it can keep finished scans and serve one at `/{login}`
 | `GOSINT_DATABASE_URL` | The Postgres database, as `postgres://...`. Unset means storing is off, which is the default and changes nothing about how a scan behaves |
 | `GOSINT_PUBLISH` | Comma separated logins that may be stored and published. Empty or unset stores **nothing at all** |
 | `GOSINT_PUBLISH_ALL` | `1` stores every finished scan instead of only the named ones. Those scans are readable at their address but are not published: they carry `noindex` and are not listed |
+| `GOSINT_HOSTED_WRITE` | `1` lets a scan run from the page be stored. Off unless set, because a hosted scan is handed back by the browser between steps and cannot be told apart from a report somebody wrote. Without it the only way in is `gosint publish` |
 | `GOSINT_ADMIN_TOKEN` | The bearer token `DELETE /api/stored?login=<login>` asks for, which removes an account and every scan of it. With no token configured that route refuses everything |
 
 The connection string is a credential and belongs only in the environment: on the deployment, and in a git ignored `.env` locally. It is never written to a file in this repository, never logged, and never put in an error a visitor can see. Anything that shows a database failure strips it first, because the transport writes the address it was asking into its own error text.
 
 A scan that could not be stored is still a scan. It comes back to the visitor with a note saying the copy was not kept, and nothing about the report itself changes. A deployment with no database behaves exactly as one that was never given storage.
 
-`gosint publish <user>` pushes the newest scan held on your machine to that database and marks its page as published; `gosint publish --remove <user>` deletes the account and every scan of it. It reads `GOSINT_DATABASE_URL` from the environment and says so plainly when none is set. This is the trustworthy end of the write path: a hosted scan is driven from the page, so what a deployment stores from one is only as good as what the page posted back, while a scan run on your own machine was collected from end to end by the tool.
+`gosint publish <user>` pushes the newest scan held on your machine to that database and marks its page as published; `gosint publish --remove <user>` deletes the account and every scan of it. It reads `GOSINT_DATABASE_URL` from the environment and says so plainly when none is set. This is the only way in by default. A hosted scan runs a collector at a time and the page holds the report between steps, so a deployment cannot tell a report its collectors produced from one a visitor wrote, and `/{login}` is an address that reads as what this tool found. `GOSINT_HOSTED_WRITE=1` opens that path for a deployment whose owner accepts it.
 
 Removal, in words, for the page itself: an account that wants its page taken down asks the operator of that deployment, who runs `gosint publish --remove <user>` or sends the `DELETE` above. Both really delete the rows rather than hiding them.
 
