@@ -63,6 +63,13 @@ const (
 	sigNamedBy = "named_target_in_their_thread"
 )
 
+const (
+	// relMemberPages and relContributorPages cap pages of 100 read from an
+	// organization's public members and from a repository's contributors.
+	relMemberPages      = 5
+	relContributorPages = 2
+)
+
 // relNamedCap bounds how many threads by one person count towards the
 // ranking. A maintainer whose weekly announcement thanks the same people
 // would otherwise outrank someone the target writes code with.
@@ -227,9 +234,16 @@ func (r Relations) Collect(ctx context.Context, t *Task) error {
 	if followPages <= 0 {
 		followPages = 10
 	}
-	following, _, err := readList[relUser](ctx, t, r.Name(), "the following list", fmt.Sprintf("/users/%s/following", t.Target), followPages)
+	// followsRead stays true only while both lists were read. A count of
+	// mutual follows needs both, and is not published from one.
+	followsRead := true
+	following, moreFollowing, err := readList[relUser](ctx, t, r.Name(), "the following list", fmt.Sprintf("/users/%s/following", t.Target), followPages)
 	if err != nil {
+		followsRead = false
 		t.Warn(r.Name(), "following list failed: %v", err)
+	}
+	if moreFollowing {
+		t.Warn(r.Name(), "following list truncated at %d accounts: the follow signal is a floor, not a total", len(following))
 	}
 	for _, u := range following {
 		b.follow(u.Login, true, false)
@@ -237,6 +251,7 @@ func (r Relations) Collect(ctx context.Context, t *Task) error {
 	}
 	followers, moreFollowers, err := readList[relUser](ctx, t, r.Name(), "the followers list", fmt.Sprintf("/users/%s/followers", t.Target), followPages)
 	if err != nil {
+		followsRead = false
 		t.Warn(r.Name(), "followers list failed: %v", err)
 	}
 	for _, u := range followers {
@@ -252,10 +267,13 @@ func (r Relations) Collect(ctx context.Context, t *Task) error {
 		if o.Membership != "public" {
 			continue
 		}
-		members, _, err := readList[relUser](ctx, t, r.Name(), "public members of "+o.Login, fmt.Sprintf("/orgs/%s/public_members", o.Login), 5)
+		members, moreMembers, err := readList[relUser](ctx, t, r.Name(), "public members of "+o.Login, fmt.Sprintf("/orgs/%s/public_members", o.Login), relMemberPages)
 		if err != nil {
 			t.Warn(r.Name(), "public members of %s failed: %v", o.Login, err)
 			continue
+		}
+		if moreMembers {
+			t.Warn(r.Name(), "read the first %d public members of %s and stopped, so members beyond them are not counted as sharing it", len(members), o.Login)
 		}
 		for _, u := range members {
 			b.org(u.Login, o.Login)
@@ -271,11 +289,24 @@ func (r Relations) Collect(ctx context.Context, t *Task) error {
 		repos = repos[:n]
 	}
 	t.Say(r.Name(), "reading contributors of %d repositories", len(repos))
+	// Workers only collect what went wrong. It is reported afterwards, in
+	// order: warned from inside the workers, the same scan listed the same
+	// failures in a different order every time it ran.
+	var cmu sync.Mutex
+	contribFailed := make(map[string]string)
+	contribCut := make(map[string]string)
 	relEachRepo(ctx, repos, 6, func(full string) {
-		people, _, err := readList[relContributor](ctx, t, r.Name(), "contributors of "+full, fmt.Sprintf("/repos/%s/contributors?per_page=100", full), 2)
+		people, morePeople, err := readList[relContributor](ctx, t, r.Name(), "contributors of "+full, fmt.Sprintf("/repos/%s/contributors?per_page=100", full), relContributorPages)
 		if err != nil {
-			t.Warn(r.Name(), "contributors of %s failed: %v", full, err)
+			cmu.Lock()
+			contribFailed[full] = err.Error()
+			cmu.Unlock()
 			return
+		}
+		if morePeople {
+			cmu.Lock()
+			contribCut[full] = ""
+			cmu.Unlock()
 		}
 		for _, p := range people {
 			if strings.EqualFold(p.Login, t.Target) || p.Type == "Bot" || strings.HasSuffix(p.Login, "[bot]") {
@@ -285,26 +316,59 @@ func (r Relations) Collect(ctx context.Context, t *Task) error {
 			b.meta(p.Login, "", p.AvatarURL, p.Type)
 		}
 	})
+	for _, full := range sortedStrings(contribFailed) {
+		t.Warn(r.Name(), "contributors of %s failed: %s", full, contribFailed[full])
+	}
+	if cut := sortedStrings(contribCut); len(cut) > 0 {
+		named := cut
+		if len(named) > 5 {
+			named = append(append([]string(nil), cut[:5]...), fmt.Sprintf("and %d more", len(cut)-5))
+		}
+		t.Warn(r.Name(), "only the %d most active contributors were read from %s, so the less active contributors there are missing from the ranking", relContributorPages*100, strings.Join(named, ", "))
+	}
 
 	// 4. Co-authors. Strongest signal available, and free: the trailers are
 	// already in commit messages the commits collector fetched.
 	// pending holds trailers written with a real address, by address, with
 	// the repositories they were seen in. Those need a lookup to resolve.
 	pending := make(map[string][]string)
+	unreadable := 0
 	for _, c := range t.SnapshotCommits() {
+		// A person is credited once for a commit, however many trailers
+		// name them. Two spellings of one privacy address on one commit
+		// used to count as two co-authored commits, at the highest weight
+		// there is.
+		credited := make(map[string]struct{})
 		for _, trailer := range c.CoAuthors {
 			if login, ok := relLoginFromTrailer(trailer); ok {
-				if !strings.EqualFold(login, t.Target) {
-					b.add(login, sigCoAuthor, 1, c.Repo)
+				key := strings.ToLower(login)
+				_, placeholder := placeholderLogins[key]
+				_, dup := credited[key]
+				// The accounts GitHub signs for when it cannot name a
+				// person are not collaborators, on this path as on the
+				// lookup path.
+				if dup || placeholder || strings.HasSuffix(key, "[bot]") || strings.EqualFold(login, t.Target) {
+					continue
 				}
+				credited[key] = struct{}{}
+				b.add(login, sigCoAuthor, 1, c.Repo)
 				continue
 			}
-			if addr := relAddressFromTrailer(trailer); addr != "" {
-				pending[addr] = append(pending[addr], c.Repo)
+			addr := relAddressFromTrailer(trailer)
+			if addr == "" {
+				// Not an address a lookup can be made for. Still a
+				// co-author the ranking does not have.
+				unreadable++
+				continue
 			}
+			if _, dup := credited["@"+addr]; dup {
+				continue
+			}
+			credited["@"+addr] = struct{}{}
+			pending[addr] = append(pending[addr], c.Repo)
 		}
 	}
-	relResolveCoAuthors(ctx, t, b, pending)
+	relResolveCoAuthors(ctx, t, b, pending, unreadable)
 
 	// 5. Pull requests the target opened into an account's own repository.
 	orgNames := make(map[string]struct{})
@@ -333,11 +397,13 @@ func (r Relations) Collect(ctx context.Context, t *Task) error {
 		t.Warn(r.Name(), "who starred this account's repositories was not read: GitHub only lists stargazers for a caller with a token")
 	} else if t.Opts.StargazerRepos > 0 && t.Opts.StargazerPages > 0 {
 		own := relOwnedByStars(t)
-		if len(own) > t.Opts.StargazerRepos {
-			own = own[:t.Opts.StargazerRepos]
+		if n := t.Opts.StargazerRepos; len(own) > n {
+			t.Warn(r.Name(), "stargazers were read for the %d most starred repositories, %d others were not read", n, len(own)-n)
+			own = own[:n]
 		}
 		t.Say(r.Name(), "reading stargazers of %d repositories", len(own))
 		truncated, unlisted := 0, 0
+		starFailed := make(map[string]string)
 		var tmu sync.Mutex
 		relEachRepo(ctx, own, 4, func(full string) {
 			people, morePeople, err := readList[relUser](ctx, t, r.Name(), "stargazers of "+full, fmt.Sprintf("/repos/%s/stargazers?per_page=100", full), t.Opts.StargazerPages)
@@ -352,7 +418,9 @@ func (r Relations) Collect(ctx context.Context, t *Task) error {
 					tmu.Unlock()
 					return
 				}
-				t.Warn(r.Name(), "stargazers of %s failed: %v", full, err)
+				tmu.Lock()
+				starFailed[full] = err.Error()
+				tmu.Unlock()
 				return
 			}
 			if morePeople {
@@ -365,6 +433,9 @@ func (r Relations) Collect(ctx context.Context, t *Task) error {
 				b.meta(u.Login, "", u.AvatarURL, u.Type)
 			}
 		})
+		for _, full := range sortedStrings(starFailed) {
+			t.Warn(r.Name(), "stargazers of %s failed: %s", full, starFailed[full])
+		}
 		if truncated > 0 {
 			t.Warn(r.Name(), "stargazer list hit the page cap on %d repositories: star counts here are a floor, not a total", truncated)
 		}
@@ -395,7 +466,10 @@ func (r Relations) Collect(ctx context.Context, t *Task) error {
 	relComments(ctx, t, b)
 	relThreads(t, b)
 
-	relations := b.rank(t.Opts.RelationTop)
+	relations, found := b.rankAll(t.Opts.RelationTop)
+	if found > len(relations) {
+		t.Warn(r.Name(), "%d accounts had at least one interaction with this one, and the %d strongest are listed: the rest are not in this report", found, len(relations))
+	}
 	relNames(ctx, t, relations)
 	t.SetRelations(relations)
 
@@ -412,12 +486,16 @@ func (r Relations) Collect(ctx context.Context, t *Task) error {
 	}
 	t.AddStats(
 		model.Stat{Label: "Related accounts ranked", Value: len(relations),
-			Note: "accounts with at least one measured interaction"},
-		model.Stat{Label: "Mutual follows", Value: mutual,
-			Note: "both accounts followed each other, the only signal both sides opted into"},
+			Note: fmt.Sprintf("the strongest of %d accounts with at least one measured interaction", found)},
 		model.Stat{Label: "Direct co-authors", Value: coAuthors,
-			Note: "accounts that share a commit with the target, the strongest collaboration evidence"},
+			Note: "accounts among those ranked that share a commit with the target, the strongest collaboration evidence"},
 	)
+	if followsRead {
+		// Only when both lists were read. With one of them failed this
+		// published "Mutual follows: 0", which nobody had measured.
+		t.AddStats(model.Stat{Label: "Mutual follows", Value: mutual,
+			Note: "among those ranked, both accounts followed each other, the only signal both sides opted into"})
+	}
 	return nil
 }
 
@@ -491,7 +569,15 @@ func plainLogin(s string) bool {
 }
 
 // rank converts accumulated counts into scored, sorted relations.
+// rank returns the strongest relationships, at most top of them.
 func (b *relBuilder) rank(top int) []model.Relation {
+	out, _ := b.rankAll(top)
+	return out
+}
+
+// rankAll is rank that also says how many accounts had any relationship at
+// all, which is what a cut list has to be measured against.
+func (b *relBuilder) rankAll(top int) ([]model.Relation, int) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -572,10 +658,11 @@ func (b *relBuilder) rank(top int) []model.Relation {
 			out[i].Band = out[i].Strength()
 		}
 	}
+	found := len(out)
 	if top > 0 && len(out) > top {
 		out = out[:top]
 	}
-	return out
+	return out, found
 }
 
 // relLoginFromTrailer resolves a Co-authored-by trailer to a login, which is
@@ -602,7 +689,13 @@ func relRepoWorklist(t *Task) []string {
 		weight[rc.Repo] += rc.Commits + rc.PRs
 	}
 	for _, r := range t.SnapshotRepos() {
-		if r.Fork {
+		// Only the target's own. The inventory also holds every public
+		// repository of each organization it belongs to, and repositories
+		// it was merely added to. Their contributors used to be ranked as
+		// people the target "committed with", in repositories the target
+		// may never have touched. Those count only through a contribution
+		// row above, which is evidence that it did.
+		if r.Fork || r.Relation != "owned" {
 			continue
 		}
 		if _, ok := weight[r.FullName]; !ok {
@@ -680,6 +773,16 @@ func relEachRepo(ctx context.Context, repos []string, workers int, fn func(strin
 	}
 	close(ch)
 	wg.Wait()
+}
+
+// sortedStrings returns the keys of m in order.
+func sortedStrings(m map[string]string) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func sortedKeys(m map[string]struct{}) []string {

@@ -55,8 +55,12 @@ var placeholderLogins = map[string]struct{}{
 // Each lookup is one search request, so the most frequent addresses go first
 // and the rest are counted and reported. The addresses themselves are never
 // written into the report: they belong to other people.
-func relResolveCoAuthors(ctx context.Context, t *Task, b *relBuilder, pending map[string][]string) {
-	if len(pending) == 0 {
+//
+// unreadable counts trailers whose address is not one a lookup can be made
+// for. They are co-authors the ranking does not have, and are reported with
+// the rest.
+func relResolveCoAuthors(ctx context.Context, t *Task, b *relBuilder, pending map[string][]string, unreadable int) {
+	if len(pending) == 0 && unreadable == 0 {
 		return
 	}
 	addrs := make([]string, 0, len(pending))
@@ -71,7 +75,7 @@ func relResolveCoAuthors(ctx context.Context, t *Task, b *relBuilder, pending ma
 	})
 
 	limit := t.Opts.CoAuthorLookups
-	looked, matched, left := 0, 0, 0
+	looked, matched, left, failed := 0, 0, unreadable, 0
 	for _, addr := range addrs {
 		if looked >= limit {
 			left += len(pending[addr])
@@ -93,7 +97,9 @@ func relResolveCoAuthors(ctx context.Context, t *Task, b *relBuilder, pending ma
 			if ctx.Err() != nil {
 				return
 			}
-			left += len(pending[addr])
+			// A lookup that failed is not an address with no account
+			// behind it, and is not reported as one.
+			failed += len(pending[addr])
 			if errors.Is(err, limiter.ErrExhausted) {
 				limit = looked // the search allowance is gone, stop asking
 			}
@@ -122,6 +128,9 @@ func relResolveCoAuthors(ctx context.Context, t *Task, b *relBuilder, pending ma
 	if left > 0 {
 		t.Warn("relations", "%d co-authored commit(s) name a co-author by an address that could not be tied to an account, so those collaborators are missing from the ranking", left)
 	}
+	if failed > 0 {
+		t.Warn("relations", "the lookup of a co-author's account failed for %d co-authored commit(s), so those collaborators are missing from the ranking", failed)
+	}
 }
 
 // relReviews counts pull requests the target reviewed, by their author.
@@ -132,11 +141,21 @@ func relResolveCoAuthors(ctx context.Context, t *Task, b *relBuilder, pending ma
 // see reviews an outside observer cannot.
 func relReviews(ctx context.Context, t *Task, b *relBuilder) {
 	years := t.Opts.ReviewYears
-	if years <= 0 || t.Anonymous() {
+	switch {
+	case t.Anonymous():
+		t.Warn("relations", "pull request reviews this account gave were not read: GitHub only serves them to a caller with a token, so nobody is ranked for having been reviewed by it")
+		return
+	case years <= 0:
+		t.Warn("relations", "pull request reviews this account gave were not read in this scan")
 		return
 	}
 	const q = `query($u:String!,$from:DateTime!,$to:DateTime!){user(login:$u){contributionsCollection(from:$from,to:$to){
-  pullRequestReviewContributions(first:100){totalCount nodes{pullRequest{author{login} repository{nameWithOwner isPrivate}}}}}}}`
+  pullRequestReviewContributions(first:100){totalCount nodes{pullRequest{number author{__typename login} repository{nameWithOwner isPrivate}}}}}}}`
+
+	// One pull request is one piece of someone's work, however many rounds
+	// of review it took. Each review is a row of its own in the answer, and
+	// counted by row three rounds on one pull request read as three.
+	reviewed := make(map[string]struct{})
 
 	now := time.Now().UTC()
 	counted, truncated := 0, 0
@@ -154,8 +173,10 @@ func relReviews(ctx context.Context, t *Task, b *relBuilder) {
 						TotalCount int `json:"totalCount"`
 						Nodes      []struct {
 							PullRequest struct {
+								Number int `json:"number"`
 								Author *struct {
-									Login string `json:"login"`
+									Typename string `json:"__typename"`
+									Login    string `json:"login"`
 								} `json:"author"`
 								Repository struct {
 									NameWithOwner string `json:"nameWithOwner"`
@@ -187,9 +208,16 @@ func relReviews(ctx context.Context, t *Task, b *relBuilder) {
 				continue
 			}
 			login := pr.Author.Login
-			if strings.EqualFold(login, t.Target) || strings.HasSuffix(login, "[bot]") {
+			// GraphQL names a bot by its bare login and says what it is in
+			// the type. The suffix is kept for answers that carry one.
+			if strings.EqualFold(login, t.Target) || pr.Author.Typename == "Bot" || strings.HasSuffix(login, "[bot]") {
 				continue
 			}
+			key := strings.ToLower(pr.Repository.NameWithOwner) + "#" + strconv.Itoa(pr.Number)
+			if _, dup := reviewed[key]; dup && pr.Number != 0 {
+				continue
+			}
+			reviewed[key] = struct{}{}
 			b.add(login, sigReviewed, 1, pr.Repository.NameWithOwner)
 			counted++
 		}
@@ -214,10 +242,14 @@ func relReviews(ctx context.Context, t *Task, b *relBuilder) {
 func relComments(ctx context.Context, t *Task, b *relBuilder) {
 	pages := t.Opts.CommentPages
 	if pages <= 0 {
+		t.Warn("relations", "threads this account commented on were not read in this scan")
 		return
 	}
 	query := fmt.Sprintf("commenter:%s -author:%s is:public", t.Target, t.Target)
-	counted := 0
+	counted, read, total := 0, 0, 0
+	// A thread is counted once. Search pages are cut from a list that moves
+	// while it is read, so the last thread of one page can open the next.
+	threads := make(map[string]struct{})
 	for page := 1; page <= pages; page++ {
 		v := url.Values{}
 		v.Set("q", query)
@@ -226,7 +258,9 @@ func relComments(ctx context.Context, t *Task, b *relBuilder) {
 		v.Set("per_page", "100")
 		v.Set("page", strconv.Itoa(page))
 		var res struct {
-			Items []struct {
+			TotalCount int `json:"total_count"`
+			Items      []struct {
+				Number        int    `json:"number"`
 				RepositoryURL string `json:"repository_url"`
 				User          *struct {
 					Login string `json:"login"`
@@ -240,19 +274,30 @@ func relComments(ctx context.Context, t *Task, b *relBuilder) {
 			}
 			return
 		}
+		total = res.TotalCount
 		for _, it := range res.Items {
+			repo := strings.TrimPrefix(it.RepositoryURL, "https://api.github.com/repos/")
+			key := strings.ToLower(repo) + "#" + strconv.Itoa(it.Number)
+			if _, dup := threads[key]; dup && it.Number != 0 {
+				continue
+			}
+			threads[key] = struct{}{}
+			read++
 			if it.User == nil || it.User.Type == "Bot" || strings.HasSuffix(it.User.Login, "[bot]") {
 				continue
 			}
 			if strings.EqualFold(it.User.Login, t.Target) {
 				continue
 			}
-			b.add(it.User.Login, sigCommented, 1, strings.TrimPrefix(it.RepositoryURL, "https://api.github.com/repos/"))
+			b.add(it.User.Login, sigCommented, 1, repo)
 			counted++
 		}
 		if len(res.Items) < 100 {
 			break
 		}
+	}
+	if total > read {
+		t.Warn("relations", "read the %d most recently active of %d threads this account commented on, so conversation in the older ones adds nothing to the ranking", read, total)
 	}
 	if counted > 0 {
 		t.Say("relations", "counted %d public thread(s) the account commented on", counted)
