@@ -62,6 +62,8 @@ var panes = []pane{
 	{"releases", "Releases"},
 	{"emails", "Emails"},
 	{"relations", "Relations"},
+	{"starred", "Starred"},
+	{"activity", "Activity"},
 	{"identities", "Identities"},
 	{"keys", "Keys"},
 	{"warnings", "Warnings"},
@@ -460,6 +462,10 @@ func (m *uiModel) paneCount(key string) int {
 		return len(r.Emails)
 	case "relations":
 		return len(r.Relations)
+	case "starred":
+		return len(r.Starred)
+	case "activity":
+		return len(r.Activity)
 	case "identities":
 		return len(r.Identities)
 	case "keys":
@@ -562,8 +568,8 @@ func (m *uiModel) paneLines(key string) []string {
 				flag = sWarn.Render("  saturated")
 			}
 			add("  %6d %9s %8s %8s %8s %10s%s", c.Year, humanInt(c.Commits), humanInt(c.PRs),
-				humanInt(c.Reviews), humanInt(c.Issues), humanInt(c.PrivateCount), flag)
-			priv += c.PrivateCount
+				humanInt(c.Reviews), humanInt(c.Issues), humanInt(c.PrivateContributions), flag)
+			priv += c.PrivateContributions
 		}
 		if priv > 0 {
 			add("")
@@ -622,7 +628,7 @@ func (m *uiModel) paneLines(key string) []string {
 
 	case "relations":
 		add("%s", sMuted.Render("  score = weighted sum of measured interactions. raw counts kept so you can recompute it."))
-		add("%s", sMuted.Render("  weights: co-author 12, mutual follow 10, PR into their repo 6, shared repo 5, shared org 4, follow 3, star 1"))
+		add("%s", sMuted.Render("  weights: co-author 12, mutual follow 10, PR into their repo 6, review 6, shared repo 5, shared org 4, follow 3, thread 2, star 1"))
 		add("")
 		add("%s", sHead.Render(fmt.Sprintf("  %4s %-22s %7s %-11s %6s %6s %6s %6s %7s %s",
 			"RANK", "ACCOUNT", "SCORE", "STRENGTH", "COAUTH", "REPOS", "PRS", "ORGS", "STARS", "FOLLOW")))
@@ -654,6 +660,27 @@ func (m *uiModel) paneLines(key string) []string {
 				sig["pr_into_their_repo"], sig["shared_org"], sig["starred_their_repos"], follow)
 		}
 
+	case "starred":
+		add("%s", sHead.Render(fmt.Sprintf("  %-46s %-11s %-14s %s", "REPOSITORY", "STARRED", "LANGUAGE", "STARS")))
+		for _, s := range r.Starred {
+			add("  %-46s %-11s %-14s %s", s.Repo, dayOf(s.StarredAt), s.Language, humanInt(s.Stars))
+		}
+
+	case "activity":
+		if n := len(r.Activity); n > 0 {
+			add("%s", sMuted.Render(fmt.Sprintf("  a window, not a history: %d events from %s to %s",
+				n, dayOf(r.Activity[n-1].At), dayOf(r.Activity[0].At))))
+			add("")
+		}
+		add("%s", sHead.Render(fmt.Sprintf("  %-11s %-34s %s", "WHEN", "WHAT", "REPOSITORY")))
+		for _, a := range r.Activity {
+			what := a.Kind
+			if a.Detail != "" {
+				what += ": " + a.Detail
+			}
+			add("  %-11s %-34s %s", dayOf(a.At), what, a.Repo)
+		}
+
 	case "identities":
 		add("%s", sHead.Render(fmt.Sprintf("  %-24s %-12s %-34s %s", "LOGIN", "PIVOT", "VIA", "CONFIDENCE")))
 		for _, i := range r.Identities {
@@ -664,7 +691,7 @@ func (m *uiModel) paneLines(key string) []string {
 			add("  %-24s %-12s %-34s %s", i.Login, i.Pivot, i.Via, c)
 		}
 		add("")
-		add("%s", sMuted.Render("  a name match is a lead, not an identity. only an email match is verified."))
+		add("%s", sMuted.Render("  every one of these is a lead. a profile address is self declared, and a name can be shared."))
 
 	case "keys":
 		add("%s", sHead.Render(fmt.Sprintf("  %-6s %-16s %-44s %s", "KIND", "ALGORITHM", "FINGERPRINT", "EMAILS")))

@@ -81,7 +81,7 @@ func (a Advisories) Collect(ctx context.Context, t *Task) error {
 	login := t.Target
 
 	t.Say(a.Name(), "searching advisory credits for %s", login)
-	ids, err := advScrapeIDs(ctx, t, "credit:"+login)
+	ids, err := advScrapeIDs(ctx, t, "credit:"+login, advMaxPages)
 	if err != nil {
 		return err
 	}
@@ -91,7 +91,10 @@ func (a Advisories) Collect(ctx context.Context, t *Task) error {
 		// target really has no credits, or GitHub changed the page and the
 		// parser is now blind. Those must never look alike, so probe a page
 		// that is guaranteed to be non empty.
-		control, cerr := advScrapeIDs(ctx, t, "")
+		// One page is enough to prove the parser still finds ids. This used
+		// to walk the whole unfiltered index, 20 pages of it, which cost
+		// every account with no advisories about 18 seconds for nothing.
+		control, cerr := advScrapeIDs(ctx, t, "", 1)
 		if cerr != nil {
 			return fmt.Errorf("advisories: credit search returned nothing and the control fetch failed, so the result cannot be trusted: %w", cerr)
 		}
@@ -192,9 +195,9 @@ func (a Advisories) Collect(ctx context.Context, t *Task) error {
 //
 // The walk stops as soon as a page contributes no NEW id, which covers both
 // the end of the result set and a page that silently repeats the first one.
-func advScrapeIDs(ctx context.Context, t *Task, query string) ([]string, error) {
+func advScrapeIDs(ctx context.Context, t *Task, query string, maxPages int) ([]string, error) {
 	seen := make(map[string]struct{})
-	for page := 1; page <= advMaxPages; page++ {
+	for page := 1; page <= maxPages; page++ {
 		v := url.Values{}
 		if query != "" {
 			v.Set("query", query)

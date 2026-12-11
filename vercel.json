@@ -14,6 +14,10 @@
     "api/render/index.go": {
       "maxDuration": 30,
       "memory": 512
+    },
+    "api/step/index.go": {
+      "maxDuration": 300,
+      "memory": 512
     }
   },
   "headers": [

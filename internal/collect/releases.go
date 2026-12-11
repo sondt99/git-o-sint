@@ -54,6 +54,8 @@ type releaseJSON struct {
 	CreatedAt   time.Time `json:"created_at"`
 	PublishedAt time.Time `json:"published_at"`
 	HTMLURL     string    `json:"html_url"`
+	Target      string    `json:"target_commitish"`
+	Body        string    `json:"body"`
 	Author      *struct {
 		Login string `json:"login"`
 	} `json:"author"`
@@ -162,15 +164,17 @@ func (c Releases) repoReleases(ctx context.Context, t *Task, full string) ([]mod
 			continue
 		}
 		out = append(out, model.Release{
-			Repo:        full,
-			TagName:     r.TagName,
-			Name:        r.Name,
-			AuthorLogin: r.Author.Login,
-			Draft:       r.Draft,
-			Prerelease:  r.Prerelease,
-			CreatedAt:   r.CreatedAt,
-			PublishedAt: r.PublishedAt,
-			URL:         r.HTMLURL,
+			Repo:            full,
+			TagName:         r.TagName,
+			Name:            r.Name,
+			AuthorLogin:     r.Author.Login,
+			Draft:           r.Draft,
+			Prerelease:      r.Prerelease,
+			TargetCommitish: r.Target,
+			Body:            releaseBody(r.Body),
+			CreatedAt:       r.CreatedAt,
+			PublishedAt:     r.PublishedAt,
+			URL:             r.HTMLURL,
 			Prov: Prov(releaseSource, model.Verified,
 				fmt.Sprintf("release author.login on %s equals the target (case insensitive match)", full)),
 		})
@@ -228,4 +232,22 @@ func releaseWorkList(t *Task) ([]releaseTarget, int) {
 		return out[:limit], len(out) - limit
 	}
 	return out, 0
+}
+
+// releaseBodyLimit bounds stored release notes. Some projects paste an entire
+// changelog into every release, and a report holding hundreds of those would
+// be mostly changelog.
+const releaseBodyLimit = 2000
+
+func releaseBody(body string) string {
+	body = strings.TrimSpace(body)
+	if len(body) <= releaseBodyLimit {
+		return body
+	}
+	cut := releaseBodyLimit
+	// Do not split a multi byte character.
+	for cut > 0 && body[cut]&0xC0 == 0x80 {
+		cut--
+	}
+	return body[:cut] + " [truncated]"
 }

@@ -124,7 +124,7 @@ func (p Profile) Collect(ctx context.Context, t *Task) error {
 		AvatarURL:   u.AvatarURL,
 		Type:        u.Type,
 		SiteAdmin:   u.SiteAdmin,
-		Hireable:    u.Hireable != nil && *u.Hireable,
+		Hireable:    u.Hireable,
 		PublicRepos: u.PublicRepos,
 		PublicGists: u.PublicGists,
 		Followers:   u.Followers,
@@ -159,7 +159,7 @@ func (p Profile) Collect(ctx context.Context, t *Task) error {
 // mapping into model.Profile, so the stamp stays auditable.
 func profileNote(u userPayload) string {
 	if u.Hireable == nil {
-		return "hireable is null on this account (not stated), recorded as false"
+		return "hireable is not stated on this account"
 	}
 	return ""
 }

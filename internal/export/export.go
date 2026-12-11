@@ -114,11 +114,13 @@ const (
 	SectionContribs   CSVSection = "contribs"
 	SectionOrgs       CSVSection = "orgs"
 	SectionRelations  CSVSection = "relations"
+	SectionStarred    CSVSection = "starred"
+	SectionActivity   CSVSection = "activity"
 )
 
 // Sections lists every CSV section available.
 func Sections() []CSVSection {
-	return []CSVSection{SectionRepos, SectionCommits, SectionPRs, SectionAdvisories, SectionEmails, SectionContribs, SectionOrgs, SectionRelations}
+	return []CSVSection{SectionRepos, SectionCommits, SectionPRs, SectionAdvisories, SectionEmails, SectionContribs, SectionOrgs, SectionRelations, SectionStarred, SectionActivity}
 }
 
 // CSV writes one section as comma separated values. CSV is deliberately per
@@ -183,7 +185,7 @@ func CSV(w io.Writer, r *model.Report, section CSVSection) error {
 			return err
 		}
 		for _, v := range r.Contribs {
-			if err := cw.Write([]string{itoa(v.Year), itoa(v.Commits), itoa(v.PRs), itoa(v.Reviews), itoa(v.Issues), itoa(v.PrivateCount), b(v.Saturated)}); err != nil {
+			if err := cw.Write([]string{itoa(v.Year), itoa(v.Commits), itoa(v.PRs), itoa(v.Reviews), itoa(v.Issues), itoa(v.PrivateContributions), b(v.Saturated)}); err != nil {
 				return err
 			}
 		}
@@ -197,7 +199,7 @@ func CSV(w io.Writer, r *model.Report, section CSVSection) error {
 			}
 		}
 	case SectionRelations:
-		if err := cw.Write([]string{"rank", "login", "score", "normalized", "strength", "mutual_follow", "co_author", "co_contributor", "pr_into_their_repo", "shared_org", "starred", "shared_repos", "confidence"}); err != nil {
+		if err := cw.Write([]string{"rank", "login", "name", "score", "normalized", "strength", "mutual_follow", "co_author", "co_contributor", "pr_into_their_repo", "reviewed_their_pr", "commented_on_their_thread", "shared_org", "starred_their_repos", "target_starred_their_repos", "shared_repos", "confidence"}); err != nil {
 			return err
 		}
 		for _, v := range r.Relations {
@@ -206,11 +208,30 @@ func CSV(w io.Writer, r *model.Report, section CSVSection) error {
 				sig[s.Kind] = s.Count
 			}
 			if err := cw.Write([]string{
-				itoa(v.Rank), v.Login, fmt.Sprintf("%.1f", v.Score), fmt.Sprintf("%.1f", v.Normalized),
+				itoa(v.Rank), v.Login, v.Name, fmt.Sprintf("%.1f", v.Score), fmt.Sprintf("%.1f", v.Normalized),
 				v.Strength(), b(v.Mutual), itoa(sig["co_author"]), itoa(sig["co_contributor"]),
-				itoa(sig["pr_into_their_repo"]), itoa(sig["shared_org"]), itoa(sig["starred_their_repos"]),
+				itoa(sig["pr_into_their_repo"]), itoa(sig["reviewed_their_pr"]), itoa(sig["commented_on_their_thread"]),
+				itoa(sig["shared_org"]), itoa(sig["starred_their_repos"]), itoa(sig["target_starred_their_repos"]),
 				strings.Join(v.SharedRepos, "|"), string(v.Prov.Confidence),
 			}); err != nil {
+				return err
+			}
+		}
+	case SectionStarred:
+		if err := cw.Write([]string{"repo", "owner", "starred_at", "language", "stars"}); err != nil {
+			return err
+		}
+		for _, v := range r.Starred {
+			if err := cw.Write([]string{v.Repo, v.Owner, d(v.StarredAt), v.Language, itoa(v.Stars)}); err != nil {
+				return err
+			}
+		}
+	case SectionActivity:
+		if err := cw.Write([]string{"at", "kind", "repo", "detail"}); err != nil {
+			return err
+		}
+		for _, v := range r.Activity {
+			if err := cw.Write([]string{v.At.UTC().Format(time.RFC3339), v.Kind, v.Repo, v.Detail}); err != nil {
 				return err
 			}
 		}
@@ -356,10 +377,10 @@ func Markdown(w io.Writer, r *model.Report) error {
 	if len(r.Relations) > 0 {
 		p("## Relationship ranking")
 		p("")
-		p("Score is a weighted sum of measured interactions, not a measurement of a real relationship. Every raw count is kept so the number can be recomputed or disputed. Weights: co-author %g, mutual follow %g, PR into their repo %g, shared repo %g, shared org %g, one way follow %g, star %g.", 12.0, 10.0, 6.0, 5.0, 4.0, 3.0, 1.0)
+		p("Score is a weighted sum of measured interactions, not a measurement of a real relationship. Every raw count is kept so the number can be recomputed or disputed. Weights: co-author 12, following each other 10, pull request into their repository 6, review of their pull request 6, shared repository 5, shared organization 4, one way follow 3, comment on their thread 2, star in either direction 1.")
 		p("")
-		p("| # | Account | Score | Strength | Co-author | Shared repos | PRs in | Shared orgs | Stars | Follow |")
-		p("|---:|---|---:|---|---:|---:|---:|---:|---:|---|")
+		p("| # | Account | Score | Strength | Co-author | Shared repos | PRs in | Reviews | Threads | Shared orgs | Stars from | Stars to | Follow |")
+		p("|---:|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---|")
 		for i, v := range r.Relations {
 			if i >= 40 {
 				p("")
@@ -379,9 +400,51 @@ func Markdown(w io.Writer, r *model.Report) error {
 			case v.FollowedBy:
 				follow = "follows target"
 			}
-			p("| %d | %s | %.0f | %s | %d | %d | %d | %d | %d | %s |",
-				v.Rank, escape(v.Login), v.Score, v.Strength(), sig["co_author"], sig["co_contributor"],
-				sig["pr_into_their_repo"], sig["shared_org"], sig["starred_their_repos"], follow)
+			account := escape(v.Login)
+			if v.Name != "" {
+				account = escape(v.Name) + " (" + account + ")"
+			}
+			p("| %d | %s | %.0f | %s | %d | %d | %d | %d | %d | %d | %d | %d | %s |",
+				v.Rank, account, v.Score, v.Strength(), sig["co_author"], sig["co_contributor"],
+				sig["pr_into_their_repo"], sig["reviewed_their_pr"], sig["commented_on_their_thread"],
+				sig["shared_org"], sig["starred_their_repos"], sig["target_starred_their_repos"], follow)
+		}
+		p("")
+	}
+
+	if len(r.Activity) > 0 {
+		first, last := r.Activity[len(r.Activity)-1].At, r.Activity[0].At
+		p("## Recent public activity")
+		p("")
+		p("A window, not a history: %d events from %s to %s. GitHub keeps only the newest few hundred.", len(r.Activity), d(first), d(last))
+		p("")
+		kinds := map[string]int{}
+		var order []string
+		for _, a := range r.Activity {
+			if _, seen := kinds[a.Kind]; !seen {
+				order = append(order, a.Kind)
+			}
+			kinds[a.Kind]++
+		}
+		sort.SliceStable(order, func(i, j int) bool { return kinds[order[i]] > kinds[order[j]] })
+		p("| What | Count |")
+		p("|---|---:|")
+		for _, k := range order {
+			p("| %s | %d |", escape(k), kinds[k])
+		}
+		p("")
+	}
+
+	if len(r.Starred) > 0 {
+		p("## Starred (newest 20 of %d read)", len(r.Starred))
+		p("")
+		p("| Repository | Starred on | Language |")
+		p("|---|---|---|")
+		for i, s := range r.Starred {
+			if i >= 20 {
+				break
+			}
+			p("| %s | %s | %s |", escape(s.Repo), d(s.StarredAt), dash(escape(s.Language)))
 		}
 		p("")
 	}
@@ -393,8 +456,8 @@ func Markdown(w io.Writer, r *model.Report) error {
 		p("|---:|---:|---:|---:|---:|")
 		total := 0
 		for _, c := range r.Contribs {
-			p("| %d | %d | %d | %d | %d |", c.Year, c.Commits, c.PRs, c.Reviews, c.PrivateCount)
-			total += c.PrivateCount
+			p("| %d | %d | %d | %d | %d |", c.Year, c.Commits, c.PRs, c.Reviews, c.PrivateContributions)
+			total += c.PrivateContributions
 		}
 		p("")
 		if total > 0 {

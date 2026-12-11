@@ -49,6 +49,10 @@ const (
 	apiBase   = "https://api.github.com"
 	webBase   = "https://github.com"
 	userAgent = "git-o-sint"
+	// defaultAccept is the media type every ordinary REST call asks for.
+	defaultAccept = "application/vnd.github+json"
+	// AcceptStar makes the starred list include when each star was given.
+	AcceptStar = "application/vnd.github.star+json"
 )
 
 // ErrSearchCapped is returned when GitHub refuses to page past its 1000 result
@@ -165,10 +169,19 @@ type rawResponse struct {
 func (c *Client) do(ctx context.Context, method, rawURL string, body []byte, accept string) (*rawResponse, error) {
 	bucket := bucketFor(rawURL)
 	cacheable := method == http.MethodGet && c.Store != nil
+	// The same URL answers with a different body under a different media
+	// type: /users/{u}/starred only includes starred_at when asked for the
+	// star media type. Caching by URL alone would hand one shape back to a
+	// caller that asked for the other, so anything but the default media
+	// type becomes part of the cache key.
+	cacheKey := rawURL
+	if accept != "" && accept != defaultAccept {
+		cacheKey = rawURL + "#accept=" + accept
+	}
 
 	var cached *CacheEntry
 	if cacheable {
-		if e, err := c.Store.GetCache(rawURL); err == nil {
+		if e, err := c.Store.GetCache(cacheKey); err == nil {
 			cached = e
 		}
 	}
@@ -231,7 +244,7 @@ func (c *Client) do(ctx context.Context, method, rawURL string, body []byte, acc
 
 		switch {
 		case resp.StatusCode == http.StatusNotModified && cached != nil:
-			_ = c.Store.TouchCache(rawURL)
+			_ = c.Store.TouchCache(cacheKey)
 			return &rawResponse{Status: http.StatusOK, Body: cached.Body, Header: resp.Header, Cached: true}, nil
 
 		case resp.StatusCode == http.StatusNotFound:
@@ -272,7 +285,7 @@ func (c *Client) do(ctx context.Context, method, rawURL string, body []byte, acc
 
 		if cacheable {
 			_ = c.Store.PutCache(&CacheEntry{
-				URL:     rawURL,
+				URL:     cacheKey,
 				ETag:    resp.Header.Get("ETag"),
 				LastMod: resp.Header.Get("Last-Modified"),
 				Status:  resp.StatusCode,
@@ -326,7 +339,7 @@ func snippet(b []byte) string {
 
 // GetJSON fetches one REST resource and decodes it into out.
 func (c *Client) GetJSON(ctx context.Context, path string, out any) error {
-	resp, err := c.do(ctx, http.MethodGet, c.restURL(path), nil, "application/vnd.github+json")
+	resp, err := c.do(ctx, http.MethodGet, c.restURL(path), nil, defaultAccept)
 	if err != nil {
 		return err
 	}
@@ -351,6 +364,12 @@ var linkNext = regexp.MustCompile(`<([^>]+)>;\s*rel="next"`)
 // maxPages of 0 means no client side limit. Endpoints that refuse deep
 // pagination return ErrPaginationCapped, which is reported but not fatal.
 func (c *Client) Paginate(ctx context.Context, path string, maxPages int, fn func(page []byte) (bool, error)) error {
+	return c.PaginateAccept(ctx, path, defaultAccept, maxPages, fn)
+}
+
+// PaginateAccept is Paginate with an explicit media type, for the few
+// endpoints that only return a field when asked for it by name.
+func (c *Client) PaginateAccept(ctx context.Context, path, accept string, maxPages int, fn func(page []byte) (bool, error)) error {
 	next := c.restURL(path)
 	if !strings.Contains(next, "per_page=") {
 		sep := "?"
@@ -363,7 +382,7 @@ func (c *Client) Paginate(ctx context.Context, path string, maxPages int, fn fun
 		if maxPages > 0 && page > maxPages {
 			return nil
 		}
-		resp, err := c.do(ctx, http.MethodGet, next, nil, "application/vnd.github+json")
+		resp, err := c.do(ctx, http.MethodGet, next, nil, accept)
 		if err != nil {
 			if errors.Is(err, ErrPaginationCapped) {
 				return err

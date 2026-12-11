@@ -27,8 +27,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -71,28 +73,28 @@ func Budget() time.Duration {
 func Options() scan.Options {
 	o := scan.DefaultOptions()
 	o.Persist = false
-	o.Collect = collect.Options{
-		MaxRepos:       150,
-		FetchLanguages: false,
-		CommitRepos:    8,
-		CommitsPerRepo: 100,
-		IncludeForks:   false,
-		OrgRepos:       true,
-		Pivot:          false,
-		Deep:           false,
 
-		Relations:        true,
-		ContributorRepos: 10,
-		StargazerRepos:   5,
-		StargazerPages:   2,
-		RelationTop:      100,
-
-		// The full commit walk does not fit the time limit, but a search
-		// sample does, and without it a hosted report has no commits and so
-		// no email addresses either, since commits are where addresses live.
-		CommitSearchPages: 3,
-		PRSearchPages:     2,
-	}
+	// Start from the defaults and turn things down, rather than listing
+	// every field. A struct literal here once left two new collectors
+	// switched off on the hosted path, because fields it did not mention
+	// were zero, and zero means off.
+	c := collect.DefaultOptions()
+	c.MaxRepos = 150
+	c.Deep = false
+	c.Pivot = false
+	c.FetchLanguages = false
+	c.CommitRepos = 8
+	c.CommitsPerRepo = 100
+	c.ContributorRepos = 10
+	c.StargazerRepos = 5
+	c.StargazerPages = 2
+	c.RelationTop = 100
+	c.StarPages = 2
+	c.ActivityPages = 1
+	c.ReviewYears = 2
+	c.CommentPages = 1
+	c.CoAuthorLookups = 4
+	o.Collect = c
 	return o
 }
 
@@ -163,83 +165,259 @@ type Envelope struct {
 	Report model.Report `json:"report"`
 }
 
-// Scan serves GET or POST /api/scan.
+// boundedNotice is the one line every hosted report carries, so a hosted
+// report can never be read as a full one.
+const boundedNotice = "this is a hosted scan, bounded by the server's time limit: commit and pull request " +
+	"history come from a search sample of the newest records, not a full walk of every repository. " +
+	"Run the command line tool for a complete scan"
+
+// session resolves who is asking and what plan they get.
+//
+// No token is a supported way to run, not an error. It is a much smaller
+// scan, and the report says so, but refusing outright would make the tool
+// useless to anyone who has not set a credential up yet.
+func session(r *http.Request) (client *ghclient.Client, opts scan.Options, anonymous bool) {
+	tok := Token(r)
+	if tok == "" {
+		return ghclient.New(ghclient.WithAnonymous(true)), AnonymousOptions(), true
+	}
+	return ghclient.New(ghclient.WithToken(tok)), Options(), false
+}
+
+// explain turns a scan failure into a status and a sentence that says what
+// happened and what to do about it, in the interface's voice.
+func explain(err error, target string, anonymous bool) (int, string) {
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "not found on GitHub"):
+		return http.StatusNotFound, "GitHub has no account named " + target + ". Check the spelling."
+	case errors.Is(err, limiter.ErrExhausted),
+		strings.Contains(msg, "budget exhausted"),
+		strings.Contains(msg, "rate limit exceeded"):
+		if anonymous {
+			return http.StatusTooManyRequests, "GitHub's anonymous allowance for this server is used up. Anonymous requests share " +
+				"60 per hour across everyone leaving through the same address, and that has run out " +
+				"for now. Add your own token to scan with your own allowance of 5000 per hour."
+		}
+		return http.StatusTooManyRequests, "This token has used up its GitHub allowance for the hour. Wait for it to reset, or use another token."
+	case strings.Contains(msg, "Bad credentials"):
+		return http.StatusUnauthorized, "GitHub rejected that token. It may be mistyped, expired or revoked. Remove it to scan anonymously, or paste a working one."
+	case errors.Is(err, context.DeadlineExceeded):
+		return http.StatusGatewayTimeout, "The scan ran out of time before it could read the profile. Try again in a moment."
+	}
+	return http.StatusBadGateway, msg
+}
+
+func addBoundedNotice(report *model.Report) {
+	for _, w := range report.Warnings {
+		if w.Collector == "hosted" && w.Message == boundedNotice {
+			return
+		}
+	}
+	report.AddWarning("hosted", boundedNotice)
+}
+
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+// Scan serves GET or POST /api/scan: the whole scan in one request.
+//
+// The page no longer uses this. It runs the scan a step at a time through
+// Step, which can show progress and gives every collector its own time
+// limit. This stays for callers who want one request and one answer.
 func Scan(w http.ResponseWriter, r *http.Request) {
 	setHeaders(w)
 	if r.Method != http.MethodGet && r.Method != http.MethodPost {
 		fail(w, http.StatusMethodNotAllowed, "use GET or POST")
 		return
 	}
-
 	target := strings.TrimSpace(strings.TrimPrefix(r.URL.Query().Get("target"), "@"))
 	if !ValidTarget(target) {
 		fail(w, http.StatusBadRequest, "target must be a valid GitHub username")
 		return
 	}
 
-	// No token is a supported way to run, not an error. It is a much smaller
-	// scan, and the report says so, but refusing outright would make the tool
-	// useless to anyone who has not set a credential up yet.
-	tok := Token(r)
-	anonymous := tok == ""
-
 	deadline := Budget()
 	ctx, cancel := context.WithTimeout(r.Context(), deadline)
 	defer cancel()
 
-	var client *ghclient.Client
-	opts := Options()
-	if anonymous {
-		client = ghclient.New(ghclient.WithAnonymous(true))
-		opts = AnonymousOptions()
-	} else {
-		client = ghclient.New(ghclient.WithToken(tok))
-	}
-	runner := &scan.Runner{Client: client}
-
+	client, opts, anonymous := session(r)
 	started := time.Now()
-	report, err := runner.Run(ctx, target, opts)
+	report, err := (&scan.Runner{Client: client}).Run(ctx, target, opts)
 	if err != nil {
-		code, msg := http.StatusBadGateway, err.Error()
-		switch {
-		case strings.Contains(msg, "not found on GitHub"):
-			code = http.StatusNotFound
-			msg = "GitHub has no account named " + target + ". Check the spelling."
-		case errors.Is(err, limiter.ErrExhausted),
-			strings.Contains(msg, "budget exhausted"),
-			strings.Contains(msg, "rate limit exceeded"):
-			code = http.StatusTooManyRequests
-			if anonymous {
-				msg = "GitHub's anonymous allowance for this server is used up. Anonymous requests share " +
-					"60 per hour across everyone leaving through the same address, and that has run out " +
-					"for now. Add your own token to scan with your own allowance of 5000 per hour."
-			} else {
-				msg = "This token has used up its GitHub allowance for the hour. Wait for it to reset, or use another token."
-			}
-		case strings.Contains(msg, "Bad credentials"):
-			code = http.StatusUnauthorized
-			msg = "GitHub rejected that token. It may be mistyped, expired or revoked. Remove it to scan anonymously, or paste a working one."
-		case errors.Is(err, context.DeadlineExceeded):
-			code = http.StatusGatewayTimeout
-			msg = "The scan ran out of time before it could read the profile. Try again in a moment."
-		}
+		code, msg := explain(err, target, anonymous)
 		fail(w, code, msg)
 		return
 	}
 
-	// Say plainly that this was a bounded run. A hosted report that silently
-	// omitted deep collection would read as an empty truth.
-	report.AddWarning("hosted", fmt.Sprintf(
-		"bounded hosted scan with a %s budget: per repo commit walks and pull request history are "+
-			"disabled here. Run the CLI for a complete scan", deadline))
+	addBoundedNotice(&report)
 	if time.Since(started) > deadline-5*time.Second {
 		report.AddWarning("hosted", "the scan used its entire time budget, so later collectors may be incomplete")
 	}
+	writeJSON(w, Envelope{Mode: "hosted", Report: report})
+}
 
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	enc := json.NewEncoder(w)
-	enc.SetIndent("", "  ")
-	_ = enc.Encode(Envelope{Mode: "hosted", Report: report})
+// maxStepBody bounds the report a client posts back between steps. A hosted
+// report has no full commit walk in it, so it stays well under this.
+const maxStepBody = 4 << 20
+
+// StepResult is the answer to one step.
+type StepResult struct {
+	Mode      string `json:"mode"`
+	Collector string `json:"collector"`
+	// Next is the collector to run after this one, empty when the scan is done.
+	Next   string       `json:"next"`
+	TookMS int64        `json:"took_ms"`
+	Report model.Report `json:"report"`
+}
+
+// Step serves POST /api/step: one collector, continuing from the report the
+// client holds.
+//
+// A serverless function cannot stream, and it forgets everything between
+// invocations, so a single request scan could show the visitor nothing but a
+// clock until it returned. Here the page drives the scan instead: it asks for
+// one collector, gets the report so far back, and posts that report with its
+// next request. The visitor sees each collector finish, and every collector
+// gets the platform's full time limit to itself rather than a share of one.
+//
+// The server keeps no state, which means it is handed a report by the client
+// and continues from it. That report is untrusted input: collectors build
+// request paths out of repository names and logins found in it, and if the
+// deployment has its own token those requests carry it. So the report is
+// cleaned first, and anything that is not shaped like a real repository name
+// or login is dropped before a collector can turn it into a request.
+func Step(w http.ResponseWriter, r *http.Request) {
+	setHeaders(w)
+	if r.Method != http.MethodPost {
+		fail(w, http.StatusMethodNotAllowed, "use POST")
+		return
+	}
+	target := strings.TrimSpace(strings.TrimPrefix(r.URL.Query().Get("target"), "@"))
+	if !ValidTarget(target) {
+		fail(w, http.StatusBadRequest, "target must be a valid GitHub username")
+		return
+	}
+	names := scan.Names()
+	name := r.URL.Query().Get("collector")
+	at := -1
+	for i, n := range names {
+		if n == name {
+			at = i
+		}
+	}
+	if at < 0 {
+		fail(w, http.StatusBadRequest, "collector must be one of: "+strings.Join(names, ", "))
+		return
+	}
+
+	var body struct {
+		Report *model.Report `json:"report"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxStepBody)).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+		fail(w, http.StatusBadRequest, "the report sent with this step could not be read: "+err.Error())
+		return
+	}
+
+	client, opts, anonymous := session(r)
+	opts.Only = []string{name}
+	if body.Report != nil {
+		if !strings.EqualFold(body.Report.Target, target) {
+			fail(w, http.StatusBadRequest, "the report sent with this step belongs to a different account")
+			return
+		}
+		dropped := Clean(body.Report)
+		if dropped > 0 {
+			body.Report.AddWarning("hosted", fmt.Sprintf(
+				"%d record(s) in the report sent back with this step were not shaped like real GitHub names and were dropped", dropped))
+		}
+		opts.Seed = body.Report
+	} else if at > 0 {
+		// Every collector after the first reads what earlier ones found.
+		fail(w, http.StatusBadRequest, "this step needs the report from the steps before it")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), Budget())
+	defer cancel()
+
+	started := time.Now()
+	report, err := (&scan.Runner{Client: client}).Run(ctx, target, opts)
+	if err != nil {
+		code, msg := explain(err, target, anonymous)
+		fail(w, code, msg)
+		return
+	}
+
+	next := ""
+	if at+1 < len(names) {
+		next = names[at+1]
+	} else {
+		addBoundedNotice(&report)
+	}
+	writeJSON(w, StepResult{
+		Mode: "hosted", Collector: name, Next: next,
+		TookMS: time.Since(started).Milliseconds(), Report: report,
+	})
+}
+
+// repoName matches owner/name as GitHub allows them. It is deliberately
+// strict: this is the check that stops a posted report from steering a
+// collector's request somewhere else.
+var repoName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$`)
+
+func validRepo(full string) bool {
+	if !repoName.MatchString(full) {
+		return false
+	}
+	_, name, _ := strings.Cut(full, "/")
+	return name != "." && name != ".."
+}
+
+func validSHA(s string) bool {
+	if len(s) != 40 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+// Clean removes from a client supplied report every record a collector could
+// turn into a request and whose name is not shaped like a real one, and every
+// repository flagged private. It returns how many records it dropped.
+func Clean(rep *model.Report) int {
+	dropped := 0
+	if rep.Profile != nil && !strings.EqualFold(rep.Profile.Login, rep.Target) {
+		rep.Profile = nil
+		dropped++
+	}
+	rep.Repos = keep(rep.Repos, &dropped, func(v model.Repo) bool { return validRepo(v.FullName) && !v.Private })
+	rep.RepoContribs = keep(rep.RepoContribs, &dropped, func(v model.RepoContribution) bool { return validRepo(v.Repo) })
+	rep.Orgs = keep(rep.Orgs, &dropped, func(v model.Org) bool { return ValidTarget(v.Login) })
+	rep.Commits = keep(rep.Commits, &dropped, func(v model.Commit) bool { return validRepo(v.Repo) && validSHA(v.SHA) })
+	rep.PRs = keep(rep.PRs, &dropped, func(v model.PullRequest) bool { return validRepo(v.Repo) })
+	rep.Releases = keep(rep.Releases, &dropped, func(v model.Release) bool { return validRepo(v.Repo) })
+	rep.Starred = keep(rep.Starred, &dropped, func(v model.Star) bool { return validRepo(v.Repo) && ValidTarget(v.Owner) })
+	return dropped
+}
+
+func keep[T any](in []T, dropped *int, ok func(T) bool) []T {
+	out := in[:0]
+	for _, v := range in {
+		if ok(v) {
+			out = append(out, v)
+		} else {
+			*dropped++
+		}
+	}
+	return out
 }
 
 // Render turns a report the page already holds into a Markdown or CSV file,
@@ -256,13 +434,15 @@ func Meta(w http.ResponseWriter, _ *http.Request) {
 	setHeaders(w)
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"mode":           "hosted",
-		"collectors":     scan.Names(),
-		"deep":           false,
-		"server_token":   os.Getenv("GITHUB_TOKEN") != "",
-		"anonymous_ok":   true,
+		"mode":         "hosted",
+		"collectors":   scan.Names(),
+		"deep":         false,
+		"server_token": os.Getenv("GITHUB_TOKEN") != "",
+		"anonymous_ok": true,
+		// The page runs the scan one collector at a time when this is set.
+		"steps":          true,
 		"max_duration_s": int(PlatformLimit().Seconds()),
-		"notice": "Hosted scans are bounded by the function time limit. Per repo commit walks and " +
-			"pull request history are disabled here. Run the CLI for a complete scan.",
+		"notice": "Hosted scans are bounded by the server's time limit. Commit and pull request " +
+			"history come from a search sample here. Run the command line tool for a complete scan.",
 	})
 }

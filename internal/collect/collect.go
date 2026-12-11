@@ -61,6 +61,20 @@ type Options struct {
 	CommitSearchPages int
 	// PRSearchPages is the same for pull requests.
 	PRSearchPages int
+	// StarPages caps pages of 100 read from the account's starred list,
+	// newest first. 0 turns the starred collector off.
+	StarPages int
+	// ActivityPages caps pages of 100 read from the public events feed. The
+	// feed itself stops at 3.
+	ActivityPages int
+	// ReviewYears is how many of the most recent years are read for pull
+	// request reviews the account gave, one GraphQL call each.
+	ReviewYears int
+	// CommentPages caps pages of 100 threads the account commented on.
+	CommentPages int
+	// CoAuthorLookups caps how many co-author addresses are resolved to
+	// accounts, one search call each.
+	CoAuthorLookups int
 }
 
 // Anonymous returns the options clamped to what GitHub allows a caller with
@@ -94,6 +108,12 @@ func (o Options) Anonymous() Options {
 	clamp(&o.RelationTop, 60)
 	clamp(&o.CommitSearchPages, 3)
 	clamp(&o.PRSearchPages, 1)
+	clamp(&o.StarPages, 1)
+	clamp(&o.ActivityPages, 1)
+	clamp(&o.CommentPages, 1)
+	clamp(&o.CoAuthorLookups, 2)
+	// Reviews are GraphQL only, which an anonymous caller does not have.
+	o.ReviewYears = 0
 	return o
 }
 
@@ -117,6 +137,12 @@ func DefaultOptions() Options {
 
 		CommitSearchPages: 3,
 		PRSearchPages:     2,
+
+		StarPages:       5,
+		ActivityPages:   3,
+		ReviewYears:     3,
+		CommentPages:    2,
+		CoAuthorLookups: 8,
 	}
 }
 
@@ -129,6 +155,8 @@ type Task struct {
 
 	mu     sync.Mutex
 	report model.Report
+	// current is the collector now running, stamped onto the counters it adds.
+	current string
 	// privateDropped counts private repositories refused at the door.
 	privateDropped int
 	privateWarned  bool
@@ -196,6 +224,18 @@ func (t *Task) publicOnlyLocked(in []model.Repo) []model.Repo {
 
 // Anonymous reports whether the scan is running without a GitHub credential.
 func (t *Task) Anonymous() bool { return t.Client.Anonymous() }
+
+// Restore loads a previously saved, partial report into the task so a resumed
+// scan continues from it instead of starting empty. The target is kept from
+// the task: a saved report for a different account must never be adopted.
+func (t *Task) Restore(saved model.Report) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	target := t.report.Target
+	t.report = saved
+	t.report.Target = target
+	t.report.Tool = "git-o-sint"
+}
 
 // Say reports progress to whatever UI is attached.
 func (t *Task) Say(collector, format string, args ...any) {
@@ -309,6 +349,26 @@ func (t *Task) AddIdentities(v ...model.Identity) {
 	t.report.Identities = append(t.report.Identities, v...)
 }
 
+func (t *Task) SetStarred(v []model.Star) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.report.Starred = v
+}
+
+func (t *Task) SnapshotStarred() []model.Star {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	out := make([]model.Star, len(t.report.Starred))
+	copy(out, t.report.Starred)
+	return out
+}
+
+func (t *Task) SetActivity(v []model.Activity) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.report.Activity = v
+}
+
 func (t *Task) SetRelations(v []model.Relation) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -332,8 +392,25 @@ func (t *Task) AddGists(v ...model.Gist) {
 func (t *Task) AddStats(v ...model.Stat) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	for i := range v {
+		if v[i].Collector == "" {
+			v[i].Collector = t.current
+		}
+	}
 	t.report.Stats = append(t.report.Stats, v...)
 }
+
+// Begin records which collector is about to run. The runner calls it, so a
+// collector never has to name itself on every counter.
+func (t *Task) Begin(collector string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.current = collector
+}
+
+// intPtr turns a value the source did report into a pointer, the form the
+// model uses for numbers that can also be unknown.
+func intPtr(v int) *int { return &v }
 
 // Snapshot helpers let a later collector read what an earlier one found.
 
@@ -400,6 +477,8 @@ func Pipeline() []Collector {
 		PullRequests{},
 		Advisories{},
 		Emails{},
+		Stars{},
+		Activity{},
 		Relations{},
 	}
 }

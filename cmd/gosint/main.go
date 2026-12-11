@@ -52,6 +52,7 @@ COMMANDS
   serve [user]    Serve the report as a local web page
   runs [user]     List previous runs held in the cache
   show <run-id>   Re-render a stored run
+  diff <user>     Show what changed between two stored scans
   cache purge     Drop cached HTTP responses
   version         Print the version
 
@@ -88,6 +89,8 @@ func run() error {
 		return cmdRuns(os.Args[2:])
 	case "show":
 		return cmdShow(os.Args[2:])
+	case "diff":
+		return cmdDiff(os.Args[2:])
 	case "cache":
 		return cmdCache(os.Args[2:])
 	case "version", "-v", "--version":
@@ -125,6 +128,9 @@ type commonFlags struct {
 	skip           string
 	timeout        time.Duration
 
+	resume bool
+	fresh  bool
+
 	noRelations      bool
 	contributorRepos int
 	stargazerRepos   int
@@ -153,6 +159,8 @@ func newCommonFlags(name string) *commonFlags {
 	c.fs.StringVar(&c.skip, "skip", "", "comma separated collectors to skip")
 	c.fs.DurationVar(&c.timeout, "timeout", 30*time.Minute, "overall deadline for the scan")
 
+	c.fs.BoolVar(&c.resume, "resume", false, "continue the last scan of this account if it was cut short, instead of starting over")
+	c.fs.BoolVar(&c.fresh, "fresh", false, "discard any saved partial scan of this account before starting")
 	c.fs.BoolVar(&c.noRelations, "no-relations", false, "skip the relationship ranking collector")
 	c.fs.IntVar(&c.contributorRepos, "contributor-repos", 25, "repositories to read contributor lists from (the co-coding signal)")
 	c.fs.IntVar(&c.stargazerRepos, "stargazer-repos", 10, "owned repositories to read stargazers from (0 disables the star signal)")
@@ -163,26 +171,26 @@ func newCommonFlags(name string) *commonFlags {
 
 func (c *commonFlags) scanOptions() scan.Options {
 	o := scan.DefaultOptions()
-	o.Collect = collect.Options{
-		MaxRepos:       c.maxRepos,
-		FetchLanguages: c.languages,
-		CommitRepos:    c.commitRepos,
-		CommitsPerRepo: c.commitsPerRepo,
-		IncludeForks:   c.forks,
-		SinceYear:      c.sinceYear,
-		OrgRepos:       !c.noOrgRepos,
-		Pivot:          !c.noPivot,
-		Deep:           c.deep,
-
-		Relations:        !c.noRelations,
-		ContributorRepos: c.contributorRepos,
-		StargazerRepos:   c.stargazerRepos,
-		StargazerPages:   c.stargazerPages,
-		RelationTop:      c.relationTop,
-
-		CommitSearchPages: 3,
-		PRSearchPages:     2,
-	}
+	// Flags override the defaults field by field. Building the struct from
+	// scratch here would switch off every option that has no flag yet.
+	opt := collect.DefaultOptions()
+	opt.MaxRepos = c.maxRepos
+	opt.FetchLanguages = c.languages
+	opt.CommitRepos = c.commitRepos
+	opt.CommitsPerRepo = c.commitsPerRepo
+	opt.IncludeForks = c.forks
+	opt.SinceYear = c.sinceYear
+	opt.OrgRepos = !c.noOrgRepos
+	opt.Pivot = !c.noPivot
+	opt.Deep = c.deep
+	opt.Relations = !c.noRelations
+	opt.ContributorRepos = c.contributorRepos
+	opt.StargazerRepos = c.stargazerRepos
+	opt.StargazerPages = c.stargazerPages
+	opt.RelationTop = c.relationTop
+	o.Collect = opt
+	o.Resume = c.resume
+	o.Fresh = c.fresh
 	o.Only = splitList(c.only)
 	o.Skip = splitList(c.skip)
 	return o
@@ -361,6 +369,7 @@ func cmdServe(ctx context.Context, args []string) error {
 	c := newCommonFlags("serve")
 	addr := c.fs.String("addr", "127.0.0.1:7788", "listen address")
 	open := c.fs.Bool("open", false, "print the URL prominently on start")
+	asHosted := c.fs.Bool("hosted", false, "serve the stateless interface a serverless deployment runs, for testing that path locally")
 	pos, err := parsePositional(c.fs, args)
 	if err != nil {
 		return err
@@ -384,6 +393,7 @@ func cmdServe(ctx context.Context, args []string) error {
 		Options:       c.scanOptions(),
 		Version:       version,
 		Announce:      *open,
+		Hosted:        *asHosted,
 	})
 }
 

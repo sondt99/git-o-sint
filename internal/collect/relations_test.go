@@ -140,3 +140,69 @@ func TestPersonalAccountsAreNotOrganizations(t *testing.T) {
 		t.Error("an owner of unreported type should stay a candidate, since older sources do not say")
 	}
 }
+
+// TestCoAuthorAddressIsSafeToSearch guards the one place a string taken from
+// a commit message is written into a search query. A trailer is free text
+// chosen by whoever wrote the commit, so anything that could add a qualifier
+// or split the query has to be refused.
+func TestCoAuthorAddressIsSafeToSearch(t *testing.T) {
+	cases := map[string]string{
+		"Some One <person@example.com>":              "person@example.com",
+		"Some One <Person.Name+tag@Sub.Example.com>": "person.name+tag@sub.example.com",
+		"person@example.com":                         "person@example.com",
+		"Evil <a@b.com is:private>":                  "",
+		"Evil <a@b.com author:someone>":              "",
+		"Evil <\"a@b.com\">":                         "",
+		"Evil <a b@example.com>":                     "",
+		"No address here":                            "",
+		"Local <user@localhost>":                     "",
+		"":                                           "",
+	}
+	for in, want := range cases {
+		if got := relAddressFromTrailer(in); got != want {
+			t.Errorf("relAddressFromTrailer(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// TestConversationCountsTowardTheRanking pins that reviewing code and taking
+// part in a thread are scored, and that conversation alone is still a
+// directly observed interaction rather than an inferred one.
+func TestConversationCountsTowardTheRanking(t *testing.T) {
+	b := newRelBuilder("target")
+	b.add("reviewed", sigReviewed, 2, "org/repo")
+	b.add("talked", sigCommented, 3, "org/repo")
+	b.add("starred", sigTargetStarred, 4, "starred/repo")
+
+	byLogin := map[string]model.Relation{}
+	for _, rel := range b.rank(0) {
+		byLogin[rel.Login] = rel
+	}
+	if got := byLogin["reviewed"].Score; got != 2*wReviewed {
+		t.Errorf("two reviews scored %v, want %v", got, 2*wReviewed)
+	}
+	if got := byLogin["talked"].Score; got != 3*wCommented {
+		t.Errorf("three threads scored %v, want %v", got, 3*wCommented)
+	}
+	if byLogin["reviewed"].Prov.Confidence != model.Verified || byLogin["talked"].Prov.Confidence != model.Verified {
+		t.Error("a review or a comment is an observed interaction and must not be marked inferred")
+	}
+	if byLogin["starred"].Prov.Confidence != model.Inferred {
+		t.Error("starring someone's repositories, with nothing else, is only a lead")
+	}
+}
+
+func TestZoneName(t *testing.T) {
+	cases := map[int]string{
+		0:                "UTC+00:00",
+		7 * 3600:         "UTC+07:00",
+		-8 * 3600:        "UTC-08:00",
+		5*3600 + 1800:    "UTC+05:30",
+		-(3*3600 + 1800): "UTC-03:30",
+	}
+	for offset, want := range cases {
+		if got := zoneName(offset); got != want {
+			t.Errorf("zoneName(%d) = %q, want %q", offset, got, want)
+		}
+	}
+}

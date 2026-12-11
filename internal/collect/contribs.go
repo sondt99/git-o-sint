@@ -242,15 +242,15 @@ func (c Contribs) Collect(ctx context.Context, t *Task) error {
 		lifeReviews += col.TotalPullRequestReviewContributions
 
 		years = append(years, model.ContribYear{
-			Year:         year,
-			Commits:      col.TotalCommitContributions,
-			PRs:          col.TotalPullRequestContributions,
-			Reviews:      col.TotalPullRequestReviewContributions,
-			Issues:       col.TotalIssueContributions,
-			ReposCreated: col.TotalRepositoryContributions,
-			PrivateCount: col.RestrictedContributionsCount,
-			Saturated:    saturated,
-			Prov:         Prov(contribSource, model.Verified, contribYearNote(w, col.RestrictedContributionsCount, saturated)),
+			Year:                 year,
+			Commits:              col.TotalCommitContributions,
+			PRs:                  col.TotalPullRequestContributions,
+			Reviews:              col.TotalPullRequestReviewContributions,
+			Issues:               col.TotalIssueContributions,
+			ReposCreated:         col.TotalRepositoryContributions,
+			PrivateContributions: col.RestrictedContributionsCount,
+			Saturated:            saturated,
+			Prov:                 Prov(contribSource, model.Verified, contribYearNote(w, col.RestrictedContributionsCount, saturated)),
 		})
 
 		for _, r := range contribSortedTally(tally) {
@@ -270,6 +270,7 @@ func (c Contribs) Collect(ctx context.Context, t *Task) error {
 				IsFork:    r.isFork,
 				Owned:     strings.EqualFold(r.owner, t.Target),
 				OwnerType: r.ownerType,
+				Prov:      Prov(contribSource, model.Verified, "yearly total for this repository from the contributions calendar"),
 			})
 		}
 	}

@@ -201,7 +201,12 @@ func (e Emails) pivot(ctx context.Context, t *Task, prof *model.Profile, emails 
 				AvatarURL: it.AvatarURL,
 				Pivot:     "email",
 				Via:       em.Address,
-				Prov:      Prov(emailSourceSearch, model.Verified, "GitHub matched this address to this account directly"),
+				// Inferred, not verified. The address on a profile is whatever
+				// its owner typed: one well known address was measured on the
+				// profiles of seven different accounts. Publishing the same
+				// address is a lead, and nothing more.
+				Prov: Prov(emailSourceSearch, model.Inferred,
+					"this account publishes the same address on its profile. A profile address is self declared and several accounts can publish the same one, so this is a lead and not proof of a shared owner"),
 			})
 		}
 	}
@@ -244,10 +249,11 @@ func (e Emails) pivot(ctx context.Context, t *Task, prof *model.Profile, emails 
 			t.Warn(e.Name(), "noreply address carries account id %d, which is not the target's, but the login behind it could not be resolved", em.UserID)
 		}
 		record(model.Identity{
-			Login: login,
-			Name:  name,
-			Pivot: "noreply-id",
-			Via:   em.Address,
+			Login:  login,
+			Name:   name,
+			UserID: em.UserID,
+			Pivot:  "noreply-id",
+			Via:    em.Address,
 			Prov: Prov(emailSourceNoReply, model.Inferred,
 				"commits in this corpus carry account id "+strconv.FormatInt(em.UserID, 10)+", which is not the target's account id"),
 		})

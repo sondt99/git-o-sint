@@ -25,20 +25,23 @@ type Provenance struct {
 
 // Profile is the target's account identity.
 type Profile struct {
-	Login       string     `json:"login"`
-	ID          int64      `json:"id"`
-	NodeID      string     `json:"node_id,omitempty"`
-	Name        string     `json:"name,omitempty"`
-	Company     string     `json:"company,omitempty"`
-	Blog        string     `json:"blog,omitempty"`
-	Location    string     `json:"location,omitempty"`
-	Email       string     `json:"email,omitempty"`
-	Bio         string     `json:"bio,omitempty"`
-	Twitter     string     `json:"twitter_username,omitempty"`
-	AvatarURL   string     `json:"avatar_url,omitempty"`
-	Type        string     `json:"type,omitempty"`
-	SiteAdmin   bool       `json:"site_admin"`
-	Hireable    bool       `json:"hireable"`
+	Login     string `json:"login"`
+	ID        int64  `json:"id"`
+	NodeID    string `json:"node_id,omitempty"`
+	Name      string `json:"name,omitempty"`
+	Company   string `json:"company,omitempty"`
+	Blog      string `json:"blog,omitempty"`
+	Location  string `json:"location,omitempty"`
+	Email     string `json:"email,omitempty"`
+	Bio       string `json:"bio,omitempty"`
+	Twitter   string `json:"twitter_username,omitempty"`
+	AvatarURL string `json:"avatar_url,omitempty"`
+	Type      string `json:"type,omitempty"`
+	SiteAdmin bool   `json:"site_admin"`
+	// Hireable is nil when the account does not say. The API field is
+	// nullable, and flattening null to false would turn "not stated" into
+	// "stated: not for hire", which is a different fact.
+	Hireable    *bool      `json:"hireable"`
 	PublicRepos int        `json:"public_repos"`
 	PublicGists int        `json:"public_gists"`
 	Followers   int        `json:"followers"`
@@ -50,19 +53,21 @@ type Profile struct {
 
 // Repo is one repository, owned by the target or by an org they belong to.
 type Repo struct {
-	FullName      string         `json:"full_name"`
-	Owner         string         `json:"owner"`
-	Name          string         `json:"name"`
-	Description   string         `json:"description,omitempty"`
-	Homepage      string         `json:"homepage,omitempty"`
-	Private       bool           `json:"private"`
-	Fork          bool           `json:"fork"`
-	Archived      bool           `json:"archived"`
-	Disabled      bool           `json:"disabled"`
-	Stars         int            `json:"stargazers_count"`
-	Watchers      int            `json:"watchers_count"`
+	FullName    string `json:"full_name"`
+	Owner       string `json:"owner"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	Homepage    string `json:"homepage,omitempty"`
+	Private     bool   `json:"private"`
+	Fork        bool   `json:"fork"`
+	Archived    bool   `json:"archived"`
+	Disabled    bool   `json:"disabled"`
+	Stars       int    `json:"stargazers_count"`
+	// Watchers and OpenIssues are nil when the source did not report them,
+	// so a number never fetched cannot be read as a measured zero.
+	Watchers      *int           `json:"watchers_count,omitempty"`
 	Forks         int            `json:"forks_count"`
-	OpenIssues    int            `json:"open_issues_count"`
+	OpenIssues    *int           `json:"open_issues_count,omitempty"`
 	SizeKB        int            `json:"size"`
 	Language      string         `json:"language,omitempty"`
 	Languages     map[string]int `json:"languages,omitempty"`
@@ -73,8 +78,12 @@ type Repo struct {
 	UpdatedAt     time.Time      `json:"updated_at"`
 	PushedAt      time.Time      `json:"pushed_at"`
 	// Relation records why this repo is in the report: "owned", "org", "contributed".
-	Relation string     `json:"relation"`
-	Prov     Provenance `json:"_prov"`
+	Relation string `json:"relation"`
+	// Partial is true when only the repository's name and owner are known,
+	// for example a repository seen in a commit search result. Its stars,
+	// language and dates are then unknown, not zero.
+	Partial bool       `json:"partial,omitempty"`
+	Prov    Provenance `json:"_prov"`
 }
 
 // Org is an organization the target belongs to or contributed into.
@@ -106,19 +115,24 @@ type RepoContribution struct {
 	// not always an organization: committing into a friend's personal
 	// repository is a relationship with a person, not a hidden membership.
 	OwnerType string `json:"owner_type,omitempty"`
+	// Prov says where the row came from. Rows from the GraphQL calendar are
+	// yearly totals; rows from the commit search sample are a floor.
+	Prov Provenance `json:"_prov"`
 }
 
 // ContribYear is one year window of the contributions calendar.
 type ContribYear struct {
-	Year         int        `json:"year"`
-	Commits      int        `json:"commits"`
-	PRs          int        `json:"prs"`
-	Reviews      int        `json:"reviews"`
-	Issues       int        `json:"issues"`
-	ReposCreated int        `json:"repos_created"`
-	PrivateCount int        `json:"private_contributions"`
-	Saturated    bool       `json:"saturated,omitempty"`
-	Prov         Provenance `json:"_prov"`
+	Year         int `json:"year"`
+	Commits      int `json:"commits"`
+	PRs          int `json:"prs"`
+	Reviews      int `json:"reviews"`
+	Issues       int `json:"issues"`
+	ReposCreated int `json:"repos_created"`
+	// PrivateContributions counts contributions, not repositories. GitHub
+	// exposes this number and never which repositories it covers.
+	PrivateContributions int        `json:"private_contributions"`
+	Saturated            bool       `json:"saturated,omitempty"`
+	Prov                 Provenance `json:"_prov"`
 }
 
 // Commit is a single authored commit, deduplicated by SHA across the corpus.
@@ -155,12 +169,17 @@ type PullRequest struct {
 
 // Release is a tag or release cut by the target.
 type Release struct {
-	Repo        string     `json:"repo"`
-	TagName     string     `json:"tag_name"`
-	Name        string     `json:"name,omitempty"`
-	AuthorLogin string     `json:"author_login"`
-	Draft       bool       `json:"draft"`
-	Prerelease  bool       `json:"prerelease"`
+	Repo        string `json:"repo"`
+	TagName     string `json:"tag_name"`
+	Name        string `json:"name,omitempty"`
+	AuthorLogin string `json:"author_login"`
+	Draft       bool   `json:"draft"`
+	Prerelease  bool   `json:"prerelease"`
+	// TargetCommitish is the branch or commit the release was cut from.
+	TargetCommitish string `json:"target_commitish,omitempty"`
+	// Body is the release notes, truncated. Notes often carry sign offs and
+	// the names of people who worked on the release.
+	Body        string     `json:"body,omitempty"`
 	CreatedAt   time.Time  `json:"created_at"`
 	PublishedAt time.Time  `json:"published_at"`
 	URL         string     `json:"url,omitempty"`
@@ -238,9 +257,13 @@ type Identity struct {
 	Name      string `json:"name,omitempty"`
 	AvatarURL string `json:"avatar_url,omitempty"`
 	// Pivot explains the link: "email", "name", "noreply-id".
-	Pivot string     `json:"pivot"`
-	Via   string     `json:"via,omitempty"`
-	Prov  Provenance `json:"_prov"`
+	Pivot string `json:"pivot"`
+	// UserID is the numeric account id when the pivot produced one. A
+	// privacy address carries it even when the login behind it cannot be
+	// resolved, and the id outlives any change of username.
+	UserID int64      `json:"github_user_id,omitempty"`
+	Via    string     `json:"via,omitempty"`
+	Prov   Provenance `json:"_prov"`
 }
 
 // Gist is a public gist owned by the target.
@@ -253,6 +276,30 @@ type Gist struct {
 	UpdatedAt   time.Time  `json:"updated_at"`
 	URL         string     `json:"url"`
 	Prov        Provenance `json:"_prov"`
+}
+
+// Star is one repository the account starred, with the moment it did.
+//
+// A single star means almost nothing. A dated list of them shows what the
+// account was reading about and when, and whose work it keeps returning to.
+type Star struct {
+	Repo      string     `json:"repo"`
+	Owner     string     `json:"owner"`
+	StarredAt time.Time  `json:"starred_at"`
+	Language  string     `json:"language,omitempty"`
+	Stars     int        `json:"stargazers_count"`
+	Prov      Provenance `json:"_prov"`
+}
+
+// Activity is one recent public event. The events feed is a short window,
+// about 300 events at most, so this is what the account did lately and never
+// a history.
+type Activity struct {
+	Kind   string     `json:"kind"`
+	Repo   string     `json:"repo"`
+	At     time.Time  `json:"at"`
+	Detail string     `json:"detail,omitempty"`
+	Prov   Provenance `json:"_prov"`
 }
 
 // RelationSignal is one measurable interaction channel between the target and
@@ -322,7 +369,13 @@ func (r Relation) Strength() string {
 type Stat struct {
 	Label string `json:"label"`
 	Value int    `json:"value"`
-	Note  string `json:"note,omitempty"`
+	// Text carries a value that is not a number, such as a language name,
+	// so it no longer has to be folded into the label.
+	Text string `json:"text,omitempty"`
+	Note string `json:"note,omitempty"`
+	// Collector names the collector that produced the counter. Set by the
+	// runner, so two collectors may use the same label without colliding.
+	Collector string `json:"collector,omitempty"`
 }
 
 // Warning is a non fatal problem a collector hit, surfaced to the user so an
@@ -353,6 +406,8 @@ type Report struct {
 	Social       []SocialAccount    `json:"social,omitempty"`
 	Identities   []Identity         `json:"identities,omitempty"`
 	Relations    []Relation         `json:"relations,omitempty"`
+	Starred      []Star             `json:"starred,omitempty"`
+	Activity     []Activity         `json:"recent_activity,omitempty"`
 	Gists        []Gist             `json:"gists,omitempty"`
 	Stats        []Stat             `json:"stats,omitempty"`
 	Warnings     []Warning          `json:"warnings,omitempty"`

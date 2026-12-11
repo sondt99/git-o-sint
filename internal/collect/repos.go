@@ -119,9 +119,9 @@ func (c Repos) Collect(ctx context.Context, t *Task) error {
 			Archived:      r.Archived,
 			Disabled:      r.Disabled,
 			Stars:         r.Stars,
-			Watchers:      r.Watchers,
+			Watchers:      intPtr(r.Watchers),
 			Forks:         r.Forks,
-			OpenIssues:    r.OpenIssues,
+			OpenIssues:    intPtr(r.OpenIssues),
 			SizeKB:        r.SizeKB,
 			Language:      r.Language,
 			Topics:        r.Topics,
@@ -275,7 +275,8 @@ func (c Repos) emitStats(t *Task, repos []model.Repo) {
 	}
 	if top, n := topLanguage(langCount); top != "" {
 		stats = append(stats, model.Stat{
-			Label: "Top language: " + top,
+			Label: "Top language",
+			Text:  top,
 			Value: n,
 			Note:  "owned repositories whose primary language is " + top,
 		})

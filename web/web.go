@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sondt99/git-o-sint/hosted"
 	"github.com/sondt99/git-o-sint/internal/export"
 	"github.com/sondt99/git-o-sint/internal/ghclient"
 	"github.com/sondt99/git-o-sint/internal/model"
@@ -40,6 +41,10 @@ type Config struct {
 	Options       scan.Options
 	Version       string
 	Announce      bool
+	// Hosted serves the stateless interface a serverless deployment runs,
+	// from this machine. It exists so that path can be exercised, and
+	// debugged, without deploying anything.
+	Hosted bool
 }
 
 type server struct {
@@ -63,14 +68,22 @@ func Serve(ctx context.Context, cfg Config) error {
 	}
 	mux := http.NewServeMux()
 	mux.Handle("/", http.FileServer(http.FS(sub)))
-	mux.HandleFunc("/api/meta", s.handleMeta)
-	mux.HandleFunc("/api/scan", s.handleScan)
-	mux.HandleFunc("/api/report", s.handleReport)
-	mux.HandleFunc("/api/export", s.handleExport)
-	mux.HandleFunc("/api/render", export.ServeRendered)
-	mux.HandleFunc("/api/runs", s.handleRuns)
-	mux.HandleFunc("/api/run", s.handleRun)
-	mux.HandleFunc("/api/quota", s.handleQuota)
+	if cfg.Hosted {
+		// Exactly the handlers the serverless entrypoints under api/ call.
+		mux.HandleFunc("/api/meta", hosted.Meta)
+		mux.HandleFunc("/api/scan", hosted.Scan)
+		mux.HandleFunc("/api/step", hosted.Step)
+		mux.HandleFunc("/api/render", hosted.Render)
+	} else {
+		mux.HandleFunc("/api/meta", s.handleMeta)
+		mux.HandleFunc("/api/scan", s.handleScan)
+		mux.HandleFunc("/api/report", s.handleReport)
+		mux.HandleFunc("/api/export", s.handleExport)
+		mux.HandleFunc("/api/render", export.ServeRendered)
+		mux.HandleFunc("/api/runs", s.handleRuns)
+		mux.HandleFunc("/api/run", s.handleRun)
+		mux.HandleFunc("/api/quota", s.handleQuota)
+	}
 
 	ln, err := net.Listen("tcp", cfg.Addr)
 	if err != nil {

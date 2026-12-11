@@ -117,7 +117,10 @@ func (p PullRequests) Collect(ctx context.Context, t *Task) error {
 	// report and must be visible.
 	for _, s := range soft {
 		if errors.Is(s, slice.ErrTooNarrow) {
-			t.Warn(p.Name(), "unreachable data: %v", s)
+			// A single day over the ceiling. The window loop below reads
+			// such a day from both ends and reports only what is still out
+			// of reach after that.
+			continue
 		} else {
 			t.Warn(p.Name(), "slice planner: %v", s)
 		}
@@ -147,52 +150,75 @@ func (p PullRequests) Collect(ctx context.Context, t *Task) error {
 		q := base + " " + w.Qualifier("created")
 		want := counts[w.String()]
 		got := 0
-		for page := 1; page <= prMaxPages; page++ {
-			res, err := prSearchPage(ctx, t, q, prPerPage, page)
-			if err != nil {
-				if errors.Is(err, ghclient.ErrSearchCapped) {
-					// Should not happen since the planner sized the window, but
-					// the count and the paging are two separate observations of
-					// a moving target.
-					capped++
+		before := len(out)
+
+		// Search will not page past 1000 results, and a window cannot be
+		// narrower than a day. So a day holding more than 1000 is read
+		// twice, oldest first and then newest first: each pass reaches 1000
+		// from its own end, which doubles what can be recovered. Anything
+		// in the middle of a day with more than 2000 stays out of reach.
+		orders := []string{""}
+		saturated := want > slice.Ceiling
+		if saturated {
+			orders = []string{"asc", "desc"}
+		}
+	passes:
+		for _, order := range orders {
+			got = 0
+			for page := 1; page <= prMaxPages; page++ {
+				res, err := prSearchOrdered(ctx, t, q, prPerPage, page, order)
+				if err != nil {
+					if errors.Is(err, ghclient.ErrSearchCapped) {
+						// Should not happen since the planner sized the window, but
+						// the count and the paging are two separate observations of
+						// a moving target.
+						capped++
+						break
+					}
+					if ctx.Err() != nil {
+						return err
+					}
+					t.Warn(p.Name(), "window %s page %d failed (%v), so that slice is incomplete", w, page, err)
 					break
 				}
-				if ctx.Err() != nil {
-					return err
+				if res.IncompleteResults {
+					t.Warn(p.Name(), "GitHub flagged window %s as an incomplete search, so some PRs in it are missing", w)
 				}
-				t.Warn(p.Name(), "window %s page %d failed (%v), so that slice is incomplete", w, page, err)
-				break
+				for _, it := range res.Items {
+					pr, ok := prToModel(it)
+					if !ok {
+						continue
+					}
+					key := pr.Repo + "#" + strconv.Itoa(pr.Number)
+					if _, dup := seen[key]; dup {
+						continue
+					}
+					seen[key] = struct{}{}
+					if pr.Repo != "" {
+						repos[pr.Repo] = struct{}{}
+					}
+					if pr.Merged {
+						merged++
+					}
+					out = append(out, pr)
+				}
+				got += len(res.Items)
+				if len(res.Items) < prPerPage || (want > 0 && got >= want) {
+					break
+				}
+				if page == prMaxPages && !saturated {
+					capped++
+				}
 			}
-			if res.IncompleteResults {
-				t.Warn(p.Name(), "GitHub flagged window %s as an incomplete search, so some PRs in it are missing", w)
-			}
-			for _, it := range res.Items {
-				pr, ok := prToModel(it)
-				if !ok {
-					continue
-				}
-				key := pr.Repo + "#" + strconv.Itoa(pr.Number)
-				if _, dup := seen[key]; dup {
-					continue
-				}
-				seen[key] = struct{}{}
-				if pr.Repo != "" {
-					repos[pr.Repo] = struct{}{}
-				}
-				if pr.Merged {
-					merged++
-				}
-				out = append(out, pr)
-			}
-			got += len(res.Items)
-			if len(res.Items) < prPerPage || (want > 0 && got >= want) {
-				break
-			}
-			if page == prMaxPages {
-				capped++
+			if ctx.Err() != nil {
+				break passes
 			}
 		}
-		t.Say(p.Name(), "window %s: %d of %d", w, got, want)
+		reached := len(out) - before
+		if saturated && reached < want {
+			t.Warn(p.Name(), "%s holds %d pull requests and %d could be reached, reading it from both ends: search stops at 1000 results a query and a window cannot be narrower than a day", w, want, reached)
+		}
+		t.Say(p.Name(), "window %s: %d of %d", w, reached, want)
 	}
 
 	if capped > 0 {
@@ -288,6 +314,25 @@ func (p PullRequests) sampleNewest(ctx context.Context, t *Task) error {
 // change with who runs the scan, and private work is not ours to publish.
 func prQuery(login string) string {
 	return fmt.Sprintf("author:%s type:pr is:public", login)
+}
+
+// prSearchOrdered is prSearchPage with an explicit order by creation time.
+// An empty order leaves the sort to GitHub.
+func prSearchOrdered(ctx context.Context, t *Task, q string, perPage, page int, order string) (*prSearchResult, error) {
+	if order == "" {
+		return prSearchPage(ctx, t, q, perPage, page)
+	}
+	v := url.Values{}
+	v.Set("q", q)
+	v.Set("sort", "created")
+	v.Set("order", order)
+	v.Set("per_page", strconv.Itoa(perPage))
+	v.Set("page", strconv.Itoa(page))
+	var res prSearchResult
+	if err := t.Client.GetJSON(ctx, "/search/issues?"+v.Encode(), &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
 }
 
 func prSearchPage(ctx context.Context, t *Task, q string, perPage, page int) (*prSearchResult, error) {

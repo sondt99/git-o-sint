@@ -37,7 +37,9 @@ const (
 	wPRIntoTheirs  = 6.0  // contributed into an account's own repository
 	wCoContributor = 5.0  // worked in the same codebase
 	wSharedOrg     = 4.0  // institutional link
+	wReviewed      = 6.0  // read and judged their code
 	wFollow        = 3.0  // one directional interest
+	wCommented     = 2.0  // took part in a thread they opened
 	wStargazer     = 1.0  // cheapest possible action
 )
 
@@ -50,6 +52,9 @@ const (
 	sigFollows       = "target_follows_them"
 	sigFollowedBy    = "they_follow_target"
 	sigStargazer     = "starred_their_repos"
+	sigReviewed      = "reviewed_their_pr"
+	sigCommented     = "commented_on_their_thread"
+	sigTargetStarred = "target_starred_their_repos"
 )
 
 // relAccount accumulates every signal observed for one other account.
@@ -272,24 +277,23 @@ func (r Relations) Collect(ctx context.Context, t *Task) error {
 
 	// 4. Co-authors. Strongest signal available, and free: the trailers are
 	// already in commit messages the commits collector fetched.
-	resolved, unresolved := 0, 0
+	// pending holds trailers written with a real address, by address, with
+	// the repositories they were seen in. Those need a lookup to resolve.
+	pending := make(map[string][]string)
 	for _, c := range t.SnapshotCommits() {
 		for _, trailer := range c.CoAuthors {
-			login, ok := relLoginFromTrailer(trailer)
-			if !ok {
-				unresolved++
+			if login, ok := relLoginFromTrailer(trailer); ok {
+				if !strings.EqualFold(login, t.Target) {
+					b.add(login, sigCoAuthor, 1, c.Repo)
+				}
 				continue
 			}
-			if strings.EqualFold(login, t.Target) {
-				continue
+			if addr := relAddressFromTrailer(trailer); addr != "" {
+				pending[addr] = append(pending[addr], c.Repo)
 			}
-			resolved++
-			b.add(login, sigCoAuthor, 1, c.Repo)
 		}
 	}
-	if unresolved > 0 {
-		t.Warn(r.Name(), "%d co-author trailer(s) used a real address rather than a GitHub noreply address and could not be resolved to an account without spending search calls", unresolved)
-	}
+	relResolveCoAuthors(ctx, t, b, pending)
 
 	// 5. Pull requests the target opened into an account's own repository.
 	orgNames := make(map[string]struct{})
@@ -346,6 +350,25 @@ func (r Relations) Collect(ctx context.Context, t *Task) error {
 	} else {
 		t.Warn(r.Name(), "who starred this account's repositories was not read in this scan")
 	}
+
+	// 7. Whose repositories the target itself starred. The mirror image of
+	// the stargazer signal, and free: the stars collector already read them.
+	known := make(map[string]struct{})
+	for _, o := range t.SnapshotOrgs() {
+		known[strings.ToLower(o.Login)] = struct{}{}
+	}
+	for _, st := range t.SnapshotStarred() {
+		if _, isOrg := known[strings.ToLower(st.Owner)]; isOrg {
+			continue
+		}
+		b.add(st.Owner, sigTargetStarred, 1, st.Repo)
+	}
+
+	// 8 and 9. Conversation: whose pull requests the target reviewed, and
+	// whose threads it commented on. A lot of real working relationships
+	// live here and nowhere else.
+	relReviews(ctx, t, b)
+	relComments(ctx, t, b)
 
 	relations := b.rank(t.Opts.RelationTop)
 	relNames(ctx, t, relations)
@@ -483,7 +506,10 @@ func (b *relBuilder) rank(top int) []model.Relation {
 		addSignal(sigCoContributor, a.counts[sigCoContributor], wCoContributor, "repositories both accounts committed to")
 		addSignal(sigPRIntoTheirs, a.counts[sigPRIntoTheirs], wPRIntoTheirs, "pull requests the target opened into this account's repositories")
 		addSignal(sigSharedOrg, a.counts[sigSharedOrg], wSharedOrg, "organizations both accounts publicly belong to")
+		addSignal(sigReviewed, a.counts[sigReviewed], wReviewed, "pull requests by this account that the target reviewed")
+		addSignal(sigCommented, a.counts[sigCommented], wCommented, "public threads opened by this account that the target commented on")
 		addSignal(sigStargazer, a.counts[sigStargazer], wStargazer, "repositories of the target this account starred")
+		addSignal(sigTargetStarred, a.counts[sigTargetStarred], wStargazer, "repositories of this account the target starred")
 
 		if rel.Score <= 0 {
 			continue
@@ -494,7 +520,8 @@ func (b *relBuilder) rank(top int) []model.Relation {
 		// it is labelled inferred. Anything involving shared code or a mutual
 		// follow is a directly observed interaction.
 		conf := model.Inferred
-		if a.counts[sigCoAuthor] > 0 || a.counts[sigCoContributor] > 0 || a.counts[sigPRIntoTheirs] > 0 || rel.Mutual {
+		if a.counts[sigCoAuthor] > 0 || a.counts[sigCoContributor] > 0 || a.counts[sigPRIntoTheirs] > 0 ||
+			a.counts[sigReviewed] > 0 || a.counts[sigCommented] > 0 || rel.Mutual {
 			conf = model.Verified
 		}
 		rel.Prov = Prov("relations", conf,

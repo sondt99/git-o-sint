@@ -3,7 +3,9 @@ package collect
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -102,6 +104,8 @@ func (c Commits) sampleBySearch(ctx context.Context, t *Task, alongsideWalk bool
 		year int
 	}
 	perRepo := make(map[repoYear]int)
+	// zones counts commits by the UTC offset written into them.
+	zones := make(map[int]int)
 	repoFork := make(map[string]bool)
 	ownerType := make(map[string]string)
 	total, foreign := 0, 0
@@ -155,6 +159,8 @@ func (c Commits) sampleBySearch(ctx context.Context, t *Task, alongsideWalk bool
 					"found by commit search, attributed to the account by GitHub. Signature status is not part of a search result, so it is unknown here rather than false"),
 			}
 			set.Add(commit, it.Repository.Fork)
+			_, offset := it.Commit.Author.Date.Zone()
+			zones[offset]++
 			repoFork[it.Repository.FullName] = it.Repository.Fork
 			ownerType[it.Repository.FullName] = it.Repository.Owner.Type
 			perRepo[repoYear{it.Repository.FullName, it.Commit.Author.Date.Year()}]++
@@ -192,6 +198,8 @@ func (c Commits) sampleBySearch(ctx context.Context, t *Task, alongsideWalk bool
 			rows = append(rows, model.RepoContribution{
 				Repo: key.repo, Year: key.year, Commits: n, IsFork: repoFork[key.repo], Owned: owned,
 				OwnerType: ownerType[key.repo],
+				Prov: Prov(source, model.Verified,
+					"counted from a sample of the newest commits, so this is a floor for the year and not a total"),
 			})
 			lower := strings.ToLower(key.repo)
 			if owned || known[lower] || repoFork[key.repo] {
@@ -200,7 +208,7 @@ func (c Commits) sampleBySearch(ctx context.Context, t *Task, alongsideWalk bool
 			known[lower] = true
 			owner, name, _ := strings.Cut(key.repo, "/")
 			stubs = append(stubs, model.Repo{
-				FullName: key.repo, Owner: owner, Name: name, Relation: "contributed",
+				FullName: key.repo, Owner: owner, Name: name, Relation: "contributed", Partial: true,
 				Prov: Prov(source, model.Verified,
 					"the account has commits here according to commit search. Stars, language and dates were not fetched, so those fields are unknown rather than zero"),
 			})
@@ -211,6 +219,7 @@ func (c Commits) sampleBySearch(ctx context.Context, t *Task, alongsideWalk bool
 		}
 	}
 
+	commitZoneStats(t, zones)
 	t.AddStats(model.Stat{Label: "Public commits attributed by GitHub", Value: total,
 		Note: "exact count in public repositories, from commit search"})
 	if alongsideWalk {
@@ -222,4 +231,50 @@ func (c Commits) sampleBySearch(ctx context.Context, t *Task, alongsideWalk bool
 	t.AddStats(model.Stat{Label: "Commits read in detail", Value: len(commits),
 		Note: "the newest ones, counted once per hash"})
 	return nil
+}
+
+// commitZoneStats reports which UTC offsets the account's commits carry.
+//
+// A commit records the offset of the machine that made it, and the commit
+// search returns that offset untouched. The per repository commits endpoint
+// does not: it rewrites every time to UTC, which is why this fact was sitting
+// in the data unnoticed. It is stated, not inferred: this is where the clock
+// was set when the commit was made. What that says about where the person
+// was is the reader's call, and a commit made through the GitHub website is
+// always recorded at UTC, so a UTC share is expected for almost everyone.
+func commitZoneStats(t *Task, zones map[int]int) {
+	type zone struct {
+		offset, n int
+	}
+	list := make([]zone, 0, len(zones))
+	for off, n := range zones {
+		list = append(list, zone{off, n})
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].n != list[j].n {
+			return list[i].n > list[j].n
+		}
+		return list[i].offset < list[j].offset
+	})
+	for i, z := range list {
+		if i >= 3 {
+			break
+		}
+		t.AddStats(model.Stat{
+			Label: "Commits made at",
+			Text:  zoneName(z.offset),
+			Value: z.n,
+			Note:  "the UTC offset the author's machine wrote into the commit. Commits made on the GitHub website are always UTC",
+		})
+	}
+}
+
+// zoneName renders an offset in seconds as UTC+07:00.
+func zoneName(offset int) string {
+	sign := "+"
+	if offset < 0 {
+		sign = "-"
+		offset = -offset
+	}
+	return fmt.Sprintf("UTC%s%02d:%02d", sign, offset/3600, offset%3600/60)
 }
