@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/csv"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -819,5 +821,162 @@ func TestRowsAreOrderedWithoutTouchingTheReport(t *testing.T) {
 	}
 	if IssuesByRole(nil) != nil && len(IssuesByRole(nil)) != 0 {
 		t.Error("no issues should give no groups")
+	}
+}
+
+// TestNDJSONWritesEverySection walks model.Report and fails on a section the
+// stream has no record kind for. A stream that is meant to be the whole
+// report, and silently leaves a section out, is read downstream as an empty
+// truth: the one thing this project refuses to do.
+//
+// Adding a section to the report makes this test fail until the section is
+// added to ndjsonKinds.
+func TestNDJSONWritesEverySection(t *testing.T) {
+	// The fields of a report that are not a section: what the scan was,
+	// rather than what it found.
+	notSections := map[string]bool{
+		"Schema": true, "RunID": true, "Target": true,
+		"StartedAt": true, "FinishedAt": true, "Tool": true,
+	}
+	// What a section's record kind is called, where the two differ.
+	named := map[string]string{
+		"Orgs": "org", "Contribs": "contrib_year", "RepoContribs": "repo_contrib",
+		"Commits": "commit", "PRs": "pull_request", "Releases": "release",
+		"Advisories": "advisory", "Emails": "email", "Keys": "key",
+		"Identities": "identity", "Relations": "relation", "Starred": "star",
+		"Mentions": "mention", "Discussions": "discussion", "Issues": "issue",
+		"Presence": "elsewhere", "Packages": "package", "Removed": "removed_commit",
+		"Snapshots": "snapshot", "WebMentions": "web_mention", "Gists": "gist",
+		"Stats": "stat", "Warnings": "warning", "Repos": "repo",
+		"Social": "social", "Activity": "activity", "Profile": "profile",
+		"Plan": "plan", "Extras": "extras",
+	}
+	have := map[string]bool{}
+	for _, kind := range NDJSONKinds() {
+		if have[kind] {
+			t.Errorf("the record kind %q is written by two sections", kind)
+		}
+		have[kind] = true
+	}
+
+	rt := reflect.TypeOf(model.Report{})
+	seen := 0
+	for i := 0; i < rt.NumField(); i++ {
+		field := rt.Field(i).Name
+		if notSections[field] {
+			continue
+		}
+		seen++
+		kind, ok := named[field]
+		if !ok {
+			t.Errorf("Report.%s is a section with no record kind in this test's table: add it to the table and to ndjsonKinds", field)
+			continue
+		}
+		if !have[kind] {
+			t.Errorf("Report.%s is never written to the ndjson stream (no %q record)", field, kind)
+		}
+	}
+	if seen != len(NDJSONKinds()) {
+		t.Errorf("%d sections and %d record kinds: one of them has no counterpart", seen, len(NDJSONKinds()))
+	}
+}
+
+// TestNDJSONStreamHoldsEveryFilledSection fills every section of a report and
+// reads the stream back, so the table is checked against what it actually
+// writes and not only against its own list.
+func TestNDJSONStreamHoldsEveryFilledSection(t *testing.T) {
+	r := model.Report{Target: "target"}
+	fillReport(t, reflect.ValueOf(&r).Elem(), "Report")
+	// fillReport overwrote the target with its filler value.
+	r.Target = "target"
+	var buf bytes.Buffer
+	if err := NDJSON(&buf, &r); err != nil {
+		t.Fatalf("NDJSON: %v", err)
+	}
+	counted := map[string]int{}
+	for _, line := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+		var rec struct {
+			Kind   string          `json:"kind"`
+			Target string          `json:"target"`
+			Record json.RawMessage `json:"record"`
+		}
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("a line of the stream is not JSON: %v", err)
+		}
+		if rec.Target != "target" {
+			t.Errorf("a %s record names the target %q", rec.Kind, rec.Target)
+		}
+		if len(rec.Record) == 0 || string(rec.Record) == "null" {
+			t.Errorf("a %s record carries nothing", rec.Kind)
+		}
+		counted[rec.Kind]++
+	}
+	for _, kind := range NDJSONKinds() {
+		if counted[kind] == 0 {
+			t.Errorf("a report with every section filled wrote no %q record", kind)
+		}
+	}
+}
+
+// TestNDJSONOfAnEmptyReportIsEmpty: a section with nothing in it writes no
+// line, so a reader never has to tell a real record from a placeholder.
+func TestNDJSONOfAnEmptyReportIsEmpty(t *testing.T) {
+	var buf bytes.Buffer
+	if err := NDJSON(&buf, &model.Report{Target: "target"}); err != nil {
+		t.Fatalf("NDJSON: %v", err)
+	}
+	if buf.Len() != 0 {
+		t.Errorf("an empty report wrote %d bytes: %s", buf.Len(), buf.String())
+	}
+}
+
+// fillReport sets everything reachable from v to something other than its
+// zero value, so a section that is never written shows as a missing record
+// instead of passing because it was empty anyway.
+func fillReport(t *testing.T, v reflect.Value, path string) {
+	t.Helper()
+	// Raw JSON has to be valid JSON to be encoded at all.
+	if v.Type() == reflect.TypeOf(json.RawMessage{}) {
+		v.Set(reflect.ValueOf(json.RawMessage(`{"filled":true}`)))
+		return
+	}
+	switch v.Kind() {
+	case reflect.String:
+		v.SetString("x")
+	case reflect.Bool:
+		v.SetBool(true)
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		v.SetInt(7)
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		v.SetUint(7)
+	case reflect.Float32, reflect.Float64:
+		v.SetFloat(1.5)
+	case reflect.Pointer:
+		v.Set(reflect.New(v.Type().Elem()))
+		fillReport(t, v.Elem(), path)
+	case reflect.Slice:
+		v.Set(reflect.MakeSlice(v.Type(), 1, 1))
+		fillReport(t, v.Index(0), path+"[]")
+	case reflect.Map:
+		key := reflect.New(v.Type().Key()).Elem()
+		fillReport(t, key, path+"[key]")
+		elem := reflect.New(v.Type().Elem()).Elem()
+		fillReport(t, elem, path+"[]")
+		v.Set(reflect.MakeMap(v.Type()))
+		v.SetMapIndex(key, elem)
+	case reflect.Struct:
+		if v.Type() == reflect.TypeOf(time.Time{}) {
+			v.Set(reflect.ValueOf(time.Date(2026, 12, 11, 2, 4, 5, 6, time.UTC)))
+			return
+		}
+		for i := 0; i < v.NumField(); i++ {
+			f := v.Type().Field(i)
+			if !f.IsExported() {
+				t.Fatalf("%s.%s is unexported, so nothing ever writes it", path, f.Name)
+			}
+			fillReport(t, v.Field(i), path+"."+f.Name)
+		}
+	default:
+		t.Fatalf("%s is a %s, which this test cannot fill: teach it to, so the field is checked and not skipped", path, v.Kind())
 	}
 }

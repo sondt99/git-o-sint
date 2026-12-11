@@ -25,81 +25,95 @@ func JSON(w io.Writer, r *model.Report) error {
 	return enc.Encode(r)
 }
 
+// ndjsonKinds is every section of a report and the record kind it is written
+// under. It is a table and not a run of loops so that a section cannot be
+// added to the report and quietly left out of the stream: the test
+// TestNDJSONWritesEverySection walks model.Report and fails on a section
+// with no row here. A stream that drops a section without saying so is the
+// failure this whole project is built to avoid, read as an empty truth by
+// whatever consumes it.
+//
+// The one in each row is the slice from a report; a section holding a single
+// record is written through a slice of one.
+var ndjsonKinds = []struct {
+	kind string
+	rows func(r *model.Report) []any
+}{
+	{"profile", func(r *model.Report) []any {
+		if r.Profile == nil {
+			return nil
+		}
+		return []any{r.Profile}
+	}},
+	{"plan", func(r *model.Report) []any {
+		if r.Plan == nil {
+			return nil
+		}
+		return []any{r.Plan}
+	}},
+	{"extras", func(r *model.Report) []any {
+		if r.Extras == nil {
+			return nil
+		}
+		return []any{r.Extras}
+	}},
+	{"org", func(r *model.Report) []any { return ndjsonRows(r.Orgs) }},
+	{"repo", func(r *model.Report) []any { return ndjsonRows(r.Repos) }},
+	{"contrib_year", func(r *model.Report) []any { return ndjsonRows(r.Contribs) }},
+	{"repo_contrib", func(r *model.Report) []any { return ndjsonRows(r.RepoContribs) }},
+	{"commit", func(r *model.Report) []any { return ndjsonRows(r.Commits) }},
+	{"pull_request", func(r *model.Report) []any { return ndjsonRows(r.PRs) }},
+	{"release", func(r *model.Report) []any { return ndjsonRows(r.Releases) }},
+	{"advisory", func(r *model.Report) []any { return ndjsonRows(r.Advisories) }},
+	{"email", func(r *model.Report) []any { return ndjsonRows(r.Emails) }},
+	{"key", func(r *model.Report) []any { return ndjsonRows(r.Keys) }},
+	{"social", func(r *model.Report) []any { return ndjsonRows(r.Social) }},
+	{"identity", func(r *model.Report) []any { return ndjsonRows(r.Identities) }},
+	{"relation", func(r *model.Report) []any { return ndjsonRows(r.Relations) }},
+	{"star", func(r *model.Report) []any { return ndjsonRows(r.Starred) }},
+	{"activity", func(r *model.Report) []any { return ndjsonRows(r.Activity) }},
+	{"mention", func(r *model.Report) []any { return ndjsonRows(r.Mentions) }},
+	{"discussion", func(r *model.Report) []any { return ndjsonRows(r.Discussions) }},
+	{"issue", func(r *model.Report) []any { return ndjsonRows(r.Issues) }},
+	{"elsewhere", func(r *model.Report) []any { return ndjsonRows(r.Presence) }},
+	{"package", func(r *model.Report) []any { return ndjsonRows(r.Packages) }},
+	{"removed_commit", func(r *model.Report) []any { return ndjsonRows(r.Removed) }},
+	{"snapshot", func(r *model.Report) []any { return ndjsonRows(r.Snapshots) }},
+	{"web_mention", func(r *model.Report) []any { return ndjsonRows(r.WebMentions) }},
+	{"gist", func(r *model.Report) []any { return ndjsonRows(r.Gists) }},
+	{"stat", func(r *model.Report) []any { return ndjsonRows(r.Stats) }},
+	{"warning", func(r *model.Report) []any { return ndjsonRows(r.Warnings) }},
+}
+
+// ndjsonRows widens a section to the slice the table hands back.
+func ndjsonRows[T any](in []T) []any {
+	out := make([]any, len(in))
+	for i := range in {
+		out[i] = in[i]
+	}
+	return out
+}
+
+// NDJSONKinds returns the record kind each section is written under, in the
+// order the stream writes them.
+func NDJSONKinds() []string {
+	out := make([]string, 0, len(ndjsonKinds))
+	for _, k := range ndjsonKinds {
+		out = append(out, k.kind)
+	}
+	return out
+}
+
 // NDJSON writes one JSON object per line, each tagged with its record kind so
-// the stream can be split by type downstream.
+// the stream can be split by type downstream. Every section of the report is
+// written: see ndjsonKinds.
 func NDJSON(w io.Writer, r *model.Report) error {
 	enc := json.NewEncoder(w)
-	emit := func(kind string, v any) error {
-		return enc.Encode(map[string]any{"kind": kind, "target": r.Target, "record": v})
-	}
-	if r.Profile != nil {
-		if err := emit("profile", r.Profile); err != nil {
-			return err
-		}
-	}
-	for _, v := range r.Orgs {
-		if err := emit("org", v); err != nil {
-			return err
-		}
-	}
-	for _, v := range r.Repos {
-		if err := emit("repo", v); err != nil {
-			return err
-		}
-	}
-	for _, v := range r.Contribs {
-		if err := emit("contrib_year", v); err != nil {
-			return err
-		}
-	}
-	for _, v := range r.RepoContribs {
-		if err := emit("repo_contrib", v); err != nil {
-			return err
-		}
-	}
-	for _, v := range r.Commits {
-		if err := emit("commit", v); err != nil {
-			return err
-		}
-	}
-	for _, v := range r.PRs {
-		if err := emit("pull_request", v); err != nil {
-			return err
-		}
-	}
-	for _, v := range r.Releases {
-		if err := emit("release", v); err != nil {
-			return err
-		}
-	}
-	for _, v := range r.Advisories {
-		if err := emit("advisory", v); err != nil {
-			return err
-		}
-	}
-	for _, v := range r.Emails {
-		if err := emit("email", v); err != nil {
-			return err
-		}
-	}
-	for _, v := range r.Keys {
-		if err := emit("key", v); err != nil {
-			return err
-		}
-	}
-	for _, v := range r.Identities {
-		if err := emit("identity", v); err != nil {
-			return err
-		}
-	}
-	for _, v := range r.Gists {
-		if err := emit("gist", v); err != nil {
-			return err
-		}
-	}
-	for _, v := range r.Warnings {
-		if err := emit("warning", v); err != nil {
-			return err
+	for _, k := range ndjsonKinds {
+		for _, v := range k.rows(r) {
+			if err := enc.Encode(map[string]any{"kind": k.kind, "target": r.Target, "record": v}); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

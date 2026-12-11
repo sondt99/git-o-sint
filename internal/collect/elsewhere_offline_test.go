@@ -1109,3 +1109,79 @@ func TestGravatarAddresses(t *testing.T) {
 		t.Errorf("addresses = %v, want %s", got, want)
 	}
 }
+
+// TestCratesIsAskedOnceForTheWholeScan: both collectors that need the
+// account's crates.io record share one lookup. Asking twice costs one
+// request and tells crates.io twice which account is being looked up, which
+// is the disclosure --no-external exists to control.
+func TestCratesIsAskedOnceForTheWholeScan(t *testing.T) {
+	out := newFakeOutside(t)
+	out.lenient = true
+	out.on("crates.io", "/api/v1/users/target").reply(http.StatusOK,
+		`{"user":{"id":9,"login":"target","name":"A Name","avatar":"https://avatars.githubusercontent.com/u/1?v=4","url":"https://github.com/target"}}`)
+	out.on("crates.io", "/api/v1/crates").reply(http.StatusOK, `{"crates":[],"meta":{"total":0}}`)
+
+	task := NewTask(anonymousClient(t, newFakeGitHub(t)), "target", DefaultOptions())
+	task.SetProfile(model.Profile{Login: "target", ID: 1})
+	out.attach(task)
+
+	if err := runCollector(task, Elsewhere{}); err != nil {
+		t.Fatalf("Elsewhere: %v", err)
+	}
+	first := len(out.requestsTo("crates.io"))
+	if err := runCollector(task, Packages{}); err != nil {
+		t.Fatalf("Packages: %v", err)
+	}
+	// Packages still lists the crates; what it must not do is look the
+	// account up a second time.
+	users := 0
+	for _, r := range out.requestsTo("crates.io") {
+		if strings.HasPrefix(r.Path, "/api/v1/users/") {
+			users++
+		}
+	}
+	if users != 1 {
+		t.Errorf("crates.io was asked about the account %d times, want once for the whole scan", users)
+	}
+	if len(out.requestsTo("crates.io")) <= first {
+		t.Error("the second collector made no request at all, so this test proves nothing")
+	}
+
+	// The answer is shared through the task, not through a package level
+	// cache that would leak between scans.
+	other := NewTask(anonymousClient(t, newFakeGitHub(t)), "target", DefaultOptions())
+	if _, ok := other.Asked(cratesAnswerKey); ok {
+		t.Error("a fresh scan already holds the previous scan's answer")
+	}
+}
+
+// TestASharedAnswerIsKeptEvenWhenItFailed: a service that failed is not
+// asked again by the next collector. It would most likely fail again, and
+// would disclose the name a second time.
+func TestASharedAnswerIsKeptEvenWhenItFailed(t *testing.T) {
+	out := newFakeOutside(t)
+	out.lenient = true
+	out.on("crates.io", "/api/v1/users/target").reply(http.StatusInternalServerError, `{"errors":[]}`)
+
+	task := NewTask(anonymousClient(t, newFakeGitHub(t)), "target", DefaultOptions())
+	out.attach(task)
+	if err := runCollector(task, Elsewhere{}); err != nil {
+		t.Fatalf("Elsewhere: %v", err)
+	}
+	if err := runCollector(task, Packages{}); err != nil {
+		t.Fatalf("Packages: %v", err)
+	}
+	users := 0
+	for _, r := range out.requestsTo("crates.io") {
+		if strings.HasPrefix(r.Path, "/api/v1/users/") {
+			users++
+		}
+	}
+	if users != 1 {
+		t.Errorf("a failed lookup was repeated: crates.io was asked %d times", users)
+	}
+	// Both collectors must still say the registry could not be read.
+	if !hasGap(task.Report(), "packages", "crates.io") {
+		t.Errorf("the second collector reports nothing about the failure: %v", gapsOf(task.Report(), "packages"))
+	}
+}

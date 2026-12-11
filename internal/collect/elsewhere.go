@@ -410,7 +410,32 @@ var cratesName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,38}$`)
 // holder gives it up, so a record crates.io made for an earlier holder can
 // still answer to the name. The id does not change hands, so when the profile
 // was read the two ids are compared and a different one is an earlier holder.
+// cratesAnswer is what one lookup of the crates.io user endpoint said. Both
+// collectors that need it share the first one: see Task.Asked.
+type cratesAnswer struct {
+	acct cratesAccount
+	err  error
+}
+
+// cratesAnswerKey names the question, not the collector.
+const cratesAnswerKey = "crates.io/users"
+
 func lookupCratesAccount(ctx context.Context, t *Task) (cratesAccount, error) {
+	if v, ok := t.Asked(cratesAnswerKey); ok {
+		if a, ok := v.(cratesAnswer); ok {
+			return a.acct, a.err
+		}
+	}
+	acct, err := askCratesAccount(ctx, t)
+	// Not recorded on a cancellation: nothing was learned, and the next
+	// scan must be free to ask.
+	if ctx.Err() == nil {
+		t.Answered(cratesAnswerKey, cratesAnswer{acct: acct, err: err})
+	}
+	return acct, err
+}
+
+func askCratesAccount(ctx context.Context, t *Task) (cratesAccount, error) {
 	var res cratesUserJSON
 	err := t.Outside.GetJSON(ctx, "https://crates.io/api/v1/users/"+url.PathEscape(t.Target), &res)
 	if errors.Is(err, outside.ErrNotFound) {

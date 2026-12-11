@@ -208,6 +208,12 @@ type Task struct {
 	report model.Report
 	// current is the collector now running, stamped onto the counters it adds.
 	current string
+	// answers holds what one outside service said about this account, so a
+	// second collector needing the same answer does not ask again. Asking
+	// twice costs little in requests and tells that service twice which
+	// account is being looked up, which is the thing --no-external exists
+	// to control.
+	answers map[string]any
 	// privateDropped counts private repositories refused at the door.
 	privateDropped int
 	privateWarned  bool
@@ -221,6 +227,7 @@ func NewTask(c *ghclient.Client, target string, opts Options) *Task {
 	return &Task{
 		Client:  c,
 		Outside: outside.New(),
+		answers: map[string]any{},
 		Target:  target,
 		Opts:    opts,
 		report: model.Report{
@@ -603,6 +610,28 @@ func (t *Task) SetWebMentions(v []model.WebMention) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.report.WebMentions = v
+}
+
+// Asked returns what a collector recorded under key, and whether anything
+// was recorded. The key names the question, not the collector: two
+// collectors asking the same service the same thing share one answer.
+func (t *Task) Asked(key string) (any, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	v, ok := t.answers[key]
+	return v, ok
+}
+
+// Answered records what a service said, for the next collector that needs
+// it. A failure is recorded too: asking again would most likely fail again,
+// and would disclose the name a second time.
+func (t *Task) Answered(key string, v any) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.answers == nil {
+		t.answers = map[string]any{}
+	}
+	t.answers[key] = v
 }
 
 // SnapshotSocial returns the social accounts the profile lists.
