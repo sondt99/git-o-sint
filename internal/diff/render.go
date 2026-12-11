@@ -101,11 +101,19 @@ func (m *md) caveats(r Result) {
 }
 
 func (m *md) repos(c RepoChanges) {
-	if len(c.Added)+len(c.Removed) == 0 {
+	if len(c.Added)+len(c.Removed)+len(c.Renamed) == 0 {
 		return
 	}
 	m.line("## Repositories")
 	m.line("")
+	if len(c.Renamed) > 0 {
+		m.line("**Renamed or transferred: %d.** The same repository under another name. "+
+			"GitHub's own number for it did not change, which is how it is known to be one repository and not two.", len(c.Renamed))
+		m.line("")
+		m.bullets(lines(c.Renamed, func(r RepoRename) string {
+			return escape(r.From.FullName) + " is now " + repoLine(r.To)
+		}))
+	}
 	if len(c.Added) > 0 {
 		m.line("**Newly visible: %d.** A repository comes into view when it is created, made public, renamed or transferred in. "+
 			"Its creation date tells a new one from an old one that surfaced.%s", len(c.Added),

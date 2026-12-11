@@ -39,6 +39,7 @@ type licensePayload struct {
 
 // userRepoPayload mirrors one entry of GET /users/{login}/repos.
 type userRepoPayload struct {
+	ID          int64    `json:"id"`
 	FullName    string   `json:"full_name"`
 	Name        string   `json:"name"`
 	Description string   `json:"description"`
@@ -122,6 +123,7 @@ func (c Repos) Collect(ctx context.Context, t *Task) error {
 			note = "listed among the account's repositories as one it was added to. It belongs to " + owner
 		}
 		owned = append(owned, model.Repo{
+			ID:            r.ID,
 			FullName:      r.FullName,
 			Owner:         owner,
 			Name:          r.Name,

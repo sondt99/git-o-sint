@@ -1276,3 +1276,67 @@ func TestJSONIsTheResult(t *testing.T) {
 		t.Errorf("an empty caveat list should be [] and not null:\n%s", buf.String())
 	}
 }
+
+// TestRenamedRepositoryIsOneRepository pins what a real comparison got
+// wrong: a repository transferred from an organization to the account showed
+// as one repository gone and an unrelated one arrived, with the reader told
+// the first "can mean deleted, renamed, transferred or made private". The
+// scans hold what it takes to say which.
+func TestRenamedRepositoryIsOneRepository(t *testing.T) {
+	created := time.Date(2025, 6, 27, 0, 0, 0, 0, time.UTC)
+	from, to := pair()
+	from.Repos = append(from.Repos, model.Repo{ID: 77, FullName: "acme-corp/scanner", Relation: "owned", CreatedAt: created, Prov: stated()})
+	to.Repos = append(to.Repos, model.Repo{ID: 77, FullName: "target/scanner", Relation: "owned", CreatedAt: created, Prov: stated()})
+
+	res := Compare(from, to)
+	if len(res.Repos.Renamed) != 1 || res.Repos.Renamed[0].From.FullName != "acme-corp/scanner" || res.Repos.Renamed[0].To.FullName != "target/scanner" {
+		t.Fatalf("renamed = %+v, want the one repository under its two names", res.Repos.Renamed)
+	}
+	if len(res.Repos.Added) != 0 || len(res.Repos.Removed) != 0 {
+		t.Errorf("a rename is also listed as added %+v and removed %+v", res.Repos.Added, res.Repos.Removed)
+	}
+	if !res.Changed() {
+		t.Error("a rename is a change and the comparison says nothing changed")
+	}
+	var buf bytes.Buffer
+	if err := Markdown(&buf, res); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "Renamed or transferred: 1") || !strings.Contains(buf.String(), "acme-corp/scanner is now target/scanner") {
+		t.Errorf("the written account does not say it:\n%s", buf.String())
+	}
+}
+
+// TestSameNameIsNotEnoughToCallItARename: the claim rests on the id and on
+// nothing else. Reports stored before ids were kept have none, and for them
+// a matching name and date stay what they are, a coincidence the reader can
+// see for themselves.
+func TestSameNameIsNotEnoughToCallItARename(t *testing.T) {
+	created := time.Date(2025, 6, 27, 0, 0, 0, 0, time.UTC)
+	cases := map[string][2]int64{
+		"neither scan has an id":   {0, 0},
+		"only the older scan has":  {77, 0},
+		"only the newer scan has":  {0, 77},
+		"the ids are not the same": {77, 78},
+	}
+	for name, ids := range cases {
+		t.Run(name, func(t *testing.T) {
+			from, to := pair()
+			from.Repos = append(from.Repos, model.Repo{ID: ids[0], FullName: "acme-corp/scanner", Relation: "owned", CreatedAt: created, Prov: stated()})
+			to.Repos = append(to.Repos, model.Repo{ID: ids[1], FullName: "target/scanner", Relation: "owned", CreatedAt: created, Prov: stated()})
+			res := Compare(from, to)
+			if len(res.Repos.Renamed) != 0 {
+				t.Errorf("a rename was claimed without a shared id: %+v", res.Repos.Renamed)
+			}
+			if len(res.Repos.Added) != 1 || len(res.Repos.Removed) != 1 {
+				t.Errorf("added %+v, removed %+v, want one of each", res.Repos.Added, res.Repos.Removed)
+			}
+		})
+	}
+	// The same id under the same name is no change at all.
+	from, to := pair()
+	from.Repos[0].ID, to.Repos[0].ID = 5, 5
+	if res := Compare(from, to); res.Changed() {
+		t.Errorf("an unchanged repository with an id reads as a change: %+v", res.Repos)
+	}
+}

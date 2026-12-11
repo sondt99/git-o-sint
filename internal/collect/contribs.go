@@ -77,6 +77,7 @@ const contribReposQuery = `query($u:String!){
     repositoriesContributedTo(first:100, includeUserRepositories:false, contributionTypes:[COMMIT,PULL_REQUEST,REPOSITORY]){
       totalCount
       nodes{
+        databaseId
         nameWithOwner
         description
         homepageUrl
@@ -136,6 +137,7 @@ type contribYearResult struct {
 
 // contribRepoNode is one node of repositoriesContributedTo.
 type contribRepoNode struct {
+	DatabaseID     int64     `json:"databaseId"`
 	NameWithOwner  string    `json:"nameWithOwner"`
 	Description    string    `json:"description"`
 	HomepageURL    string    `json:"homepageUrl"`
@@ -581,6 +583,7 @@ func (c Contribs) crossCheck(ctx context.Context, t *Task, seen map[string]struc
 func contribRepoToModel(n contribRepoNode) model.Repo {
 	owner, name := contribSplitFullName(n.NameWithOwner)
 	r := model.Repo{
+		ID:          n.DatabaseID,
 		FullName:    n.NameWithOwner,
 		Owner:       owner,
 		Name:        name,

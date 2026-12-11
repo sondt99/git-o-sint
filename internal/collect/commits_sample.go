@@ -49,6 +49,7 @@ type commitSearchItem struct {
 		Login string `json:"login"`
 	} `json:"author"`
 	Repository struct {
+		ID       int64  `json:"id"`
 		FullName string `json:"full_name"`
 		Fork     bool   `json:"fork"`
 		Private  bool   `json:"private"`
@@ -109,6 +110,7 @@ func (c Commits) sampleBySearch(ctx context.Context, t *Task, alongsideWalk bool
 	// zones counts commits by the UTC offset written into them.
 	zones := make(map[int]int)
 	repoFork := make(map[string]bool)
+	repoID := make(map[string]int64)
 	ownerType := make(map[string]string)
 	total, foreign := 0, 0
 	// answered is set once a search page came back. Until then the total is
@@ -175,6 +177,7 @@ func (c Commits) sampleBySearch(ctx context.Context, t *Task, alongsideWalk bool
 				zones[offset]++
 			}
 			repoFork[it.Repository.FullName] = it.Repository.Fork
+			repoID[it.Repository.FullName] = it.Repository.ID
 			ownerType[it.Repository.FullName] = it.Repository.Owner.Type
 			perRepo[repoYear{it.Repository.FullName, it.Commit.Author.Date.Year()}]++
 		}
@@ -224,7 +227,7 @@ func (c Commits) sampleBySearch(ctx context.Context, t *Task, alongsideWalk bool
 			known[lower] = true
 			owner, name, _ := strings.Cut(key.repo, "/")
 			stubs = append(stubs, model.Repo{
-				FullName: key.repo, Owner: owner, Name: name, Relation: "contributed", Partial: true,
+				ID: repoID[key.repo], FullName: key.repo, Owner: owner, Name: name, Relation: "contributed", Partial: true,
 				Prov: Prov(source, model.Verified,
 					"the account has commits here according to commit search. Stars, language and dates were not fetched, so those fields are unknown rather than zero"),
 			})

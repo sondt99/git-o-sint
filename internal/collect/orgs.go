@@ -43,6 +43,7 @@ type orgDetailPayload struct {
 
 // orgRepoPayload mirrors one entry of GET /orgs/{org}/repos.
 type orgRepoPayload struct {
+	ID          int64    `json:"id"`
 	FullName    string   `json:"full_name"`
 	Name        string   `json:"name"`
 	Description string   `json:"description"`
@@ -167,6 +168,7 @@ func (o Orgs) collectOrgRepos(ctx context.Context, t *Task, org *model.Org) {
 			continue
 		}
 		repos = append(repos, model.Repo{
+			ID:            r.ID,
 			FullName:      r.FullName,
 			Owner:         r.Owner.Login,
 			Name:          r.Name,

@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -121,6 +122,17 @@ type Section struct {
 type RepoChanges struct {
 	Added   []RepoRef `json:"added,omitempty"`
 	Removed []RepoRef `json:"removed,omitempty"`
+	// Renamed holds repositories both scans saw under different names. They
+	// are told from "one removed and one added" by GitHub's id for the
+	// repository, which a rename or a transfer leaves alone, so this is a
+	// claim the scans can support, unlike what became of a removed one.
+	Renamed []RepoRename `json:"renamed,omitempty"`
+}
+
+// RepoRename is one repository under its older name and its newer one.
+type RepoRename struct {
+	From RepoRef `json:"from"`
+	To   RepoRef `json:"to"`
 }
 
 // RepoRef names a repository and says why the report held it.
@@ -776,6 +788,29 @@ func (c *comparer) repos() {
 	from, to := keyed(c.from.r.Repos, repoKey), keyed(c.to.r.Repos, repoKey)
 	gone, fresh, _ := split(from, to)
 
+	// A repository that left under one name and arrived under another, with
+	// the same id, is one repository that was renamed or transferred. It is
+	// taken out of both lists before anything else is decided about them.
+	// Two reports are needed that both recorded ids: an older report has
+	// none, and then nothing is guessed from a matching name or date.
+	arrived := make(map[int64]string, len(fresh))
+	for _, k := range fresh {
+		if id := to[k].ID; id != 0 {
+			arrived[id] = k
+		}
+	}
+	renamed := make(map[string]bool)
+	for _, k := range gone {
+		k2, ok := arrived[from[k].ID]
+		if from[k].ID == 0 || !ok {
+			continue
+		}
+		c.res.Repos.Renamed = append(c.res.Repos.Renamed, RepoRename{From: repoRef(from[k]), To: repoRef(to[k2])})
+		renamed[k], renamed[k2] = true, true
+	}
+	gone = slices.DeleteFunc(gone, func(k string) bool { return renamed[k] })
+	fresh = slices.DeleteFunc(fresh, func(k string) bool { return renamed[k] })
+
 	units := []unit{unitOwnedRepos, unitOrgRepos, unitSeenRepos}
 	nFrom, nTo := countBy(from, repoUnit), countBy(to, repoUnit)
 	cov := make(map[string]coverage, len(units))
@@ -807,6 +842,9 @@ func (c *comparer) repos() {
 	// and vanishing.
 	namedFrom, namedTo := contributedTo(c.from.r), contributedTo(c.to.r)
 	changed := make(map[string]bool)
+	for _, r := range c.res.Repos.Renamed {
+		changed[repoUnit(to[strings.ToLower(r.To.FullName)]).id] = true
+	}
 	for _, k := range gone {
 		u := repoUnit(from[k])
 		if namedTo[k] || !cov[u.id].to {

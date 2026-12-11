@@ -80,6 +80,11 @@ type Repo struct {
 	CreatedAt     time.Time      `json:"created_at"`
 	UpdatedAt     time.Time      `json:"updated_at"`
 	PushedAt      time.Time      `json:"pushed_at"`
+	// ID is GitHub's number for the repository. It stays the same when the
+	// repository is renamed or handed to another owner, which its name does
+	// not, so it is what tells "renamed" from "one gone and another new".
+	// Zero when the source that listed the repository did not give it.
+	ID int64 `json:"id,omitempty"`
 	// Relation records why this repo is in the report: "owned", "org",
 	// "contributed", or "collaborator" for another account's repository the
 	// target was added to.
