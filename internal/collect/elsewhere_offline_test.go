@@ -1185,3 +1185,94 @@ func TestASharedAnswerIsKeptEvenWhenItFailed(t *testing.T) {
 		t.Errorf("the second collector reports nothing about the failure: %v", gapsOf(task.Report(), "packages"))
 	}
 }
+
+// TestKeybaseProofTypesThatWereMeasured: the eight types this tool has
+// measured are filed under a service name it chose, and nothing says the
+// shape is a guess.
+func TestKeybaseProofTypesThatWereMeasured(t *testing.T) {
+	for kind, want := range map[string]string{
+		"twitter": "twitter", "github": "github", "reddit": "reddit",
+		"hackernews": "hackernews", "facebook": "facebook", "coinbase": "coinbase",
+		"dns": "website", "generic_web_site": "website",
+		// The type arrives in whatever case the answer used.
+		"TWITTER": "twitter", " Reddit ": "reddit",
+	} {
+		got, measured := keybasePlatform(keybaseProof{Type: kind})
+		if got != want || !measured {
+			t.Errorf("keybasePlatform(%q) = %q, measured=%v, want %q, measured", kind, got, measured, want)
+		}
+	}
+}
+
+// TestKeybaseProofTypeNeverMeasured: a Mastodon proof is the case this is
+// about. Keybase's web API does not accept "mastodon" as a proof field at
+// all, so no account could be found carrying one and the shape is unknown.
+// Such a proof is still a proof, because Keybase checked it; what the row is
+// filed under is a reading, and the report has to say so rather than let it
+// pass for a measured fact.
+func TestKeybaseProofTypeNeverMeasured(t *testing.T) {
+	for _, tc := range []struct {
+		kind, group, want string
+	}{
+		{"generic_social", "mastodon", "mastodon"},
+		{"generic_social", "pixelfed", "pixelfed"},
+		// A generic site proof names the host in the group, and a host is
+		// not a service name.
+		{"generic_web_site", "web:example.com", "website"},
+		{"generic_social", "web:example.com", "website"},
+		{"generic_social", "", "generic_social"},
+		{"something_new", "", "something_new"},
+	} {
+		got, measured := keybasePlatform(keybaseProof{Type: tc.kind, Group: tc.group})
+		if got != tc.want {
+			t.Errorf("keybasePlatform(%q, group %q) = %q, want %q", tc.kind, tc.group, got, tc.want)
+		}
+		// generic_web_site is measured; everything else here is not.
+		if wantMeasured := tc.kind == "generic_web_site"; measured != wantMeasured {
+			t.Errorf("keybasePlatform(%q) measured = %v, want %v", tc.kind, measured, wantMeasured)
+		}
+	}
+}
+
+// TestKeybaseUnmeasuredProofSaysSo: the caveat reaches the report, in the
+// row's own provenance and once as a note, so a reader of either sees it.
+func TestKeybaseUnmeasuredProofSaysSo(t *testing.T) {
+	out := newFakeOutside(t)
+	out.lenient = true
+	out.on("keybase.io", "/_/api/1.0/user/lookup.json").reply(http.StatusOK, `{
+	  "status":{"code":0,"name":"OK"},
+	  "them":[{"basics":{"username":"target_kb"},"profile":{},"proofs_summary":{"all":[
+	    {"proof_type":"github","nametag":"target","state":1,"service_url":"https://github.com/target"},
+	    {"proof_type":"twitter","nametag":"target","state":1,"service_url":"https://twitter.com/target"},
+	    {"proof_type":"generic_social","presentation_group":"mastodon","nametag":"target","state":1,"service_url":"https://social.example.org/@target"}
+	  ]}}]}`)
+
+	task := NewTask(anonymousClient(t, newFakeGitHub(t)), "target", DefaultOptions())
+	out.attach(task)
+	if err := runCollector(task, Elsewhere{}); err != nil {
+		t.Fatalf("Elsewhere: %v", err)
+	}
+	report := task.Report()
+	rows := map[string]model.Presence{}
+	for _, p := range report.Presence {
+		rows[p.Platform] = p
+	}
+	m, ok := rows["mastodon"]
+	if !ok {
+		t.Fatalf("the proof was dropped: %v", rows)
+	}
+	// Keybase checked it, so it is still a proof and still verified.
+	if m.Basis != model.BasisProof || m.Prov.Confidence != model.Verified {
+		t.Errorf("an unmeasured proof was demoted: basis=%q confidence=%q", m.Basis, m.Prov.Confidence)
+	}
+	if !strings.Contains(m.Prov.Note, "generic_social") || !strings.Contains(m.Prov.Note, "may be wrong") {
+		t.Errorf("the row does not say its service name is a reading: %q", m.Prov.Note)
+	}
+	// The measured one carries no such caveat.
+	if w, ok := rows["twitter"]; !ok || strings.Contains(w.Prov.Note, "may be wrong") {
+		t.Errorf("a measured proof carries the caveat: %+v", w)
+	}
+	if !hasNote(report, "elsewhere", "1 Keybase proof(s) are of a type this tool has never measured") {
+		t.Errorf("the report does not say so once: %v", report.Warnings)
+	}
+}

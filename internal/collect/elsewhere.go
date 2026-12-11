@@ -264,7 +264,11 @@ func (e Elsewhere) keybase(ctx context.Context, t *Task) (elsewhereAnswer, error
 			unverified++
 			continue
 		}
-		ans.rows = append(ans.rows, keybaseRows(u, t.Target)...)
+		found, unmeasured := keybaseRows(u, t.Target)
+		ans.rows = append(ans.rows, found...)
+		if unmeasured > 0 {
+			t.Note(e.Name(), "%d Keybase proof(s) are of a type this tool has never measured. Keybase checked them, so they are proofs, but the service each one is filed under is read from the answer and may be wrong", unmeasured)
+		}
 	}
 	if unverified > 0 {
 		ans.setAside = true
@@ -279,10 +283,13 @@ func (e Elsewhere) keybase(ctx context.Context, t *Task) (elsewhereAnswer, error
 // keybaseRows turns one Keybase user, already known to have proved the GitHub
 // account, into the Keybase account itself and one row for each of its other
 // verified proofs.
-func keybaseRows(u keybaseUser, target string) []model.Presence {
+// keybaseRows turns one Keybase user into presence rows. unmeasured counts
+// the proofs whose type this tool has never seen, so the collector can say
+// so once rather than leaving the caveat only in each row's provenance.
+func keybaseRows(u keybaseUser, target string) (rows []model.Presence, unmeasured int) {
 	name := u.Basics.Username
 	detail := elsewhereJoin(elsewhereLabel("location", u.Profile.Location), elsewhereLabel("bio", elsewhereClip(u.Profile.Bio, elsewhereBioMax)))
-	rows := []model.Presence{{
+	rows = []model.Presence{{
 		Platform: "keybase", Handle: name, URL: "https://keybase.io/" + name,
 		Name: strings.TrimSpace(u.Profile.FullName), Detail: detail,
 		Basis: model.BasisProof, Via: "keybase",
@@ -298,7 +305,7 @@ func keybaseRows(u keybaseUser, target string) []model.Presence {
 		if p.State != keybaseProofOK {
 			continue
 		}
-		platform := keybasePlatform(p)
+		platform, measured := keybasePlatform(p)
 		handle := strings.TrimSpace(p.Nametag)
 		if platform == "" || handle == "" {
 			continue
@@ -329,33 +336,72 @@ func keybaseRows(u keybaseUser, target string) []model.Presence {
 		if how != "" {
 			detail = "checked by Keybase through " + how
 		}
+		note := "proved to Keybase by the user " + name + ", whose proof of the GitHub account is verified. Keybase checked this proof, this tool did not"
+		if !measured {
+			// The proof is still a proof: Keybase checked it and says so.
+			// What is uncertain is only the name this row is filed under,
+			// read from a proof shape this tool has never seen.
+			note += ". Keybase calls this proof type " + strconv.Quote(strings.TrimSpace(p.Type)) +
+				", which is not one of the types this tool has measured, so the service it is filed under is read from the answer and may be wrong"
+			unmeasured++
+		}
 		at[key] = len(rows)
 		rows = append(rows, model.Presence{
 			Platform: platform, Handle: handle, URL: elsewhereWebURL(p.ServiceURL), Detail: detail,
 			Basis: model.BasisProof, Via: "keybase",
-			Prov: Prov(elsewhereKeybaseSource, model.Verified,
-				"proved to Keybase by the user "+name+", whose proof of the GitHub account is verified. Keybase checked this proof, this tool did not"),
+			Prov: Prov(elsewhereKeybaseSource, model.Verified, note),
 		})
 	}
-	return rows
+	return rows, unmeasured
 }
 
-// keybasePlatform names the service a proof is about. The types seen on
-// 2026-12-11 were twitter, github, reddit, hackernews, generic_web_site and
-// dns. Keybase also has proofs for services it does not know by name, which
-// no account looked at carried: for those the group Keybase shows the proof
-// under is the nearest thing to a service name the answer has.
-func keybasePlatform(p keybaseProof) string {
+// keybaseKnownTypes are the proof types this tool has measured, each with
+// the platform name it is recorded under.
+//
+// Measured on 2026-12-11. Six were seen on live accounts: twitter, github,
+// reddit, hackernews, dns and generic_web_site. Two more were established a
+// different way: Keybase's own user lookup accepts "facebook" and "coinbase"
+// as proof fields and answers OK, which is Keybase saying it has such
+// proofs, while "mastodon", "gitlab" and "generic_social" are refused with
+// MISSING_PARAMETER. So Keybase's web API deals in a small closed set of
+// services, and a Mastodon proof is not one of them at this level, whatever
+// the desktop client offers.
+//
+// A type outside this table is handled, but the platform it is filed under
+// is then a reading of a shape nobody has seen, and says so: see
+// keybasePlatform.
+var keybaseKnownTypes = map[string]string{
+	"twitter":          "twitter",
+	"github":           "github",
+	"reddit":           "reddit",
+	"hackernews":       "hackernews",
+	"facebook":         "facebook",
+	"coinbase":         "coinbase",
+	"dns":              "website",
+	"generic_web_site": "website",
+}
+
+// keybasePlatform names the service a proof is about, and says whether the
+// name rests on a measured shape. For a type never seen, the group Keybase
+// shows the proof under is the nearest thing to a service name the answer
+// has, and it is a guess.
+func keybasePlatform(p keybaseProof) (platform string, measured bool) {
 	kind := strings.ToLower(strings.TrimSpace(p.Type))
-	switch {
-	case kind == "generic_web_site", kind == "dns":
-		return "website"
-	case strings.HasPrefix(kind, "generic_"):
-		if group := strings.ToLower(strings.TrimSpace(p.Group)); group != "" && !strings.HasPrefix(group, "web:") {
-			return group
+	if name, ok := keybaseKnownTypes[kind]; ok {
+		return name, true
+	}
+	// A generic proof names its service in the group, as "web:example.com"
+	// for a site or the service's own name otherwise.
+	if strings.HasPrefix(kind, "generic_") {
+		group := strings.ToLower(strings.TrimSpace(p.Group))
+		switch {
+		case strings.HasPrefix(group, "web:"):
+			return "website", false
+		case group != "":
+			return group, false
 		}
 	}
-	return kind
+	return kind, false
 }
 
 // cratesVerdict is what the crates.io account of the target's name turned
