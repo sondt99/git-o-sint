@@ -232,4 +232,4 @@ This aggregates public data into a profile of a real person, and the aggregation
 
 ## License
 
-MIT
+MIT. See [LICENSE](LICENSE).
