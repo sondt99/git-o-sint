@@ -116,7 +116,11 @@ func (e Emails) Collect(ctx context.Context, t *Task) error {
 		}
 	}
 	if len(thirdParty) > 0 {
-		t.Warn(e.Name(), "%d distinct third party co-author address(es) were seen on the target's commits and deliberately not recorded, because they belong to other people", len(thirdParty))
+		// Worded to say exactly what was and was not done. It used to say
+		// the addresses were "deliberately not recorded", while every one
+		// of them sat in the commit messages and trailers of the same
+		// report.
+		t.Note(e.Name(), "%d distinct co-author address(es) belonging to other people were seen on the target's commits. They are not listed among the account's addresses and were not searched for. They do remain where they were written: in the commit messages and co-author trailers this report quotes", len(thirdParty))
 	}
 
 	merged := set.Emails()
@@ -243,6 +247,16 @@ func (e Emails) pivot(ctx context.Context, t *Task, prof *model.Profile, emails 
 	for _, em := range emails {
 		if !em.NoReply || em.UserID == 0 || em.UserID == targetID {
 			continue
+		}
+		// With no profile in the report the target's id is unknown, and
+		// every id then looks like somebody else's. The address also names
+		// its account, so the target's own is recognised by that: without
+		// this a scan of the emails alone listed the target as another
+		// account of the target.
+		if local, _, ok := strings.Cut(em.Address, "@"); ok {
+			if _, name, found := strings.Cut(local, "+"); found && strings.EqualFold(name, t.Target) {
+				continue
+			}
 		}
 		login, name := emailResolveUserID(ctx, t, em.UserID)
 		if login == "" {

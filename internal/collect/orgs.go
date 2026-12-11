@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sondt99/gosint/internal/ghclient"
 	"github.com/sondt99/gosint/internal/model"
 )
 
@@ -76,13 +75,13 @@ func (o Orgs) Collect(ctx context.Context, t *Task) error {
 	listPath := "/users/" + login + "/orgs"
 
 	t.Say(o.Name(), "listing public organization memberships")
-	listed, err := ghclient.PaginateInto[orgListPayload](ctx, t.Client, listPath, 0)
+	listed, _, err := readList[orgListPayload](ctx, t, o.Name(), "the list of public organizations", listPath, 0)
 	if err != nil {
 		return fmt.Errorf("orgs: cannot list %s: %w", listPath, err)
 	}
 	if len(listed) == 0 {
 		// An empty list is ambiguous: it means "none public", not "none".
-		t.Warn(o.Name(), "no public organization memberships: GitHub hides private memberships by default, so this is a floor and not a count")
+		t.Note(o.Name(), "no public organization memberships: GitHub hides private memberships by default, so this is a floor and not a count")
 		return nil
 	}
 
@@ -150,7 +149,7 @@ func (o Orgs) enrich(ctx context.Context, t *Task, org *model.Org) {
 // somebody else's confidential data.
 func (o Orgs) collectOrgRepos(ctx context.Context, t *Task, org *model.Org) {
 	path := "/orgs/" + url.PathEscape(org.Login) + "/repos?type=public"
-	raw, err := ghclient.PaginateInto[orgRepoPayload](ctx, t.Client, path, 0)
+	raw, _, err := readList[orgRepoPayload](ctx, t, o.Name(), "repositories of "+org.Login, path, 0)
 	if err != nil {
 		t.Warn(o.Name(), "org repo listing incomplete for %s (%s): %v", org.Login, path, err)
 		return
@@ -194,7 +193,7 @@ func (o Orgs) collectOrgRepos(ctx context.Context, t *Task, org *model.Org) {
 		})
 	}
 	if dropped > 0 {
-		t.Warn(o.Name(), "dropped %d private repository/repositories from %s: they are visible only because the scanning token is a member of that organization, and they are not the target's public exposure", dropped, org.Login)
+		t.Withheld(o.Name(), "dropped %d private repository/repositories from %s: they are visible only because the scanning token is a member of that organization, and they are not the target's public exposure", dropped, org.Login)
 	}
 	org.RepoCount = len(repos)
 	t.AddRepos(repos...)
@@ -323,7 +322,7 @@ func MergeInferredOrgs(t *Task) {
 	}
 	t.AddOrgs(out...)
 	t.Say(collector, "inferred %d undeclared organization relationship(s)", len(out))
-	t.Warn(collector, "%d organization(s) were inferred from the commit trail rather than listed by GitHub: treat them as leads, not as confirmed memberships", len(out))
+	t.Note(collector, "%d organization(s) were inferred from the commit trail rather than listed by GitHub: treat them as leads, not as confirmed memberships", len(out))
 }
 
 // splitRepo splits an "owner/name" identifier. Anything else is skipped rather

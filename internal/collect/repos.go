@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/sondt99/gosint/internal/dedupe"
-	"github.com/sondt99/gosint/internal/ghclient"
 	"github.com/sondt99/gosint/internal/model"
 )
 
@@ -83,12 +82,17 @@ func (c Repos) Collect(ctx context.Context, t *Task) error {
 	}
 
 	t.Say(c.Name(), "listing owned repositories")
-	raw, err := ghclient.PaginateInto[userRepoPayload](ctx, t.Client, path, maxPages)
+	raw, more, err := readList[userRepoPayload](ctx, t, c.Name(), "the repository list", path, maxPages)
 	if err != nil {
 		return fmt.Errorf("repos: cannot list %s: %w", path, err)
 	}
 
-	capped := false
+	// The list was cut when GitHub had another page to give, or when the
+	// last page read ran past the cap. Counting rows alone misses the first
+	// case whenever the cap is a whole number of pages, which it is in every
+	// scan with no token (100), so those scans cut a larger account off
+	// without a word.
+	capped := more
 	if t.Opts.MaxRepos > 0 && len(raw) > t.Opts.MaxRepos {
 		raw = raw[:t.Opts.MaxRepos]
 		capped = true
@@ -107,6 +111,15 @@ func (c Repos) Collect(ctx context.Context, t *Task) error {
 		license := ""
 		if r.License != nil {
 			license = r.License.SPDXID
+		}
+		// The listing is asked for with type=all, which is the repositories
+		// the account owns and the ones it was added to as a collaborator.
+		// Only the first kind is the account's own: filed as owned, another
+		// person's repository lent its stars and its language to the target.
+		relation, note := "owned", "repository owned by the target account"
+		if !strings.EqualFold(owner, t.Target) {
+			relation = "collaborator"
+			note = "listed among the account's repositories as one it was added to. It belongs to " + owner
 		}
 		owned = append(owned, model.Repo{
 			FullName:      r.FullName,
@@ -130,8 +143,8 @@ func (c Repos) Collect(ctx context.Context, t *Task) error {
 			CreatedAt:     r.CreatedAt,
 			UpdatedAt:     r.UpdatedAt,
 			PushedAt:      r.PushedAt,
-			Relation:      "owned",
-			Prov:          Prov("GET /users/"+t.Target+"/repos", model.Verified, "repository owned by the target account"),
+			Relation:      relation,
+			Prov:          Prov("GET /users/"+t.Target+"/repos", model.Verified, note),
 		})
 	}
 	if capped {
@@ -143,9 +156,12 @@ func (c Repos) Collect(ctx context.Context, t *Task) error {
 		c.fetchLanguages(ctx, t, owned)
 	}
 
-	merged := c.merge(t, owned)
-	t.SetRepos(merged)
-	c.emitStats(t, merged)
+	t.SetRepos(c.merge(t, owned))
+	// Counted from what the report now holds, not from what was handed to
+	// it. The report refuses private repositories, and counting the list as
+	// it stood before gave a private repository's stars and language to the
+	// public totals.
+	c.emitStats(t, t.SnapshotRepos())
 	return nil
 }
 
@@ -158,7 +174,7 @@ func (c Repos) fetchLanguages(ctx context.Context, t *Task, repos []model.Repo) 
 	if len(repos) == 0 {
 		return
 	}
-	t.Warn(c.Name(), "FetchLanguages is on: this spends %d extra core API calls, one per owned repository", len(repos))
+	t.Note(c.Name(), "FetchLanguages is on: this spends %d extra core API calls, one per owned repository", len(repos))
 	t.Say(c.Name(), "fetching language breakdown for %d repositories", len(repos))
 
 	idx := make(chan int)
@@ -239,7 +255,7 @@ func (c Repos) merge(t *Task, owned []model.Repo) []model.Repo {
 
 	filtered := dedupe.FilterRepos(filterable, t.Target, t.Opts.IncludeForks)
 	if dropped := len(filterable) - len(filtered); dropped > 0 && !t.Opts.IncludeForks {
-		t.Warn(c.Name(), "left out %d fork(s) of other people's repositories, since a fork with no work of the account's own says little about it. The --forks flag keeps them", dropped)
+		t.Withheld(c.Name(), "left out %d fork(s) of other people's repositories, since a fork with no work of the account's own says little about it. The --forks flag keeps them", dropped)
 	}
 
 	// Owned records come first so they win the dedupe against an org listing

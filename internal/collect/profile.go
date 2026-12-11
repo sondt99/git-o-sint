@@ -84,13 +84,15 @@ type gpgKeyPayload struct {
 // gistPayload mirrors GET /users/{login}/gists. The API hands back `files` as
 // an object keyed by filename, so the filenames are the map keys.
 type gistPayload struct {
-	ID          string                 `json:"id"`
-	Description string                 `json:"description"`
-	Public      bool                   `json:"public"`
-	HTMLURL     string                 `json:"html_url"`
-	CreatedAt   time.Time              `json:"created_at"`
-	UpdatedAt   time.Time              `json:"updated_at"`
-	RawFiles    map[string]interface{} `json:"files"`
+	ID          string `json:"id"`
+	Description string `json:"description"`
+	// A pointer, so a listing that does not state it is told apart from one
+	// that states false.
+	Public    *bool                  `json:"public"`
+	HTMLURL   string                 `json:"html_url"`
+	CreatedAt time.Time              `json:"created_at"`
+	UpdatedAt time.Time              `json:"updated_at"`
+	RawFiles  map[string]interface{} `json:"files"`
 }
 
 // Collect runs the probe. Each sub fetch is independent: a failure on keys or
@@ -313,7 +315,7 @@ func (p Profile) collectGPGKeys(ctx context.Context, t *Task, login string) {
 		})
 	}
 	if unverified > 0 {
-		t.Warn(p.Name(), "dropped %d unverified address(es) from gpg key UIDs: unverified UIDs are uploader supplied and prove nothing", unverified)
+		t.Withheld(p.Name(), "dropped %d unverified address(es) from gpg key UIDs: unverified UIDs are uploader supplied and prove nothing", unverified)
 	}
 	if len(out) == 0 {
 		return
@@ -343,7 +345,7 @@ func (p Profile) collectGists(ctx context.Context, t *Task, login string) {
 	// per_page is spelled out rather than left to Paginate's default so the
 	// cache key stays identical whichever caller builds this path.
 	path := "/users/" + login + "/gists?per_page=100"
-	raw, err := ghclient.PaginateInto[gistPayload](ctx, t.Client, path, 0)
+	raw, _, err := readList[gistPayload](ctx, t, p.Name(), "the gist list", path, 0)
 	if err != nil {
 		t.Warn(p.Name(), "gist listing incomplete (%s): %v", path, err)
 	}
@@ -351,17 +353,28 @@ func (p Profile) collectGists(ctx context.Context, t *Task, login string) {
 		return
 	}
 	out := make([]model.Gist, 0, len(raw))
+	secret := 0
 	for _, g := range raw {
+		// The public listing should hold only public gists. This is the
+		// backstop for the day it does not: a gist that says it is secret
+		// stays out, whatever handed it over.
+		if g.Public != nil && !*g.Public {
+			secret++
+			continue
+		}
 		out = append(out, model.Gist{
 			ID:          g.ID,
 			Description: g.Description,
 			Files:       gistFilenames(g.RawFiles),
-			Public:      g.Public,
+			Public:      true,
 			CreatedAt:   g.CreatedAt,
 			UpdatedAt:   g.UpdatedAt,
 			URL:         g.HTMLURL,
 			Prov:        Prov("GET /users/"+login+"/gists", model.Verified, "public gist owned by the target"),
 		})
+	}
+	if secret > 0 {
+		t.Withheld(p.Name(), "%d secret gist(s) were left out: they are not public, and were only listed to the token running the scan", secret)
 	}
 	t.AddGists(out...)
 	t.Say(p.Name(), "%d gist(s)", len(out))

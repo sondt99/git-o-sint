@@ -168,7 +168,7 @@ func relReviews(ctx context.Context, t *Task, b *relBuilder) {
 			} `json:"user"`
 		}
 		vars := map[string]any{"u": t.Target, "from": from.Format(time.RFC3339), "to": to.Format(time.RFC3339)}
-		if err := t.Client.GraphQL(ctx, q, vars, &out); err != nil {
+		if err := graphQL(ctx, t, "relations", fmt.Sprintf("the reviews given in %d", y), q, vars, &out); err != nil {
 			if ctx.Err() == nil {
 				t.Warn("relations", "reviews for %d could not be read (%v), so that year adds nothing to the ranking", y, err)
 			}

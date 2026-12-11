@@ -152,13 +152,18 @@ func (r *Runner) Run(ctx context.Context, target string, opts Options) (model.Re
 	// step of a stepped scan has no seed yet: it was taken for a request to
 	// skip everything else, and its report told the reader that eleven
 	// collectors had not run when each of them ran moments later.
-	if !opts.Step && opts.Seed == nil && (len(opts.Only) > 0 || len(opts.Skip) > 0) {
+	// skipped stays nil for a stepped or seeded scan, which leaves whatever
+	// the report it continues from already says about that.
+	var skipped []string
+	if !opts.Step && opts.Seed == nil {
+		skipped = []string{}
 		running := make(map[string]struct{}, len(pipeline))
 		for _, c := range pipeline {
 			running[c.Name()] = struct{}{}
 		}
 		for _, c := range r.collectors() {
 			if _, ok := running[c.Name()]; !ok {
+				skipped = append(skipped, c.Name())
 				task.Warn(c.Name(), "not run in this scan, by request, so whatever it would have found is absent")
 			}
 		}
@@ -170,6 +175,11 @@ func (r *Runner) Run(ctx context.Context, target string, opts Options) (model.Re
 	if seeded {
 		task.Restore(*opts.Seed)
 	}
+
+	// Written after any restore, so it describes this run on top of whatever
+	// the restored report recorded. The warnings above say the same thing in
+	// words; this is the form a program can read.
+	task.SetPlan(anonymous, skipped)
 
 	// An anonymous run is supported on purpose, but it is a different and much
 	// smaller thing, and the report has to say so before anyone reads it as a
@@ -193,6 +203,9 @@ func (r *Runner) Run(ctx context.Context, target string, opts Options) (model.Re
 			// Announced one by one so a UI shows why these took no time,
 			// instead of the progress count jumping ahead unexplained.
 			r.emit(Event{Collector: c.Name(), Message: "reused from saved scan", Done: i + 1, Total: total})
+			// Its results are in the report, so it is part of the plan, also
+			// when the saved scan predates plans and did not list it.
+			task.Ran(c.Name())
 			continue
 		}
 		if err := ctx.Err(); err != nil {
@@ -266,8 +279,11 @@ func (r *Runner) Run(ctx context.Context, target string, opts Options) (model.Re
 
 	report := task.Finish()
 	if runID > 0 {
+		// The report is told which run it is, so whoever holds it later can
+		// ask the store for the scan before it.
+		report.RunID = runID
 		if err := r.Store.FinishRun(runID, report); err != nil {
-			report.AddWarning(runnerName, "could not persist run: "+err.Error())
+			report.AddNotice(model.KindNote, runnerName, "could not persist run: "+err.Error())
 		}
 	}
 	return report, nil

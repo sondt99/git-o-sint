@@ -74,7 +74,7 @@ func (a Activity) Collect(ctx context.Context, t *Task) error {
 	path := fmt.Sprintf("/users/%s/events/public?per_page=100", t.Target)
 
 	var out []model.Activity
-	err := t.Client.Paginate(ctx, path, pages, func(page []byte) (bool, error) {
+	more, err := t.Client.PaginateMore(ctx, path, "", pages, func(page []byte) (bool, error) {
 		var chunk []eventJSON
 		if err := json.Unmarshal(page, &chunk); err != nil {
 			return false, err
@@ -92,7 +92,7 @@ func (a Activity) Collect(ctx context.Context, t *Task) error {
 				Prov:   Prov(source, model.Verified, "public event from the account's feed"),
 			})
 		}
-		return len(chunk) == 100, nil
+		return len(chunk) > 0, nil
 	})
 	if err != nil && ctx.Err() == nil {
 		t.Warn(a.Name(), "the public events feed could not be read in full (%v)", err)
@@ -105,7 +105,13 @@ func (a Activity) Collect(ctx context.Context, t *Task) error {
 
 	oldest, newest := out[len(out)-1].At, out[0].At
 	days := int(newest.Sub(oldest).Hours()/24) + 1
-	t.Warn(a.Name(), "recent activity is a window, not a history: %d events covering %d day(s), from %s to %s. GitHub keeps no more than about 300 events in this feed",
+	// The feed being a short window is how GitHub works, and is a note. The
+	// scan stopping before the end of that window is a different thing: it
+	// is this scan's own cap, and the section is short because of it.
+	if more {
+		t.Warn(a.Name(), "read the newest %d events and stopped at the scan's own page cap, while the feed held more: older events that GitHub still keeps are not in this report", len(out))
+	}
+	t.Note(a.Name(), "recent activity is a window, not a history: %d events covering %d day(s), from %s to %s. GitHub keeps no more than about 300 events in this feed",
 		len(out), days, oldest.Format("2006-01-02"), newest.Format("2006-01-02"))
 	t.AddStats(model.Stat{Label: "Recent public events", Value: len(out),
 		Note: fmt.Sprintf("covering %d day(s), the whole of what the feed still holds or the pages read", days)})

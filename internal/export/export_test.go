@@ -2,11 +2,14 @@ package export
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/csv"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sondt99/gosint/internal/model"
 )
@@ -142,5 +145,151 @@ func TestMarkdownKeepsTheWordOnACounter(t *testing.T) {
 		if !strings.Contains(buf.String(), want) {
 			t.Errorf("the report lost %q", want)
 		}
+	}
+}
+
+// TestEverySectionWritesItsHeaderAndRows runs every table over a report that
+// holds one record of each kind. It pins three things at once: a section
+// added to the list is actually written, every row is as wide as its header
+// (a missing cell shifts every column after it in a spreadsheet), and an
+// empty section still writes its header so it cannot be mistaken for a
+// failed download.
+func TestEverySectionWritesItsHeaderAndRows(t *testing.T) {
+	when := time.Date(2024, 3, 5, 10, 0, 0, 0, time.UTC)
+	full := &model.Report{
+		Target:     "octocat",
+		Repos:      []model.Repo{{FullName: "octocat/one"}},
+		Commits:    []model.Commit{{SHA: "abc", Repo: "octocat/one"}},
+		PRs:        []model.PullRequest{{Repo: "acme-corp/app", Number: 7}},
+		Advisories: []model.Advisory{{GHSAID: "GHSA-aaaa-bbbb-cccc"}},
+		Emails:     []model.Email{{Address: "user@example.com"}},
+		Contribs:   []model.ContribYear{{Year: 2024}},
+		Orgs:       []model.Org{{Login: "acme-corp"}},
+		Relations:  []model.Relation{{Login: "a-friend"}},
+		Starred:    []model.Star{{Repo: "acme-corp/app"}},
+		Activity:   []model.Activity{{Kind: "PushEvent", At: when}},
+		Releases:   []model.Release{{Repo: "octocat/one", TagName: "v1.0.0", PublishedAt: when}},
+		Identities: []model.Identity{{Login: "octocat-alt", Pivot: "email", UserID: 42}},
+		Keys:       []model.Key{{Kind: "ssh", Fingerprint: "SHA256:abc", CreatedAt: &when}},
+		Warnings:   []model.Warning{{Collector: "repos", Message: "capped", At: when}},
+	}
+	for _, section := range Sections() {
+		for name, rep := range map[string]*model.Report{"full": full, "empty": {Target: "octocat"}} {
+			var buf bytes.Buffer
+			if err := CSV(&buf, rep, section); err != nil {
+				t.Fatalf("%s (%s report): %v", section, name, err)
+			}
+			rows, err := csv.NewReader(&buf).ReadAll()
+			if err != nil {
+				// ReadAll fails when a row is not as wide as the header.
+				t.Fatalf("%s (%s report): rows are not all as wide as the header: %v", section, name, err)
+			}
+			want := 1
+			if name == "full" {
+				want = 2
+			}
+			if len(rows) != want {
+				t.Errorf("%s (%s report): %d rows written, want %d (header included)", section, name, len(rows), want)
+			}
+		}
+	}
+	if err := CSV(&bytes.Buffer{}, full, "no-such-table"); err == nil {
+		t.Error("an unknown section must be an error, not an empty file")
+	}
+}
+
+// TestNewTablesDefuseFormulas checks the tables added later go through the
+// same guard as the first ones. A release name is text the scanned account
+// chose, and a spreadsheet runs a cell that starts with an equals sign.
+func TestNewTablesDefuseFormulas(t *testing.T) {
+	rep := &model.Report{
+		Releases:   []model.Release{{Repo: "octocat/one", TagName: "=1+1", Name: "@SUM(A1)"}},
+		Identities: []model.Identity{{Login: "octocat-alt", Name: "+cmd", Via: "-2+3"}},
+		Warnings:   []model.Warning{{Collector: "repos", Message: "=HYPERLINK(\"http://example.com\")"}},
+	}
+	for _, section := range []CSVSection{SectionReleases, SectionIdentities, SectionWarnings} {
+		var buf bytes.Buffer
+		if err := CSV(&buf, rep, section); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := csv.NewReader(&buf).ReadAll()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, cell := range rows[1] {
+			if cell != "" && strings.ContainsRune("=+-@", rune(cell[0])) {
+				t.Errorf("%s: cell %q would run as a formula", section, cell)
+			}
+		}
+	}
+}
+
+// TestServeRenderedReadsACompressedReport checks the download path accepts
+// the gzipped report the page posts, and gives the same file as for a plain
+// one.
+func TestServeRenderedReadsACompressedReport(t *testing.T) {
+	doc := `{"target":"octocat","repos":[{"full_name":"octocat/one","relation":"owned"}]}`
+	var packed bytes.Buffer
+	zw := gzip.NewWriter(&packed)
+	if _, err := zw.Write([]byte(doc)); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	render := func(body io.Reader, encoding string) string {
+		req := httptest.NewRequest(http.MethodPost, "/api/render?format=csv&section=repos", body)
+		if encoding != "" {
+			req.Header.Set("Content-Encoding", encoding)
+		}
+		rec := httptest.NewRecorder()
+		ServeRendered(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+		}
+		return rec.Body.String()
+	}
+	plain, compressed := render(strings.NewReader(doc), ""), render(&packed, "gzip")
+	if plain != compressed || !strings.Contains(plain, "octocat/one") {
+		t.Errorf("a compressed report rendered differently from a plain one:\n%s\n---\n%s", plain, compressed)
+	}
+}
+
+// TestMarkdownKeepsGapsApartFromNotes checks a reader of the report can tell
+// what limits it from what merely explains it. They used to share one list
+// under one heading that called all of it incomplete.
+func TestMarkdownKeepsGapsApartFromNotes(t *testing.T) {
+	rep := &model.Report{Target: "octocat"}
+	rep.AddNotice(model.KindNote, "advisories", "no credits, parser checked")
+	rep.AddWarning("repos", "list capped at 100")
+	rep.AddNotice(model.KindWithheld, "runner", "3 private repositories kept out")
+
+	var buf bytes.Buffer
+	if err := Markdown(&buf, rep); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	gaps, withheld, notes := strings.Index(out, "### Gaps (1)"), strings.Index(out, "### Left out on purpose (1)"), strings.Index(out, "### Notes (1)")
+	if gaps < 0 || withheld < 0 || notes < 0 {
+		t.Fatalf("a group is missing from the report:\n%s", out)
+	}
+	if !(gaps < withheld && withheld < notes) {
+		t.Errorf("gaps must come first, then what was left out, then notes")
+	}
+	if at := strings.Index(out, "list capped at 100"); at < gaps || at > withheld {
+		t.Errorf("the gap is not listed under the gaps heading")
+	}
+	if at := strings.Index(out, "no credits, parser checked"); at < notes {
+		t.Errorf("the note is not listed under the notes heading")
+	}
+
+	// A scan with nothing to say gets no heading at all.
+	buf.Reset()
+	if err := Markdown(&buf, &model.Report{Target: "octocat"}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(buf.String(), "Gaps and notes") {
+		t.Error("an empty section heading was written for a scan with no warnings")
 	}
 }

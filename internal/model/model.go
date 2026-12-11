@@ -2,7 +2,10 @@
 // consumer (CLI export, TUI, Web) reads. Nothing in here knows about HTTP.
 package model
 
-import "time"
+import (
+	"encoding/json"
+	"time"
+)
 
 // Confidence separates facts the API confirmed from conclusions we inferred.
 // The UIs must never render the two identically.
@@ -77,7 +80,9 @@ type Repo struct {
 	CreatedAt     time.Time      `json:"created_at"`
 	UpdatedAt     time.Time      `json:"updated_at"`
 	PushedAt      time.Time      `json:"pushed_at"`
-	// Relation records why this repo is in the report: "owned", "org", "contributed".
+	// Relation records why this repo is in the report: "owned", "org",
+	// "contributed", or "collaborator" for another account's repository the
+	// target was added to.
 	Relation string `json:"relation"`
 	// Partial is true when only the repository's name and owner are known,
 	// for example a repository seen in a commit search result. Its stars,
@@ -137,18 +142,21 @@ type ContribYear struct {
 
 // Commit is a single authored commit, deduplicated by SHA across the corpus.
 type Commit struct {
-	SHA         string     `json:"sha"`
-	Repo        string     `json:"repo"`
-	Message     string     `json:"message"`
-	AuthorName  string     `json:"author_name,omitempty"`
-	AuthorEmail string     `json:"author_email,omitempty"`
-	AuthorLogin string     `json:"author_login,omitempty"`
-	AuthoredAt  time.Time  `json:"authored_at"`
-	CommittedAt time.Time  `json:"committed_at"`
-	Verified    bool       `json:"gpg_verified"`
-	CoAuthors   []string   `json:"co_authors,omitempty"`
-	URL         string     `json:"url,omitempty"`
-	Prov        Provenance `json:"_prov"`
+	SHA         string    `json:"sha"`
+	Repo        string    `json:"repo"`
+	Message     string    `json:"message"`
+	AuthorName  string    `json:"author_name,omitempty"`
+	AuthorEmail string    `json:"author_email,omitempty"`
+	AuthorLogin string    `json:"author_login,omitempty"`
+	AuthoredAt  time.Time `json:"authored_at"`
+	CommittedAt time.Time `json:"committed_at"`
+	// Verified is GitHub's verdict on the commit's signature. Nil means it
+	// was not measured: a commit found by search comes without it, and that
+	// is not the same as a commit GitHub looked at and found unsigned.
+	Verified  *bool      `json:"gpg_verified,omitempty"`
+	CoAuthors []string   `json:"co_authors,omitempty"`
+	URL       string     `json:"url,omitempty"`
+	Prov      Provenance `json:"_prov"`
 }
 
 // PullRequest is a PR the target authored.
@@ -378,20 +386,98 @@ type Stat struct {
 	Collector string `json:"collector,omitempty"`
 }
 
-// Warning is a non fatal problem a collector hit, surfaced to the user so an
-// empty section is never mistaken for an empty truth.
+// Signed reports whether GitHub verified the commit's signature. It is false
+// both for an unsigned commit and for one whose signature was never checked:
+// use Verified itself to tell those apart.
+func (c Commit) Signed() bool { return c.Verified != nil && *c.Verified }
+
+// WarningKind says what a warning is telling the reader. The three kinds
+// mean different things for the section they are about, and for a long time
+// a warning did not say which it was: a reader, and the code comparing two
+// scans, had to work it out from the wording.
+type WarningKind string
+
+const (
+	// KindGap: the scan fell short of what it set out to do, or was asked to
+	// leave part of it out. The section may be missing data, so an empty one
+	// is not evidence of anything.
+	KindGap WarningKind = "gap"
+	// KindNote: the scan did what it meant to and is explaining the result.
+	// "No advisory credits found, and the parser was checked" is a note: the
+	// empty section is a real answer.
+	KindNote WarningKind = "note"
+	// KindWithheld: something was found and deliberately left out of the
+	// report: a private repository, another person's address, a claim that
+	// could not be verified. The section is as complete as it is meant to be.
+	KindWithheld WarningKind = "withheld"
+)
+
+// Warning is something a collector has to tell the reader about its section,
+// so that an empty section is never mistaken for an empty truth.
 type Warning struct {
-	Collector string    `json:"collector"`
-	Message   string    `json:"message"`
-	At        time.Time `json:"at"`
+	Collector string `json:"collector"`
+	// Kind is empty only in a report written before the field existed. Such
+	// a report is classified when it is loaded: see Report.Upgrade.
+	Kind    WarningKind `json:"kind,omitempty"`
+	Message string      `json:"message"`
+	At      time.Time   `json:"at"`
+}
+
+// IsGap reports whether the warning means its section may be incomplete.
+// Anything that is not plainly a note or a withholding counts, an unknown
+// kind included: mistaking a note for a gap only makes a reader more
+// cautious, and the other mistake has them trust an empty section.
+//
+// A warning written before the field existed is judged by its wording, so the
+// answer is right whether or not the report has been through Upgrade.
+func (w Warning) IsGap() bool {
+	kind := w.Kind
+	if kind == "" {
+		kind = legacyKind(w)
+	}
+	return kind != KindNote && kind != KindWithheld
+}
+
+// SchemaVersion is the shape of report this code writes. It goes up whenever
+// something that reads stored reports would have to treat an older one
+// differently, and Report.Upgrade is where that difference is then handled,
+// once, so that nothing else has to guess at a report's age.
+//
+//	1  reports written before the field existed: no schema, no kind on a
+//	   warning, no plan
+//	2  a warning carries its kind, and the report records the plan it was
+//	   collected under
+const SchemaVersion = 2
+
+// Plan is how a scan was asked to run. Without it a report could not say
+// which collectors had run: one left out showed only as an empty section and
+// a sentence in the warnings.
+type Plan struct {
+	// Collectors lists the collectors that ran, in order.
+	Collectors []string `json:"collectors"`
+	// Skipped lists the collectors left out by request.
+	Skipped []string `json:"skipped,omitempty"`
+	// Anonymous is set when the scan ran with no token, on the reduced plan.
+	Anonymous bool `json:"anonymous,omitempty"`
+	// Options is the collection options as they were applied, after any
+	// reduction for a scan with no token. It is kept as written, because the
+	// set of options grows and a reader only needs to compare or show them.
+	Options json.RawMessage `json:"options,omitempty"`
 }
 
 // Report is the complete result of one scan.
 type Report struct {
+	// Schema is the SchemaVersion the report was written at. Zero means it
+	// predates the field.
+	Schema int `json:"schema,omitempty"`
+	// RunID is the id the scan was stored under, on the machine that ran it.
+	// It is zero for a scan that was not stored, which is every hosted one.
+	RunID        int64              `json:"run_id,omitempty"`
 	Target       string             `json:"target"`
 	StartedAt    time.Time          `json:"started_at"`
 	FinishedAt   time.Time          `json:"finished_at"`
 	Tool         string             `json:"tool"`
+	Plan         *Plan              `json:"plan,omitempty"`
 	Profile      *Profile           `json:"profile,omitempty"`
 	Orgs         []Org              `json:"orgs,omitempty"`
 	Repos        []Repo             `json:"repos,omitempty"`
@@ -413,7 +499,68 @@ type Report struct {
 	Warnings     []Warning          `json:"warnings,omitempty"`
 }
 
-// AddWarning appends a collector warning to the report.
+// AddWarning records that a collector fell short: a gap.
 func (r *Report) AddWarning(collector, msg string) {
-	r.Warnings = append(r.Warnings, Warning{Collector: collector, Message: msg, At: time.Now().UTC()})
+	r.AddNotice(KindGap, collector, msg)
+}
+
+// AddNotice records a warning of the given kind.
+func (r *Report) AddNotice(kind WarningKind, collector, msg string) {
+	r.Warnings = append(r.Warnings, Warning{Collector: collector, Kind: kind, Message: msg, At: time.Now().UTC()})
+}
+
+// WarningGroup is the warnings of one kind, with the words that tell a
+// reader what that kind means for the sections it names. The wording lives
+// here so the Markdown report and the terminal say the same thing.
+type WarningGroup struct {
+	Kind     WarningKind
+	Title    string
+	Meaning  string
+	Warnings []Warning
+}
+
+// GroupedWarnings returns the report's warnings by kind: gaps first, because
+// they are the ones that change how the rest of the report should be read,
+// then what was left out on purpose, then notes. A kind with nothing in it is
+// omitted. Within a kind the order the scan recorded them is kept.
+func (r *Report) GroupedWarnings() []WarningGroup {
+	groups := []WarningGroup{
+		{Kind: KindGap, Title: "Gaps",
+			Meaning: "Where the scan fell short. A section named here may be missing data, so an empty one is not evidence that there is nothing."},
+		{Kind: KindWithheld, Title: "Left out on purpose",
+			Meaning: "Found and deliberately kept out of this report. The sections are as complete as they are meant to be."},
+		{Kind: KindNote, Title: "Notes",
+			Meaning: "Explanations of results that are complete as they stand."},
+	}
+	for _, w := range r.Warnings {
+		kind := w.Kind
+		if kind == "" {
+			kind = legacyKind(w)
+		}
+		at := 0 // a kind this version does not know is read as a gap
+		for i := range groups {
+			if groups[i].Kind == kind {
+				at = i
+			}
+		}
+		groups[at].Warnings = append(groups[at].Warnings, w)
+	}
+	out := groups[:0]
+	for _, g := range groups {
+		if len(g.Warnings) > 0 {
+			out = append(out, g)
+		}
+	}
+	return out
+}
+
+// Gaps counts the warnings that mean a section may be incomplete.
+func (r *Report) Gaps() int {
+	n := 0
+	for _, w := range r.Warnings {
+		if w.IsGap() {
+			n++
+		}
+	}
+	return n
 }

@@ -81,9 +81,12 @@ func (a Advisories) Collect(ctx context.Context, t *Task) error {
 	login := t.Target
 
 	t.Say(a.Name(), "searching advisory credits for %s", login)
-	ids, err := advScrapeIDs(ctx, t, "credit:"+login, advMaxPages)
+	ids, cut, err := advScrapeIDs(ctx, t, "credit:"+login, advMaxPages)
 	if err != nil {
 		return err
+	}
+	if cut {
+		t.Warn(a.Name(), "the credit search was stopped at its cap of %d pages while new advisories were still arriving, so the list of %d is short", advMaxPages, len(ids))
 	}
 
 	if len(ids) == 0 {
@@ -94,7 +97,7 @@ func (a Advisories) Collect(ctx context.Context, t *Task) error {
 		// One page is enough to prove the parser still finds ids. This used
 		// to walk the whole unfiltered index, 20 pages of it, which cost
 		// every account with no advisories about 18 seconds for nothing.
-		control, cerr := advScrapeIDs(ctx, t, "", 1)
+		control, _, cerr := advScrapeIDs(ctx, t, "", 1)
 		if cerr != nil {
 			return fmt.Errorf("advisories: credit search returned nothing and the control fetch failed, so the result cannot be trusted: %w", cerr)
 		}
@@ -104,7 +107,7 @@ func (a Advisories) Collect(ctx context.Context, t *Task) error {
 			return fmt.Errorf("advisories: HTML parser is broken: the unfiltered /advisories page yielded zero GHSA ids, so the advisory HTML parser needs updating (GitHub changed the page)")
 		}
 		// The parser works, so this is a real answer about this target.
-		t.Warn(a.Name(), "no advisory credits found for %s (parser verified against the unfiltered advisory index, which returned %d ids)", login, len(control))
+		t.Note(a.Name(), "no advisory credits found for %s (parser verified against the unfiltered advisory index, which returned %d ids)", login, len(control))
 		return nil
 	}
 
@@ -127,6 +130,9 @@ func (a Advisories) Collect(ctx context.Context, t *Task) error {
 	}
 	dropped := 0
 	budgetGone := false
+	// unread counts the records that were asked for and did not come back,
+	// with the last reason given.
+	unread, unreadWhy := 0, ""
 	for i, id := range ids {
 		if budgetGone {
 			listOnly(id, "listed by the credit search; the full record was not fetched because the request budget ran out")
@@ -146,7 +152,11 @@ func (a Advisories) Collect(ctx context.Context, t *Task) error {
 				listOnly(id, "listed by the credit search; the full record was not fetched because the request budget ran out")
 				continue
 			}
-			t.Warn(a.Name(), "advisory %s could not be fetched (%v), so it is missing from the report", id, err)
+			// Still credited, by the search that found it. Dropping it here
+			// made the count of credits depend on which records happened to
+			// load: two found and both failing read as "credited on 0".
+			listOnly(id, "listed by the credit search; its full record could not be fetched")
+			unread, unreadWhy = unread+1, err.Error()
 			continue
 		}
 		adv, credited := advToModel(rec, id, login)
@@ -154,14 +164,17 @@ func (a Advisories) Collect(ctx context.Context, t *Task) error {
 			// Defensive: the HTML search is a text search, so a loose match
 			// could surface an advisory the target is not actually on.
 			dropped++
-			t.Warn(a.Name(), "dropped %s: the structured credits do not include %s, so the HTML search matched it loosely", id, login)
+			t.Note(a.Name(), "dropped %s: the structured credits do not include %s, so the HTML search matched it loosely", id, login)
 			continue
 		}
 		out = append(out, adv)
 	}
 
-	if len(listed) > 0 {
-		t.Warn(a.Name(), "%d of %d credited advisories are listed by id only: the credit search found them, but their full records (severity, affected repository, credit role) were not fetched. Run with a token to read them all", len(listed), len(listed)+len(out))
+	if unread > 0 {
+		t.Warn(a.Name(), "%d advisory record(s) could not be fetched (%s), so they are listed by id only, without severity, repository or credit role", unread, unreadWhy)
+	}
+	if skipped := len(listed) - unread; skipped > 0 {
+		t.Warn(a.Name(), "%d of %d credited advisories are listed by id only: the credit search found them, but their full records (severity, affected repository, credit role) were not fetched. Run with a token to read them all", skipped, len(listed)+len(out))
 	}
 	if len(out) > 0 {
 		t.AddAdvisories(out...)
@@ -195,7 +208,10 @@ func (a Advisories) Collect(ctx context.Context, t *Task) error {
 //
 // The walk stops as soon as a page contributes no NEW id, which covers both
 // the end of the result set and a page that silently repeats the first one.
-func advScrapeIDs(ctx context.Context, t *Task, query string, maxPages int) ([]string, error) {
+//
+// cut reports that the walk ended at maxPages with its last page still
+// bringing new ids, which is the search having more to give than was read.
+func advScrapeIDs(ctx context.Context, t *Task, query string, maxPages int) (ids []string, cut bool, err error) {
 	seen := make(map[string]struct{})
 	for page := 1; page <= maxPages; page++ {
 		v := url.Values{}
@@ -208,7 +224,7 @@ func advScrapeIDs(ctx context.Context, t *Task, query string, maxPages int) ([]s
 		body, err := t.Client.GetHTML(ctx, "/advisories", v)
 		if err != nil {
 			if page == 1 {
-				return nil, fmt.Errorf("advisories: advisory search page fetch failed: %w", err)
+				return nil, false, fmt.Errorf("advisories: advisory search page fetch failed: %w", err)
 			}
 			// A later page failing still leaves the earlier pages usable.
 			t.Warn(Advisories{}.Name(), "advisory search page %d failed (%v), so the credit list may be short", page, err)
@@ -226,13 +242,14 @@ func advScrapeIDs(ctx context.Context, t *Task, query string, maxPages int) ([]s
 		if fresh == 0 {
 			break
 		}
+		cut = page == maxPages
 	}
 	out := make([]string, 0, len(seen))
 	for id := range seen {
 		out = append(out, id)
 	}
 	sort.Strings(out)
-	return out, nil
+	return out, cut, nil
 }
 
 // advNormaliseID puts an id into GitHub's canonical casing, so the same

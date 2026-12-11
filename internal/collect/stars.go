@@ -53,7 +53,7 @@ func (s Stars) Collect(ctx context.Context, t *Task) error {
 
 	var out []model.Star
 	private := 0
-	err := t.Client.PaginateAccept(ctx, path, ghclient.AcceptStar, pages, func(page []byte) (bool, error) {
+	more, err := t.Client.PaginateMore(ctx, path, ghclient.AcceptStar, pages, func(page []byte) (bool, error) {
 		var chunk []starJSON
 		if err := json.Unmarshal(page, &chunk); err != nil {
 			return false, err
@@ -77,13 +77,13 @@ func (s Stars) Collect(ctx context.Context, t *Task) error {
 				Prov:      Prov(source, model.Verified, "starred by the account, with the time GitHub recorded"),
 			})
 		}
-		return len(chunk) == 100, nil
+		return len(chunk) > 0, nil
 	})
 	if err != nil && ctx.Err() == nil {
 		t.Warn(s.Name(), "the starred list could not be read in full (%v), so it may be short", err)
 	}
 	if private > 0 {
-		t.Warn(s.Name(), "%d starred private repository/repositories were left out: only the scanning token can see them", private)
+		t.Withheld(s.Name(), "%d starred private repository/repositories were left out: only the scanning token can see them", private)
 	}
 	if len(out) == 0 {
 		return nil
@@ -91,7 +91,9 @@ func (s Stars) Collect(ctx context.Context, t *Task) error {
 	sort.SliceStable(out, func(i, j int) bool { return out[i].StarredAt.After(out[j].StarredAt) })
 	t.SetStarred(out)
 
-	if len(out) == pages*100 {
+	// Asked of GitHub, not worked out from the rows kept. A page with one
+	// private star on it keeps 99, and counting rows then missed the cut.
+	if more {
 		t.Warn(s.Name(), "read the newest %d starred repositories and stopped there, so older stars are not in this report", len(out))
 	}
 

@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/sondt99/gosint/internal/dedupe"
-	"github.com/sondt99/gosint/internal/ghclient"
 	"github.com/sondt99/gosint/internal/model"
 )
 
@@ -199,13 +198,19 @@ func (c Commits) repoCommits(ctx context.Context, t *Task, full string) ([]model
 	// author= accepts a login and makes GitHub do the author matching, which
 	// is the only filter that does not cost us an extra call per commit.
 	path := fmt.Sprintf("/repos/%s/commits?author=%s&per_page=%d", full, url.QueryEscape(t.Target), commitPageSize)
-	raw, err := ghclient.PaginateInto[commitJSON](ctx, t.Client, path, maxPages)
+	raw, more, err := readList[commitJSON](ctx, t, c.Name(), "commits of "+full, path, maxPages)
 	if err != nil {
 		return nil, err
 	}
-	if perRepo > 0 && len(raw) > perRepo {
-		t.Warn(c.Name(), "%s has at least %d commits by this account, and only the newest %d were read: older commits were not examined", full, len(raw), perRepo)
-		raw = raw[:perRepo]
+	// Cut when GitHub had another page, or when the last page read ran past
+	// the cap. The cap is 300 by default, a whole number of pages, so the
+	// row count alone never showed it: a longer history ended at exactly 300
+	// and nothing said so.
+	if perRepo > 0 && (more || len(raw) > perRepo) {
+		if len(raw) > perRepo {
+			raw = raw[:perRepo]
+		}
+		t.Warn(c.Name(), "%s holds more commits by this account than were read: only the newest %d were read, and older commits were not examined", full, len(raw))
 	}
 
 	out := make([]model.Commit, 0, len(raw))
@@ -221,7 +226,7 @@ func (c Commits) repoCommits(ctx context.Context, t *Task, full string) ([]model
 			AuthorEmail: r.Commit.Author.Email,
 			AuthoredAt:  r.Commit.Author.Date,
 			CommittedAt: r.Commit.Committer.Date,
-			Verified:    r.Commit.Verification.Verified,
+			Verified:    boolPtr(r.Commit.Verification.Verified),
 			// Co-author trailers have no global index at all. They are only
 			// ever visible on a commit body we already hold, so this is the
 			// single chance to harvest them.
@@ -249,6 +254,15 @@ func commitForkFlags(t *Task) map[string]bool {
 			continue
 		}
 		out[strings.ToLower(r.FullName)] = r.Fork
+	}
+	// The commit search says of every repository it names whether it is a
+	// fork, and that is kept with the per repository counts. A stranger's
+	// fork is not in the inventory, so without this it was read back as not
+	// a fork, which promoted it over the target's own fork.
+	for _, rc := range t.SnapshotRepoContribs() {
+		if key := strings.ToLower(rc.Repo); rc.IsFork && key != "" {
+			out[key] = true
+		}
 	}
 	return out
 }

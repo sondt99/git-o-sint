@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"os"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -660,35 +658,122 @@ func TestRoutineNotesAreNotGaps(t *testing.T) {
 	}
 }
 
-// TestKnownNotesStillExist ties notGaps to the code it quotes. The phrases
-// are matched against warning text other packages own, and nothing but this
-// test would notice one of them being reworded.
-func TestKnownNotesStillExist(t *testing.T) {
-	var source strings.Builder
-	for _, dir := range []string{"collect", "scan"} {
-		files, err := filepath.Glob(filepath.Join("..", dir, "*.go"))
-		if err != nil || len(files) == 0 {
-			t.Fatalf("cannot find the sources of internal/%s: %v", dir, err)
+// TestKindDecidesNotWording is what replaced a list of phrases. A warning
+// says what kind it is, and that is what the comparison reads: a note keeps
+// its section comparable however it is worded, and a gap suppresses the
+// claim even when its text is the text of a well known note.
+func TestKindDecidesNotWording(t *testing.T) {
+	// The account lost its only advisory credit. The newer scan says so with
+	// a note in words no version has used before.
+	from, to := pair()
+	to.Advisories = nil
+	to.Warnings = append(to.Warnings, model.Warning{
+		Collector: "advisories", Kind: model.KindNote,
+		Message: "looked for credits, checked the parser, and there are none",
+	})
+	if res := Compare(from, to); len(res.Advisories.Removed) != 1 {
+		t.Errorf("a note in new wording hid a real removal: removed %+v, caveats %+v", res.Advisories.Removed, res.Caveats)
+	}
+
+	// The same scan, but the collector says it fell short, in the exact
+	// words of the old note. The kind wins and nothing is claimed.
+	from, to = pair()
+	to.Advisories = nil
+	to.Warnings = append(to.Warnings, model.Warning{
+		Collector: "advisories", Kind: model.KindGap,
+		Message: "no advisory credits found for target (parser verified against the unfiltered advisory index, which returned 25 ids)",
+	})
+	if res := Compare(from, to); len(res.Advisories.Removed) != 0 {
+		t.Errorf("a gap was read as a note because of its wording: removed %+v", res.Advisories.Removed)
+	}
+
+	// A withholding is not a gap either: private repositories kept out do
+	// not make the repository list incomplete as a public record.
+	from, to = pair()
+	to.Repos = to.Repos[:2]
+	to.Warnings = append(to.Warnings, model.Warning{
+		Collector: "repos", Kind: model.KindWithheld, Message: "something was left out on purpose",
+	})
+	if res := Compare(from, to); len(res.Repos.Removed) != 1 {
+		t.Errorf("a withholding hid a real removal: removed %+v", res.Repos.Removed)
+	}
+}
+
+// TestStoredWarningsWithNoKindAreStillUnderstood covers reports written
+// before a warning carried its kind. Those are judged by their wording, from
+// a list that is frozen with the text it describes.
+func TestStoredWarningsWithNoKindAreStillUnderstood(t *testing.T) {
+	from, to := pair()
+	to.Advisories = nil
+	warn(to, "advisories", "no advisory credits found for target (parser verified against the unfiltered advisory index, which returned 25 ids)")
+	if res := Compare(from, to); len(res.Advisories.Removed) != 1 {
+		t.Errorf("an old note was read as a gap: removed %+v, caveats %+v", res.Advisories.Removed, res.Caveats)
+	}
+
+	from, to = pair()
+	to.Advisories = nil
+	warn(to, "advisories", "advisory search page 1 failed (HTTP 502), so the credit list may be short")
+	if res := Compare(from, to); len(res.Advisories.Removed) != 0 {
+		t.Errorf("an old gap was read as a note: removed %+v", res.Advisories.Removed)
+	}
+}
+
+// TestDifferentOptionsAreACaveat checks the reader is told when the two
+// scans were not run the same way, and is told nothing when they were or
+// when it cannot be known.
+func TestDifferentOptionsAreACaveat(t *testing.T) {
+	plan := func(options string) *model.Plan {
+		return &model.Plan{Collectors: []string{"profile"}, Options: json.RawMessage(options)}
+	}
+	about := func(res Result) string {
+		for _, c := range res.Caveats {
+			if strings.Contains(c.Text, "different options") {
+				return c.Text
+			}
 		}
-		for _, f := range files {
-			if strings.HasSuffix(f, "_test.go") {
-				continue
-			}
-			body, err := os.ReadFile(f)
-			if err != nil {
-				t.Fatal(err)
-			}
-			source.Write(body)
+		return ""
+	}
+
+	from, to := pair()
+	from.Plan, to.Plan = plan(`{"commit_repos":25,"deep":true,"star_pages":5}`), plan(`{"commit_repos":3,"deep":false,"star_pages":5}`)
+	text := about(Compare(from, to))
+	for _, want := range []string{"commit_repos was 25 and is 3", "deep was true and is false"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("the caveat does not say %q: %q", want, text)
 		}
 	}
-	for collector, phrases := range notGaps {
-		for _, phrase := range phrases {
-			if !strings.Contains(source.String(), phrase) {
-				t.Errorf("no source under internal/collect or internal/scan contains %q any more. diff reads that %s warning as a routine note and not as a gap, "+
-					"so notGaps has to follow the new wording, or every scan carrying it will be treated as having fallen short",
-					phrase, collector)
-			}
-		}
+	if strings.Contains(text, "star_pages") {
+		t.Errorf("an option that did not change is listed: %q", text)
+	}
+
+	from, to = pair()
+	from.Plan, to.Plan = plan(`{"commit_repos":25}`), plan(`{"commit_repos":25}`)
+	if text := about(Compare(from, to)); text != "" {
+		t.Errorf("identical options raised a caveat: %q", text)
+	}
+
+	// An option one version has and the other does not is a difference.
+	from, to = pair()
+	from.Plan, to.Plan = plan(`{"commit_repos":25}`), plan(`{"commit_repos":25,"comment_pages":2}`)
+	if text := about(Compare(from, to)); !strings.Contains(text, "comment_pages was unset and is 2") {
+		t.Errorf("an option only one scan has was not reported: %q", text)
+	}
+
+	// A scan from before plans were recorded: nothing can be said either way.
+	from, to = pair()
+	to.Plan = plan(`{"commit_repos":3}`)
+	if text := about(Compare(from, to)); text != "" {
+		t.Errorf("a caveat was raised with only one plan to go on: %q", text)
+	}
+
+	// The caveat text is printed unescaped, so nothing from a stored report
+	// may be repeated in it: not an odd name, and not a value that is text.
+	from, to = pair()
+	from.Plan = plan(`{"commit_repos":25}`)
+	to.Plan = plan("{\"commit_repos\":\"<script>alert(1)</script>\",\"<img src=x>\":1}")
+	text = about(Compare(from, to))
+	if text == "" || strings.ContainsAny(text, "<>") {
+		t.Errorf("text from a stored report reached the caveat: %q", text)
 	}
 }
 

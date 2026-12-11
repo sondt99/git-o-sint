@@ -116,129 +116,212 @@ const (
 	SectionRelations  CSVSection = "relations"
 	SectionStarred    CSVSection = "starred"
 	SectionActivity   CSVSection = "activity"
+	SectionReleases   CSVSection = "releases"
+	SectionIdentities CSVSection = "identities"
+	SectionKeys       CSVSection = "keys"
+	SectionWarnings   CSVSection = "warnings"
 )
 
-// Sections lists every CSV section available.
+// csvTable is one section laid out as a table: its column names, and the
+// rows a report yields for it.
+type csvTable struct {
+	section CSVSection
+	header  []string
+	rows    func(r *model.Report) [][]string
+}
+
+// csvTables is every section that can be written as CSV, in the order they
+// are offered. Adding a section is adding an entry here: the list of known
+// sections, the command line help and the check on a requested name are all
+// read from it.
+var csvTables = []csvTable{
+	{SectionRepos,
+		[]string{"full_name", "relation", "fork", "archived", "stars", "forks", "language", "license", "created_at", "pushed_at", "confidence"},
+		func(r *model.Report) (out [][]string) {
+			for _, v := range r.Repos {
+				out = append(out, []string{v.FullName, v.Relation, b(v.Fork), b(v.Archived), itoa(v.Stars), itoa(v.Forks), v.Language, v.License, d(v.CreatedAt), d(v.PushedAt), string(v.Prov.Confidence)})
+			}
+			return out
+		}},
+	{SectionCommits,
+		[]string{"sha", "repo", "authored_at", "author_name", "author_email", "gpg_verified", "co_authors", "subject"},
+		func(r *model.Report) (out [][]string) {
+			for _, v := range r.Commits {
+				out = append(out, []string{v.SHA, v.Repo, d(v.AuthoredAt), v.AuthorName, v.AuthorEmail, verdict(v.Verified), strconv.Itoa(len(v.CoAuthors)), subject(v.Message)})
+			}
+			return out
+		}},
+	{SectionPRs,
+		[]string{"repo", "number", "state", "merged", "created_at", "title", "url"},
+		func(r *model.Report) (out [][]string) {
+			for _, v := range r.PRs {
+				out = append(out, []string{v.Repo, itoa(v.Number), v.State, b(v.Merged), d(v.CreatedAt), v.Title, v.URL})
+			}
+			return out
+		}},
+	{SectionAdvisories,
+		[]string{"ghsa_id", "cve_id", "severity", "cvss", "repository", "target_role", "published_at", "summary"},
+		func(r *model.Report) (out [][]string) {
+			for _, v := range r.Advisories {
+				out = append(out, []string{v.GHSAID, v.CVEID, v.Severity, fmt.Sprintf("%.1f", v.CVSSScore), v.Repository, v.TargetRole, d(v.PublishedAt), v.Summary})
+			}
+			return out
+		}},
+	{SectionEmails,
+		[]string{"address", "count", "github_noreply", "github_user_id", "names", "sources", "first_seen", "last_seen"},
+		func(r *model.Report) (out [][]string) {
+			for _, v := range r.Emails {
+				kinds := make([]string, 0, len(v.Sources))
+				for _, s := range v.Sources {
+					kinds = append(kinds, s.Kind)
+				}
+				out = append(out, []string{v.Address, itoa(v.Count), b(v.NoReply), strconv.FormatInt(v.UserID, 10), strings.Join(v.Names, "|"), strings.Join(uniq(kinds), "|"), dp(v.FirstAt), dp(v.LastAt)})
+			}
+			return out
+		}},
+	{SectionContribs,
+		[]string{"year", "commits", "prs", "reviews", "issues", "private_contributions", "saturated"},
+		func(r *model.Report) (out [][]string) {
+			for _, v := range r.Contribs {
+				out = append(out, []string{itoa(v.Year), itoa(v.Commits), itoa(v.PRs), itoa(v.Reviews), itoa(v.Issues), itoa(v.PrivateContributions), b(v.Saturated)})
+			}
+			return out
+		}},
+	{SectionOrgs,
+		[]string{"login", "name", "membership", "repo_count", "confidence", "note"},
+		func(r *model.Report) (out [][]string) {
+			for _, v := range r.Orgs {
+				out = append(out, []string{v.Login, v.Name, v.Membership, itoa(v.RepoCount), string(v.Prov.Confidence), v.Prov.Note})
+			}
+			return out
+		}},
+	{SectionRelations,
+		[]string{"rank", "login", "name", "score", "normalized", "strength", "mutual_follow", "co_author", "co_contributor", "pr_into_their_repo", "reviewed_their_pr", "commented_on_their_thread", "shared_org", "starred_their_repos", "target_starred_their_repos", "shared_repos", "confidence"},
+		func(r *model.Report) (out [][]string) {
+			for _, v := range r.Relations {
+				sig := map[string]int{}
+				for _, s := range v.Signals {
+					sig[s.Kind] = s.Count
+				}
+				out = append(out, []string{
+					itoa(v.Rank), v.Login, v.Name, fmt.Sprintf("%.1f", v.Score), fmt.Sprintf("%.1f", v.Normalized),
+					v.Strength(), b(v.Mutual), itoa(sig["co_author"]), itoa(sig["co_contributor"]),
+					itoa(sig["pr_into_their_repo"]), itoa(sig["reviewed_their_pr"]), itoa(sig["commented_on_their_thread"]),
+					itoa(sig["shared_org"]), itoa(sig["starred_their_repos"]), itoa(sig["target_starred_their_repos"]),
+					strings.Join(v.SharedRepos, "|"), string(v.Prov.Confidence),
+				})
+			}
+			return out
+		}},
+	{SectionStarred,
+		[]string{"repo", "owner", "starred_at", "language", "stars"},
+		func(r *model.Report) (out [][]string) {
+			for _, v := range r.Starred {
+				out = append(out, []string{v.Repo, v.Owner, d(v.StarredAt), v.Language, itoa(v.Stars)})
+			}
+			return out
+		}},
+	{SectionActivity,
+		[]string{"at", "kind", "repo", "detail"},
+		func(r *model.Report) (out [][]string) {
+			for _, v := range r.Activity {
+				out = append(out, []string{v.At.UTC().Format(time.RFC3339), v.Kind, v.Repo, v.Detail})
+			}
+			return out
+		}},
+	{SectionReleases,
+		[]string{"repo", "tag", "name", "author", "draft", "prerelease", "target", "published_at", "url"},
+		func(r *model.Report) (out [][]string) {
+			for _, v := range r.Releases {
+				out = append(out, []string{v.Repo, v.TagName, v.Name, v.AuthorLogin, b(v.Draft), b(v.Prerelease), v.TargetCommitish, d(v.PublishedAt), v.URL})
+			}
+			return out
+		}},
+	{SectionIdentities,
+		// "matched_by" is how the account was tied to the target and "via"
+		// is the value that matched. Confidence is a column of its own
+		// because nearly every row here is a lead and must not be read as a
+		// second account the target is known to own.
+		[]string{"login", "name", "matched_by", "via", "github_user_id", "confidence", "note"},
+		func(r *model.Report) (out [][]string) {
+			for _, v := range r.Identities {
+				id := ""
+				if v.UserID != 0 {
+					id = strconv.FormatInt(v.UserID, 10)
+				}
+				out = append(out, []string{v.Login, v.Name, v.Pivot, v.Via, id, string(v.Prov.Confidence), v.Prov.Note})
+			}
+			return out
+		}},
+	{SectionKeys,
+		// The key material itself is left out: it is long, it is in the JSON
+		// export, and the fingerprint is what a key is searched for by.
+		[]string{"kind", "id", "algorithm", "bit_length", "fingerprint", "emails", "created_at"},
+		func(r *model.Report) (out [][]string) {
+			for _, v := range r.Keys {
+				id, bits := "", ""
+				if v.ID != 0 {
+					id = strconv.FormatInt(v.ID, 10)
+				}
+				if v.BitLength != 0 {
+					bits = itoa(v.BitLength)
+				}
+				out = append(out, []string{v.Kind, id, v.Algorithm, bits, v.Fingerprint, strings.Join(v.Emails, "|"), dp(v.CreatedAt)})
+			}
+			return out
+		}},
+	{SectionWarnings,
+		// One row per remark, with its kind, so a batch of scans can be
+		// filtered down to the gaps in a spreadsheet.
+		[]string{"kind", "collector", "message", "at"},
+		func(r *model.Report) (out [][]string) {
+			for _, g := range r.GroupedWarnings() {
+				for _, v := range g.Warnings {
+					at := ""
+					if !v.At.IsZero() {
+						at = v.At.UTC().Format(time.RFC3339)
+					}
+					out = append(out, []string{string(g.Kind), v.Collector, v.Message, at})
+				}
+			}
+			return out
+		}},
+}
+
+// Sections lists every CSV section available, in the order they are offered.
 func Sections() []CSVSection {
-	return []CSVSection{SectionRepos, SectionCommits, SectionPRs, SectionAdvisories, SectionEmails, SectionContribs, SectionOrgs, SectionRelations, SectionStarred, SectionActivity}
+	out := make([]CSVSection, 0, len(csvTables))
+	for _, t := range csvTables {
+		out = append(out, t.section)
+	}
+	return out
 }
 
 // CSV writes one section as comma separated values. CSV is deliberately per
 // section: a report is not a single flat table and pretending otherwise loses
 // data.
+//
+// The header row is written even when the section is empty, so a file with
+// only a header means "this section held nothing" and an unknown section is
+// the only case that writes nothing at all.
 func CSV(w io.Writer, r *model.Report, section CSVSection) error {
-	cw := safeCSV{csv.NewWriter(w)}
-	defer cw.Flush()
-
-	switch section {
-	case SectionRepos:
-		if err := cw.Write([]string{"full_name", "relation", "fork", "archived", "stars", "forks", "language", "license", "created_at", "pushed_at", "confidence"}); err != nil {
+	for _, t := range csvTables {
+		if t.section != section {
+			continue
+		}
+		cw := safeCSV{csv.NewWriter(w)}
+		if err := cw.Write(t.header); err != nil {
 			return err
 		}
-		for _, v := range r.Repos {
-			if err := cw.Write([]string{v.FullName, v.Relation, b(v.Fork), b(v.Archived), itoa(v.Stars), itoa(v.Forks), v.Language, v.License, d(v.CreatedAt), d(v.PushedAt), string(v.Prov.Confidence)}); err != nil {
+		for _, row := range t.rows(r) {
+			if err := cw.Write(row); err != nil {
 				return err
 			}
 		}
-	case SectionCommits:
-		if err := cw.Write([]string{"sha", "repo", "authored_at", "author_name", "author_email", "gpg_verified", "co_authors", "subject"}); err != nil {
-			return err
-		}
-		for _, v := range r.Commits {
-			if err := cw.Write([]string{v.SHA, v.Repo, d(v.AuthoredAt), v.AuthorName, v.AuthorEmail, b(v.Verified), strconv.Itoa(len(v.CoAuthors)), subject(v.Message)}); err != nil {
-				return err
-			}
-		}
-	case SectionPRs:
-		if err := cw.Write([]string{"repo", "number", "state", "merged", "created_at", "title", "url"}); err != nil {
-			return err
-		}
-		for _, v := range r.PRs {
-			if err := cw.Write([]string{v.Repo, itoa(v.Number), v.State, b(v.Merged), d(v.CreatedAt), v.Title, v.URL}); err != nil {
-				return err
-			}
-		}
-	case SectionAdvisories:
-		if err := cw.Write([]string{"ghsa_id", "cve_id", "severity", "cvss", "repository", "target_role", "published_at", "summary"}); err != nil {
-			return err
-		}
-		for _, v := range r.Advisories {
-			if err := cw.Write([]string{v.GHSAID, v.CVEID, v.Severity, fmt.Sprintf("%.1f", v.CVSSScore), v.Repository, v.TargetRole, d(v.PublishedAt), v.Summary}); err != nil {
-				return err
-			}
-		}
-	case SectionEmails:
-		if err := cw.Write([]string{"address", "count", "github_noreply", "github_user_id", "names", "sources", "first_seen", "last_seen"}); err != nil {
-			return err
-		}
-		for _, v := range r.Emails {
-			kinds := make([]string, 0, len(v.Sources))
-			for _, s := range v.Sources {
-				kinds = append(kinds, s.Kind)
-			}
-			if err := cw.Write([]string{v.Address, itoa(v.Count), b(v.NoReply), strconv.FormatInt(v.UserID, 10), strings.Join(v.Names, "|"), strings.Join(uniq(kinds), "|"), dp(v.FirstAt), dp(v.LastAt)}); err != nil {
-				return err
-			}
-		}
-	case SectionContribs:
-		if err := cw.Write([]string{"year", "commits", "prs", "reviews", "issues", "private_contributions", "saturated"}); err != nil {
-			return err
-		}
-		for _, v := range r.Contribs {
-			if err := cw.Write([]string{itoa(v.Year), itoa(v.Commits), itoa(v.PRs), itoa(v.Reviews), itoa(v.Issues), itoa(v.PrivateContributions), b(v.Saturated)}); err != nil {
-				return err
-			}
-		}
-	case SectionOrgs:
-		if err := cw.Write([]string{"login", "name", "membership", "repo_count", "confidence", "note"}); err != nil {
-			return err
-		}
-		for _, v := range r.Orgs {
-			if err := cw.Write([]string{v.Login, v.Name, v.Membership, itoa(v.RepoCount), string(v.Prov.Confidence), v.Prov.Note}); err != nil {
-				return err
-			}
-		}
-	case SectionRelations:
-		if err := cw.Write([]string{"rank", "login", "name", "score", "normalized", "strength", "mutual_follow", "co_author", "co_contributor", "pr_into_their_repo", "reviewed_their_pr", "commented_on_their_thread", "shared_org", "starred_their_repos", "target_starred_their_repos", "shared_repos", "confidence"}); err != nil {
-			return err
-		}
-		for _, v := range r.Relations {
-			sig := map[string]int{}
-			for _, s := range v.Signals {
-				sig[s.Kind] = s.Count
-			}
-			if err := cw.Write([]string{
-				itoa(v.Rank), v.Login, v.Name, fmt.Sprintf("%.1f", v.Score), fmt.Sprintf("%.1f", v.Normalized),
-				v.Strength(), b(v.Mutual), itoa(sig["co_author"]), itoa(sig["co_contributor"]),
-				itoa(sig["pr_into_their_repo"]), itoa(sig["reviewed_their_pr"]), itoa(sig["commented_on_their_thread"]),
-				itoa(sig["shared_org"]), itoa(sig["starred_their_repos"]), itoa(sig["target_starred_their_repos"]),
-				strings.Join(v.SharedRepos, "|"), string(v.Prov.Confidence),
-			}); err != nil {
-				return err
-			}
-		}
-	case SectionStarred:
-		if err := cw.Write([]string{"repo", "owner", "starred_at", "language", "stars"}); err != nil {
-			return err
-		}
-		for _, v := range r.Starred {
-			if err := cw.Write([]string{v.Repo, v.Owner, d(v.StarredAt), v.Language, itoa(v.Stars)}); err != nil {
-				return err
-			}
-		}
-	case SectionActivity:
-		if err := cw.Write([]string{"at", "kind", "repo", "detail"}); err != nil {
-			return err
-		}
-		for _, v := range r.Activity {
-			if err := cw.Write([]string{v.At.UTC().Format(time.RFC3339), v.Kind, v.Repo, v.Detail}); err != nil {
-				return err
-			}
-		}
-	default:
-		return fmt.Errorf("export: unknown csv section %q", section)
+		cw.Flush()
+		return cw.Error()
 	}
-	return cw.Error()
+	return fmt.Errorf("export: unknown csv section %q", section)
 }
 
 // safeCSV defuses spreadsheet formula injection.
@@ -490,15 +573,21 @@ func Markdown(w io.Writer, r *model.Report) error {
 		p("")
 	}
 
-	if len(r.Warnings) > 0 {
-		p("## Warnings")
+	// Three kinds of remark, kept apart because they ask different things of
+	// the reader. Only the first means a section above may be missing data.
+	if groups := r.GroupedWarnings(); len(groups) > 0 {
+		p("## Gaps and notes")
 		p("")
-		p("These are the places the scan was incomplete. An empty section above may be a limit, not an absence.")
-		p("")
-		for _, w := range r.Warnings {
-			p("- `%s`: %s", w.Collector, escape(w.Message))
+		for _, g := range groups {
+			p("### %s (%d)", g.Title, len(g.Warnings))
+			p("")
+			p("%s", g.Meaning)
+			p("")
+			for _, w := range g.Warnings {
+				p("- `%s`: %s", w.Collector, escape(w.Message))
+			}
+			p("")
 		}
-		p("")
 	}
 
 	p("---")
@@ -507,7 +596,17 @@ func Markdown(w io.Writer, r *model.Report) error {
 	return nil
 }
 
-func b(v bool) string   { return strconv.FormatBool(v) }
+func b(v bool) string { return strconv.FormatBool(v) }
+
+// verdict writes a yes or no that may not have been measured. Unknown is an
+// empty cell, not "false": a spreadsheet filter on false should find the
+// commits GitHub looked at and found unsigned, and no others.
+func verdict(v *bool) string {
+	if v == nil {
+		return ""
+	}
+	return strconv.FormatBool(*v)
+}
 func itoa(v int) string { return strconv.Itoa(v) }
 
 func d(t time.Time) string {

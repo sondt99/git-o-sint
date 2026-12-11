@@ -143,7 +143,7 @@ feed:
 // repoReleases pulls one repository's releases and keeps only the target's.
 func (c Releases) repoReleases(ctx context.Context, t *Task, full string) ([]model.Release, error) {
 	path := fmt.Sprintf("/repos/%s/releases", full)
-	all, err := ghclient.PaginateInto[releaseJSON](ctx, t.Client, path, releaseMaxPages)
+	all, more, err := readList[releaseJSON](ctx, t, c.Name(), "releases of "+full, path, releaseMaxPages)
 	if err != nil {
 		if errors.Is(err, ghclient.ErrNotFound) {
 			// Renamed, deleted or made private since we listed it.
@@ -151,12 +151,21 @@ func (c Releases) repoReleases(ctx context.Context, t *Task, full string) ([]mod
 		}
 		return nil, err
 	}
-	if len(all) >= releaseMaxPages*100 {
-		t.Warn(c.Name(), "%s returned at least %d releases, stopped at the %d page cap: older releases were not examined", full, len(all), releaseMaxPages)
+	if more {
+		t.Warn(c.Name(), "%s has more than the %d releases that were read, stopped at the %d page cap: older releases were not examined", full, len(all), releaseMaxPages)
 	}
 
 	out := make([]model.Release, 0, 4)
+	drafts := 0
 	for _, r := range all {
+		// A draft is not published. GitHub lists it only to a caller who can
+		// push to the repository, so it is here because of the token running
+		// the scan, and an unannounced release is exactly what a report on
+		// public exposure must not carry.
+		if r.Draft {
+			drafts++
+			continue
+		}
 		// The author is the account that pressed publish. Matching it is the
 		// whole point of this collector, so a release with no author is not
 		// evidence of anything and is dropped.
@@ -168,7 +177,6 @@ func (c Releases) repoReleases(ctx context.Context, t *Task, full string) ([]mod
 			TagName:         r.TagName,
 			Name:            r.Name,
 			AuthorLogin:     r.Author.Login,
-			Draft:           r.Draft,
 			Prerelease:      r.Prerelease,
 			TargetCommitish: r.Target,
 			Body:            releaseBody(r.Body),
@@ -178,6 +186,9 @@ func (c Releases) repoReleases(ctx context.Context, t *Task, full string) ([]mod
 			Prov: Prov(releaseSource, model.Verified,
 				fmt.Sprintf("release author.login on %s equals the target (case insensitive match)", full)),
 		})
+	}
+	if drafts > 0 {
+		t.Withheld(c.Name(), "%d draft release(s) of %s were left out: a draft is not published, and only a caller who can push to the repository is shown it", drafts, full)
 	}
 	return out, nil
 }

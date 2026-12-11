@@ -164,7 +164,7 @@ func (c *checkpointer) resume(task *collect.Task) (reused int, status string) {
 	}
 	raw, err := c.store.LoadProgress(c.target, checkpointSlot)
 	if err != nil {
-		task.Warn(runnerName, unsearchedNotice+" (%v), so everything in this report was collected by this run", err)
+		task.Note(runnerName, unsearchedNotice+" (%v), so everything in this report was collected by this run", err)
 		return 0, "could not look for a saved scan, starting from the beginning"
 	}
 	if raw == "" {
@@ -172,7 +172,7 @@ func (c *checkpointer) resume(task *collect.Task) (reused int, status string) {
 	}
 	saved, reason := c.decode([]byte(raw))
 	if reason != "" {
-		task.Warn(runnerName, notReusedNotice+"%s. Everything in this report was collected by this run", reason)
+		task.Note(runnerName, notReusedNotice+"%s. Everything in this report was collected by this run", reason)
 		return 0, "saved scan not reused: " + reason
 	}
 
@@ -190,7 +190,7 @@ func (c *checkpointer) resume(task *collect.Task) (reused int, status string) {
 
 	since := saved.Report.StartedAt.UTC().Format("2006-01-02 15:04 UTC")
 	k, n := len(saved.Done), len(c.names)
-	task.Warn(runnerName, resumedNotice+"%s: %d of %d collectors were reused from it (%s) and the other %d were left for this run (%s). "+
+	task.Note(runnerName, resumedNotice+"%s: %d of %d collectors were reused from it (%s) and the other %d were left for this run (%s). "+
 		"Data from the reused collectors is as of that earlier scan, not of now",
 		since, k, n, strings.Join(c.names[:k], ", "), n-k, strings.Join(c.names[k:], ", "))
 	return k, fmt.Sprintf("resuming the scan started at %s: %d of %d collectors reused", since, k, n)

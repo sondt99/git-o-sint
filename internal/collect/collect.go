@@ -6,7 +6,11 @@ package collect
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -16,65 +20,68 @@ import (
 
 // Options tunes how aggressive a scan is.
 type Options struct {
+	// The JSON names are part of the report format: the options a scan ran
+	// with are written into its report (model.Plan), where two scans are
+	// compared by them. Renaming one changes what stored reports say.
 	// MaxRepos caps owned repositories pulled. 0 means no cap.
-	MaxRepos int
+	MaxRepos int `json:"max_repos"`
 	// FetchLanguages adds one core call per repo. It is the single largest
 	// quota consumer, so it is opt in.
-	FetchLanguages bool
+	FetchLanguages bool `json:"fetch_languages"`
 	// CommitRepos caps how many repositories get per commit detail.
-	CommitRepos int
+	CommitRepos int `json:"commit_repos"`
 	// CommitsPerRepo caps commits fetched per repository.
-	CommitsPerRepo int
+	CommitsPerRepo int `json:"commits_per_repo"`
 	// IncludeForks keeps third party forks in the repo inventory.
-	IncludeForks bool
+	IncludeForks bool `json:"include_forks"`
 	// SinceYear bounds the contributions walk. 0 means account creation.
-	SinceYear int
+	SinceYear int `json:"since_year"`
 	// OrgRepos pulls the full repository list of every organization found.
-	OrgRepos bool
+	OrgRepos bool `json:"org_repos"`
 	// Pivot runs identity pivots, which spend the scarce search bucket.
-	Pivot bool
+	Pivot bool `json:"pivot"`
 	// Deep enables the expensive collectors: per repo commits and PR slicing.
-	Deep bool
+	Deep bool `json:"deep"`
 	// Relations enables the interaction ranking collector.
-	Relations bool
+	Relations bool `json:"relations"`
 	// ContributorRepos caps how many repositories are queried for their
 	// contributor list, which is the main co-coding signal.
-	ContributorRepos int
+	ContributorRepos int `json:"contributor_repos"`
 	// StargazerRepos caps how many of the target's repositories are walked for
 	// stargazers. Stars are the weakest signal and the most expensive to read,
 	// so this stays small by default.
-	StargazerRepos int
+	StargazerRepos int `json:"stargazer_repos"`
 	// StargazerPages caps pages of 100 stargazers per repository.
-	StargazerPages int
+	StargazerPages int `json:"stargazer_pages"`
 	// RelationTop caps how many ranked relations are kept in the report.
-	RelationTop int
+	RelationTop int `json:"relation_top"`
 	// FollowPages caps pages of 100 read from each of the followers and
 	// following lists. 0 means the default of 10.
-	FollowPages int
+	FollowPages int `json:"follow_pages"`
 	// AdvisoryDetailCap caps how many credited advisories get their full
 	// record fetched, at one core call each. 0 means no cap. The rest are
 	// still listed by id, marked inferred, so the count is never lost.
-	AdvisoryDetailCap int
+	AdvisoryDetailCap int `json:"advisory_detail_cap"`
 	// CommitSearchPages is how many pages of 100 the commit search sample
 	// reads when the full per repository walk is not running (Deep off, or
 	// no token). 0 turns the sample off.
-	CommitSearchPages int
+	CommitSearchPages int `json:"commit_search_pages"`
 	// PRSearchPages is the same for pull requests.
-	PRSearchPages int
+	PRSearchPages int `json:"pr_search_pages"`
 	// StarPages caps pages of 100 read from the account's starred list,
 	// newest first. 0 turns the starred collector off.
-	StarPages int
+	StarPages int `json:"star_pages"`
 	// ActivityPages caps pages of 100 read from the public events feed. The
 	// feed itself stops at 3.
-	ActivityPages int
+	ActivityPages int `json:"activity_pages"`
 	// ReviewYears is how many of the most recent years are read for pull
 	// request reviews the account gave, one GraphQL call each.
-	ReviewYears int
+	ReviewYears int `json:"review_years"`
 	// CommentPages caps pages of 100 threads the account commented on.
-	CommentPages int
+	CommentPages int `json:"comment_pages"`
 	// CoAuthorLookups caps how many co-author addresses are resolved to
 	// accounts, one search call each.
-	CoAuthorLookups int
+	CoAuthorLookups int `json:"co_author_lookups"`
 }
 
 // Anonymous returns the options clamped to what GitHub allows a caller with
@@ -172,6 +179,7 @@ func NewTask(c *ghclient.Client, target string, opts Options) *Task {
 		Target: target,
 		Opts:   opts,
 		report: model.Report{
+			Schema:    model.SchemaVersion,
 			Target:    target,
 			StartedAt: time.Now().UTC(),
 			Tool:      "gosint",
@@ -194,7 +202,7 @@ func (t *Task) Finish() model.Report {
 	t.report.FinishedAt = time.Now().UTC()
 	if t.privateDropped > 0 && !t.privateWarned {
 		t.privateWarned = true
-		t.report.AddWarning("runner", fmt.Sprintf(
+		t.report.AddNotice(model.KindWithheld, "runner", fmt.Sprintf(
 			"%d private repository/repositories were kept out of this report. The token running the scan could see them, an outside observer cannot, and a report on public exposure must read the same whoever runs it",
 			t.privateDropped))
 	}
@@ -233,8 +241,56 @@ func (t *Task) Restore(saved model.Report) {
 	defer t.mu.Unlock()
 	target := t.report.Target
 	t.report = saved
+	// A saved report may have been written by an older version. It is
+	// brought up to date here, at the one door every restored report comes
+	// through, so the collectors only ever see the current shape.
+	t.report.Upgrade()
 	t.report.Target = target
 	t.report.Tool = "gosint"
+	// The id belongs to the run that stored the report, never to a run that
+	// continues from it.
+	t.report.RunID = 0
+}
+
+// SetPlan records how this scan was asked to run: the options as applied,
+// whether it had a token, and which collectors were left out by request. A
+// restored report keeps the list of collectors that already ran; nil for
+// skipped keeps what a restored report said was skipped.
+func (t *Task) SetPlan(anonymous bool, skipped []string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	plan := t.report.Plan
+	if plan == nil {
+		plan = &model.Plan{Collectors: []string{}}
+		t.report.Plan = plan
+	}
+	plan.Anonymous = anonymous
+	if skipped != nil {
+		plan.Skipped = skipped
+	}
+	// Options is a flat struct of numbers and switches, so this cannot fail.
+	if blob, err := json.Marshal(t.Opts); err == nil {
+		plan.Options = blob
+	}
+}
+
+// markRanLocked writes a collector into the plan once, in the order
+// collectors first ran.
+func (t *Task) markRanLocked(collector string) {
+	if t.report.Plan == nil {
+		t.report.Plan = &model.Plan{}
+	}
+	if !slices.Contains(t.report.Plan.Collectors, collector) {
+		t.report.Plan.Collectors = append(t.report.Plan.Collectors, collector)
+	}
+}
+
+// Ran records a collector as part of this scan without running it: its
+// results were carried over from a saved scan.
+func (t *Task) Ran(collector string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.markRanLocked(collector)
 }
 
 // Say reports progress to whatever UI is attached.
@@ -244,12 +300,84 @@ func (t *Task) Say(collector, format string, args ...any) {
 	}
 }
 
-// Warn records a non fatal collector problem. An empty section must never be
-// mistaken for an empty truth, so every degraded path lands here.
+// Warn records that a collector fell short: something was skipped, capped,
+// failed or ran out, so its section may be missing data. An empty section
+// must never be mistaken for an empty truth, so every degraded path lands
+// here.
+//
+// Warn, Note and Withheld are three different statements and a collector has
+// to pick the one it means. The choice decides whether a reader, and the
+// comparison of two scans, may trust what the section holds.
 func (t *Task) Warn(collector, format string, args ...any) {
+	t.notice(model.KindGap, collector, format, args...)
+}
+
+// Note records an explanation of a result that is complete as it stands:
+// the scan did what it meant to. "No credits found, and the parser was
+// checked" is a note. If anything the section should hold may be missing, it
+// is not a note, it is a Warn.
+func (t *Task) Note(collector, format string, args ...any) {
+	t.notice(model.KindNote, collector, format, args...)
+}
+
+// Withheld records that something was found and deliberately left out: a
+// private repository, another person's address, a claim nobody verified.
+func (t *Task) Withheld(collector, format string, args ...any) {
+	t.notice(model.KindWithheld, collector, format, args...)
+}
+
+func (t *Task) notice(kind model.WarningKind, collector, format string, args ...any) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.report.AddWarning(collector, fmt.Sprintf(format, args...))
+	t.report.AddNotice(kind, collector, fmt.Sprintf(format, args...))
+}
+
+// readList reads a list endpoint for a collector and keeps what it got.
+//
+// Pages read before a failure are kept: throwing away nine hundred records
+// because the tenth page failed loses more than the failure did. When that
+// happens, or when GitHub itself stops serving the list part way, the gap is
+// recorded here under the collector and the caller carries on with a short
+// list. An error comes back only when nothing was read, or the scan was
+// cancelled.
+//
+// more reports that maxPages stopped the read while GitHub was offering
+// another page. The caller words that gap itself, since only it knows what
+// the cap was for.
+func readList[T any](ctx context.Context, t *Task, collector, what, path string, maxPages int) (items []T, more bool, err error) {
+	items, more, err = ghclient.ListInto[T](ctx, t.Client, path, maxPages)
+	switch {
+	case err == nil, len(items) == 0, ctx.Err() != nil:
+		return items, more, err
+	case errors.Is(err, ghclient.ErrPaginationCapped):
+		t.Warn(collector, "%s: GitHub stops serving this list after %d entries, so the rest was not read", what, len(items))
+	default:
+		t.Warn(collector, "%s stopped after %d entries (%v), so it is incomplete", what, len(items), err)
+	}
+	return items, false, nil
+}
+
+// graphQL runs a query for a collector. An answer that came only in part is
+// kept, and the collector is on record as missing something: GitHub answers
+// that way when, for one, an organization keeps its repositories behind
+// single sign on. It used to be returned as a whole answer.
+func graphQL(ctx context.Context, t *Task, collector, what, query string, vars map[string]any, out any) error {
+	err := t.Client.GraphQL(ctx, query, vars, out)
+	var partial *ghclient.PartialError
+	if !errors.As(err, &partial) {
+		return err
+	}
+	said := make([]string, 0, 2)
+	for _, e := range partial.Errors {
+		if len(said) == 2 {
+			break
+		}
+		if !slices.Contains(said, e.Message) {
+			said = append(said, e.Message)
+		}
+	}
+	t.Warn(collector, "%s came back only in part, so some of it is missing. GitHub said: %s", what, strings.Join(said, "; "))
+	return nil
 }
 
 // Prov builds a provenance stamp for a record.
@@ -401,16 +529,22 @@ func (t *Task) AddStats(v ...model.Stat) {
 }
 
 // Begin records which collector is about to run. The runner calls it, so a
-// collector never has to name itself on every counter.
+// collector never has to name itself on every counter. It also writes the
+// collector into the report's plan, which is how a report comes to say which
+// collectors it was built from.
 func (t *Task) Begin(collector string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.current = collector
+	t.markRanLocked(collector)
 }
 
 // intPtr turns a value the source did report into a pointer, the form the
 // model uses for numbers that can also be unknown.
 func intPtr(v int) *int { return &v }
+
+// boolPtr does the same for a yes or no that can also be unknown.
+func boolPtr(v bool) *bool { return &v }
 
 // Snapshot helpers let a later collector read what an earlier one found.
 

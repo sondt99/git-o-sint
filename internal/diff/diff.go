@@ -12,8 +12,10 @@ package diff
 import (
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"math"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -394,48 +396,6 @@ var watched = []string{"profile", "orgs", "repos", "contribs", "commits", "prs",
 // one collector.
 var reducers = map[string]bool{"runner": true, "hosted": true}
 
-// notGaps lists the warnings that are not gaps.
-//
-// A warning normally means a collector fell short, and that is how the rest
-// of this package reads one. A handful are filed by a scan that went exactly
-// as planned: the advisories collector warns once it has verified that the
-// account has no credits, the orgs collector warns that an empty public list
-// is a floor, the runner notes that it kept private repositories out or that
-// it resumed an earlier scan. Read as gaps, those would mark nearly every
-// account as "not collected" in nearly every comparison, and would hide the
-// one change that matters there: the first credit, or the last organization
-// left.
-//
-// model.Warning carries no kind, so the wording is all there is to go on.
-// TestKnownNotesStillExist fails when a collector rewords one of these. Until
-// that is fixed the comparison only becomes more cautious: a note mistaken
-// for a gap suppresses a claim, it never invents one.
-var notGaps = map[string][]string{
-	"runner": {
-		"private repository/repositories were kept out",
-		"in this report was collected by this run",
-		"resumed a scan started at",
-	},
-	"orgs": {
-		"no public organization memberships",
-		"were inferred from the commit trail",
-		"private repository/repositories from",
-	},
-	"contribs":   {"private repository/repositories were left out"},
-	"advisories": {"no advisory credits found"},
-	"repos":      {"fork(s) of other people's repositories"},
-	"emails":     {"third party co-author address(es)"},
-}
-
-func isNote(w model.Warning) bool {
-	for _, phrase := range notGaps[w.Collector] {
-		if strings.Contains(w.Message, phrase) {
-			return true
-		}
-	}
-	return false
-}
-
 // scan is one report prepared for comparison.
 type scan struct {
 	r *model.Report
@@ -452,7 +412,16 @@ func newScan(r *model.Report, word string) *scan {
 	s := &scan{r: r, word: word, gaps: make(map[string][]string)}
 	for _, w := range r.Warnings {
 		switch {
-		case isNote(w):
+		case !w.IsGap():
+			// A note or a withholding is filed by a scan that went as
+			// planned: the advisories collector having verified there are no
+			// credits, an empty public organization list being a floor,
+			// private repositories kept out. Read as gaps, those would mark
+			// nearly every account as "not collected" in nearly every
+			// comparison, and hide the one change that matters there: the
+			// first credit, or the last organization left. Each warning says
+			// which it is, and one too old to say is judged by its wording in
+			// the model, where that list is kept frozen.
 		case reducers[w.Collector]:
 			s.reduced = append(s.reduced, w.Message)
 		default:
@@ -560,6 +529,7 @@ func Compare(from, to *model.Report) Result {
 	}
 
 	c.scanCaveats()
+	c.plans()
 	c.repos()
 	c.orgs()
 	c.res.Advisories.Added, c.res.Advisories.Removed = presence(c, unitAdvisories, from.Advisories, to.Advisories, advisoryKey, advisoryRef)
@@ -585,6 +555,76 @@ func Compare(from, to *model.Report) Result {
 	}
 	c.res.Caveats = append(c.res.Caveats, c.specific...)
 	return c.res
+}
+
+// plans compares the options the two scans ran with, when both recorded
+// them. A scan asked to read three repositories and one asked to read
+// twenty five will differ in ways that have nothing to do with the account.
+// Where a smaller option actually cut something short the collector says so
+// and the section is handled on its own; this is the general warning for the
+// differences no collector thought to mention.
+func (c *comparer) plans() {
+	from, to := c.from.r.Plan, c.to.r.Plan
+	if from == nil || to == nil {
+		// A scan from before plans were recorded. There is nothing to
+		// compare, and the reader is not told the options matched.
+		return
+	}
+	var before, after map[string]any
+	if json.Unmarshal(from.Options, &before) != nil || json.Unmarshal(to.Options, &after) != nil {
+		return
+	}
+	names := make([]string, 0, len(before)+len(after))
+	for name := range before {
+		names = append(names, name)
+	}
+	for name := range after {
+		if _, ok := before[name]; !ok {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	var changed []string
+	for _, name := range names {
+		a, b := optionText(before[name]), optionText(after[name])
+		if a == b {
+			continue
+		}
+		// The name is a key out of a stored report and ends up in text that
+		// renderers print unescaped, so one that does not look like an
+		// option name is counted without being repeated.
+		if !optionName.MatchString(name) {
+			name = "an unrecognised option"
+		}
+		changed = append(changed, fmt.Sprintf("%s was %s and is %s", name, a, b))
+	}
+	if len(changed) == 0 {
+		return
+	}
+	c.whole = append(c.whole, Caveat{
+		Text: "The two scans ran with different options, so a difference below may come from how the scans were run and not from the account. " +
+			"Changed between the older scan and the newer one: " + strings.Join(capped(changed, maxListed), "; ") + ".",
+	})
+}
+
+// optionName is the shape of an option's name in a report.
+var optionName = regexp.MustCompile(`^[a-z][a-z0-9_]{0,40}$`)
+
+// optionText prints one option value. Only the plain values an option can
+// hold are printed as they are. The options come out of a stored report, and
+// anything else is reported as present without being repeated, so that a
+// tampered report cannot put its own text into the comparison.
+func optionText(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return "unset"
+	case bool:
+		return strconv.FormatBool(x)
+	case float64:
+		return strconv.FormatFloat(x, 'f', -1, 64)
+	default:
+		return "set"
+	}
 }
 
 func runOf(s *scan) Run {

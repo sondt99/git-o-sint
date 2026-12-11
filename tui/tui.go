@@ -66,7 +66,7 @@ var panes = []pane{
 	{"activity", "Activity"},
 	{"identities", "Identities"},
 	{"keys", "Keys"},
-	{"warnings", "Warnings"},
+	{"warnings", "Gaps"},
 }
 
 type progressMsg scan.Event
@@ -267,9 +267,9 @@ func (m *uiModel) onKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "G":
 		m.offset = 1 << 20
 	case "pgdown", " ":
-		m.offset += m.bodyHeight()
+		m.offset += m.reportBodyHeight()
 	case "pgup":
-		m.offset -= m.bodyHeight()
+		m.offset -= m.reportBodyHeight()
 		if m.offset < 0 {
 			m.offset = 0
 		}
@@ -331,12 +331,63 @@ var (
 	sInferred = lipgloss.NewStyle().Foreground(cInferred)
 )
 
+// bodyHeight is the room for the scan log: the screen less its title, spacing
+// and footer.
 func (m *uiModel) bodyHeight() int {
 	h := m.height - 6
 	if h < 5 {
 		h = 5
 	}
 	return h
+}
+
+// reportBodyHeight is the room for a section's lines once the section bar has
+// taken the rows it needs. The bar wraps, so on a narrow terminal it is
+// several rows tall and the body gives them up.
+func (m *uiModel) reportBodyHeight() int {
+	h := m.height - 5 - len(m.tabRows())
+	if h < 3 {
+		h = 3
+	}
+	return h
+}
+
+// tabRows lays the section bar out over as many rows as the width needs.
+//
+// It used to be one row cut off at the edge of the terminal. With fifteen
+// sections that hid the last five at 140 columns and more than half at 80,
+// and the one that fell off first was the list of where the scan fell short.
+//
+// The selected section is bracketed as well as coloured, so it can be told
+// apart with colour switched off, and a section takes the same width whether
+// it is selected or not, so moving the selection never reflows the bar.
+func (m *uiModel) tabRows() []string {
+	limit := maxInt(10, m.width-2)
+	var rows []string
+	var row strings.Builder
+	used := 0
+	for i, p := range panes {
+		label := p.title
+		if c := m.paneCount(p.key); c > 0 {
+			label = fmt.Sprintf("%s %d", p.title, c)
+		}
+		cell := sTabOff.Render(" " + label + " ")
+		if i == m.active {
+			cell = sTabOn.Render("[" + label + "]")
+		}
+		w := len([]rune(label)) + 2
+		if used > 0 && used+w > limit {
+			rows = append(rows, row.String())
+			row.Reset()
+			used = 0
+		}
+		row.WriteString(cell)
+		used += w
+	}
+	if used > 0 {
+		rows = append(rows, row.String())
+	}
+	return rows
 }
 
 func (m *uiModel) View() string {
@@ -391,19 +442,9 @@ func (m *uiModel) viewReport() string {
 	}
 	b.WriteString(" " + sTitle.Render("gosint") + "  " + title + "\n")
 
-	tabs := make([]string, 0, len(panes))
-	for i, p := range panes {
-		label := p.title
-		if c := m.paneCount(p.key); c > 0 {
-			label = fmt.Sprintf("%s %d", p.title, c)
-		}
-		if i == m.active {
-			tabs = append(tabs, sTabOn.Render(label))
-		} else {
-			tabs = append(tabs, sTabOff.Render(label))
-		}
+	for _, row := range m.tabRows() {
+		b.WriteString(" " + truncate(row, m.width-2) + "\n")
 	}
-	b.WriteString(" " + wrap(strings.Join(tabs, sMuted.Render(" | ")), m.width-2) + "\n")
 	b.WriteString(sMuted.Render(" "+strings.Repeat("-", maxInt(10, m.width-2))) + "\n")
 
 	lines := m.paneLines(panes[m.active].key)
@@ -417,7 +458,7 @@ func (m *uiModel) viewReport() string {
 		}
 		lines = kept
 	}
-	h := m.bodyHeight()
+	h := m.reportBodyHeight()
 	if m.offset > maxInt(0, len(lines)-h) {
 		m.offset = maxInt(0, len(lines)-h)
 	}
@@ -429,7 +470,9 @@ func (m *uiModel) viewReport() string {
 		b.WriteString("\n")
 	}
 
-	foot := " tab panes  j/k scroll  / filter  r rescan  n new  e md  E json  q quit"
+	// Most needed first: the footer is cut at the edge of a narrow terminal,
+	// and what goes missing should be the export keys, not how to leave.
+	foot := " q quit  tab sections  j/k scroll  / filter  r rescan  n new  e md  E json"
 	if m.filter != "" || m.typing {
 		foot = " filter: " + m.filter + "█   esc to stop filtering"
 	}
@@ -471,7 +514,10 @@ func (m *uiModel) paneCount(key string) int {
 	case "keys":
 		return len(r.Keys)
 	case "warnings":
-		return len(r.Warnings)
+		// Only the gaps are counted. Notes and what was left out on purpose
+		// are listed in the pane, but a number on the tab should mean
+		// "places this report may be missing data" and nothing else.
+		return r.Gaps()
 	}
 	return 0
 }
@@ -519,8 +565,8 @@ func (m *uiModel) paneLines(key string) []string {
 			}
 			add("")
 		}
-		if len(r.Warnings) > 0 {
-			add("%s", sWarn.Render(fmt.Sprintf("  %d warnings, see the warnings pane", len(r.Warnings))))
+		if n := r.Gaps(); n > 0 {
+			add("%s", sWarn.Render(fmt.Sprintf("  %d recorded gap(s), see the gaps pane", n)))
 		}
 
 	case "advisories":
@@ -591,7 +637,7 @@ func (m *uiModel) paneLines(key string) []string {
 				sha = sha[:8]
 			}
 			mark := " "
-			if c.Verified {
+			if c.Signed() {
 				mark = sOK.Render("*")
 			}
 			add("  %-8s%s %-34s %-11s %-28s %s", sha, mark, c.Repo, dayOf(c.AuthoredAt),
@@ -707,14 +753,30 @@ func (m *uiModel) paneLines(key string) []string {
 		}
 
 	case "warnings":
-		if len(r.Warnings) == 0 {
-			add("%s", sOK.Render("  the scan ran clean"))
+		groups := r.GroupedWarnings()
+		if len(groups) == 0 {
+			add("%s", sOK.Render("  the scan recorded no gaps and no notes"))
 			break
 		}
-		add("%s", sMuted.Render("  where the scan was incomplete. an empty pane may be a limit, not an absence."))
-		add("")
-		for _, w := range r.Warnings {
-			add("  %s %s", sWarn.Render(fmt.Sprintf("%-12s", w.Collector)), w.Message)
+		if r.Gaps() == 0 {
+			add("%s", sOK.Render("  no gaps: nothing below means a section is missing data"))
+			add("")
+		}
+		for i, g := range groups {
+			if i > 0 {
+				add("")
+			}
+			add("%s", sHead.Render(fmt.Sprintf("  %s (%d)", strings.ToUpper(g.Title), len(g.Warnings))))
+			add("%s", sMuted.Render("  "+g.Meaning))
+			// Only a gap is coloured as a warning. The other two kinds are
+			// not something the reader has to act on.
+			style := sMuted
+			if g.Kind == model.KindGap {
+				style = sWarn
+			}
+			for _, w := range g.Warnings {
+				add("  %s %s", style.Render(fmt.Sprintf("%-12s", w.Collector)), w.Message)
+			}
 		}
 	}
 
@@ -755,6 +817,10 @@ func humanInt(v int) string {
 	return strings.Join(append([]string{s}, parts...), ",")
 }
 
+// truncate cuts a line to w columns. The line may already be styled, so the
+// cut has to understand escape sequences: dropping runes off the end, as this
+// once did, can stop in the middle of one, and a terminal handed half a colour
+// code swallows the text that follows it.
 func truncate(s string, w int) string {
 	if w <= 0 {
 		return ""
@@ -762,18 +828,7 @@ func truncate(s string, w int) string {
 	if lipgloss.Width(s) <= w {
 		return s
 	}
-	runes := []rune(s)
-	for len(runes) > 0 && lipgloss.Width(string(runes)) > w {
-		runes = runes[:len(runes)-1]
-	}
-	return string(runes)
-}
-
-func wrap(s string, w int) string {
-	if lipgloss.Width(s) <= w {
-		return s
-	}
-	return truncate(s, w)
+	return lipgloss.NewStyle().MaxWidth(w).Render(s)
 }
 
 func maxInt(a, b int) int {

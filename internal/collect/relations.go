@@ -2,6 +2,7 @@ package collect
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"sort"
@@ -216,7 +217,7 @@ func (r Relations) Collect(ctx context.Context, t *Task) error {
 	if followPages <= 0 {
 		followPages = 10
 	}
-	following, err := ghclient.PaginateInto[relUser](ctx, t.Client, fmt.Sprintf("/users/%s/following", t.Target), followPages)
+	following, _, err := readList[relUser](ctx, t, r.Name(), "the following list", fmt.Sprintf("/users/%s/following", t.Target), followPages)
 	if err != nil {
 		t.Warn(r.Name(), "following list failed: %v", err)
 	}
@@ -224,7 +225,7 @@ func (r Relations) Collect(ctx context.Context, t *Task) error {
 		b.follow(u.Login, true, false)
 		b.meta(u.Login, "", u.AvatarURL, u.Type)
 	}
-	followers, err := ghclient.PaginateInto[relUser](ctx, t.Client, fmt.Sprintf("/users/%s/followers", t.Target), followPages)
+	followers, moreFollowers, err := readList[relUser](ctx, t, r.Name(), "the followers list", fmt.Sprintf("/users/%s/followers", t.Target), followPages)
 	if err != nil {
 		t.Warn(r.Name(), "followers list failed: %v", err)
 	}
@@ -232,7 +233,7 @@ func (r Relations) Collect(ctx context.Context, t *Task) error {
 		b.follow(u.Login, false, true)
 		b.meta(u.Login, "", u.AvatarURL, u.Type)
 	}
-	if len(followers) == followPages*100 {
+	if moreFollowers {
 		t.Warn(r.Name(), "follower list truncated at %d accounts: the follow signal is a floor, not a total", len(followers))
 	}
 
@@ -241,7 +242,7 @@ func (r Relations) Collect(ctx context.Context, t *Task) error {
 		if o.Membership != "public" {
 			continue
 		}
-		members, err := ghclient.PaginateInto[relUser](ctx, t.Client, fmt.Sprintf("/orgs/%s/public_members", o.Login), 5)
+		members, _, err := readList[relUser](ctx, t, r.Name(), "public members of "+o.Login, fmt.Sprintf("/orgs/%s/public_members", o.Login), 5)
 		if err != nil {
 			t.Warn(r.Name(), "public members of %s failed: %v", o.Login, err)
 			continue
@@ -261,7 +262,7 @@ func (r Relations) Collect(ctx context.Context, t *Task) error {
 	}
 	t.Say(r.Name(), "reading contributors of %d repositories", len(repos))
 	relEachRepo(ctx, repos, 6, func(full string) {
-		people, err := ghclient.PaginateInto[relContributor](ctx, t.Client, fmt.Sprintf("/repos/%s/contributors?per_page=100", full), 2)
+		people, _, err := readList[relContributor](ctx, t, r.Name(), "contributors of "+full, fmt.Sprintf("/repos/%s/contributors?per_page=100", full), 2)
 		if err != nil {
 			t.Warn(r.Name(), "contributors of %s failed: %v", full, err)
 			return
@@ -326,15 +327,25 @@ func (r Relations) Collect(ctx context.Context, t *Task) error {
 			own = own[:t.Opts.StargazerRepos]
 		}
 		t.Say(r.Name(), "reading stargazers of %d repositories", len(own))
-		truncated := 0
+		truncated, unlisted := 0, 0
 		var tmu sync.Mutex
 		relEachRepo(ctx, own, 4, func(full string) {
-			people, err := ghclient.PaginateInto[relUser](ctx, t.Client, fmt.Sprintf("/repos/%s/stargazers?per_page=100", full), t.Opts.StargazerPages)
+			people, morePeople, err := readList[relUser](ctx, t, r.Name(), "stargazers of "+full, fmt.Sprintf("/repos/%s/stargazers?per_page=100", full), t.Opts.StargazerPages)
 			if err != nil {
+				// GitHub answers "not found" for the stargazers of some
+				// repositories that plainly exist. That is one fact about
+				// the account's repositories, said once below, and not a
+				// separate failure for each of them.
+				if errors.Is(err, ghclient.ErrNotFound) || errors.Is(err, ghclient.ErrForbidden) {
+					tmu.Lock()
+					unlisted++
+					tmu.Unlock()
+					return
+				}
 				t.Warn(r.Name(), "stargazers of %s failed: %v", full, err)
 				return
 			}
-			if len(people) == t.Opts.StargazerPages*100 {
+			if morePeople {
 				tmu.Lock()
 				truncated++
 				tmu.Unlock()
@@ -346,6 +357,9 @@ func (r Relations) Collect(ctx context.Context, t *Task) error {
 		})
 		if truncated > 0 {
 			t.Warn(r.Name(), "stargazer list hit the page cap on %d repositories: star counts here are a floor, not a total", truncated)
+		}
+		if unlisted > 0 {
+			t.Warn(r.Name(), "GitHub would not list who starred %d of the account's repositories, so nobody who starred those is counted", unlisted)
 		}
 	} else {
 		t.Warn(r.Name(), "who starred this account's repositories was not read in this scan")
@@ -437,7 +451,7 @@ func relNames(ctx context.Context, t *Task, relations []model.Relation) {
 			Login string `json:"login"`
 			Name  string `json:"name"`
 		}
-		if err := t.Client.GraphQL(ctx, q.String(), nil, &out); err != nil {
+		if err := graphQL(ctx, t, "relations", "display names of the ranked accounts", q.String(), nil, &out); err != nil {
 			if ctx.Err() == nil {
 				t.Warn("relations", "display names for the ranked accounts could not be read (%v), so they are listed by username only", err)
 			}

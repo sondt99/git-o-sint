@@ -159,6 +159,8 @@ func repoLine(r RepoRef) string {
 		facts = append(facts, "organization repository")
 	case "contributed":
 		facts = append(facts, "known only from commits")
+	case "collaborator":
+		facts = append(facts, "another account's, as a collaborator")
 	default:
 		facts = append(facts, escape(r.Relation))
 	}

@@ -1036,6 +1036,12 @@ func TestCheckpointLosesNothingFromTheReport(t *testing.T) {
 // instead of comparing equal because it was empty on both sides.
 func fill(t *testing.T, v reflect.Value, path string) {
 	t.Helper()
+	// Raw JSON has to be valid JSON to be encoded at all, so it gets a
+	// document rather than the bytes the slice case would put there.
+	if v.Type() == reflect.TypeOf(json.RawMessage{}) {
+		v.Set(reflect.ValueOf(json.RawMessage(`{"filled":true}`)))
+		return
+	}
 	switch v.Kind() {
 	case reflect.String:
 		v.SetString("x")
@@ -1144,5 +1150,103 @@ func TestStepDoesNotReportTheRestAsSkipped(t *testing.T) {
 	}
 	if n := notRun(rep); n != 2 {
 		t.Errorf("--only a should record the 2 collectors left out, recorded %d", n)
+	}
+}
+
+// TestReportRecordsItsPlan covers the plan a report carries: which collectors
+// it was built from, which were left out by request, and the options. Before
+// this a collector left out was only an empty section and a sentence in the
+// warnings, which a person can read and a program cannot.
+func TestReportRecordsItsPlan(t *testing.T) {
+	collectors := func(rep model.Report) []string {
+		if rep.Plan == nil {
+			t.Fatal("the report has no plan")
+		}
+		return rep.Plan.Collectors
+	}
+
+	t.Run("a full scan lists every collector in order", func(t *testing.T) {
+		rep := run(t, newRunner(nil, newLine("a", "b", "c")), "target", Options{Collect: collect.DefaultOptions()})
+		same(t, "collectors", collectors(rep), []string{"a", "b", "c"})
+		if len(rep.Plan.Skipped) != 0 {
+			t.Errorf("nothing was left out, but the plan lists %v", rep.Plan.Skipped)
+		}
+		if rep.Schema != model.SchemaVersion {
+			t.Errorf("schema is %d, want %d", rep.Schema, model.SchemaVersion)
+		}
+		var options map[string]any
+		if err := json.Unmarshal(rep.Plan.Options, &options); err != nil {
+			t.Fatalf("the recorded options are not JSON: %v", err)
+		}
+		if options["commit_repos"] != float64(collect.DefaultOptions().CommitRepos) {
+			t.Errorf("the recorded options do not hold the options the scan ran with: %v", options)
+		}
+		if rep.Plan.Anonymous {
+			t.Error("a scan with a token is recorded as anonymous")
+		}
+	})
+
+	t.Run("collectors left out by request are named", func(t *testing.T) {
+		rep := run(t, newRunner(nil, newLine("a", "b", "c")), "target", Options{Only: []string{"b"}})
+		same(t, "collectors", collectors(rep), []string{"b"})
+		same(t, "skipped", rep.Plan.Skipped, []string{"a", "c"})
+	})
+
+	t.Run("a stepped scan adds each step and skips nothing", func(t *testing.T) {
+		l := newLine("a", "b", "c")
+		first := run(t, newRunner(nil, l), "target", Options{Only: []string{"a"}, Step: true})
+		second := run(t, newRunner(nil, l), "target", Options{Only: []string{"b"}, Step: true, Seed: &first})
+		third := run(t, newRunner(nil, l), "target", Options{Only: []string{"c"}, Step: true, Seed: &second})
+		same(t, "collectors", collectors(third), []string{"a", "b", "c"})
+		if len(third.Plan.Skipped) != 0 {
+			t.Errorf("a stepped scan ran everything, but the plan lists %v as skipped", third.Plan.Skipped)
+		}
+	})
+
+	t.Run("a resumed scan lists the collectors it reused", func(t *testing.T) {
+		st := newMemStore()
+		l := newLine("a", "b", "c", "d")
+		r := newRunner(st, l)
+		cutShort(t, r, l, "c", "target", DefaultOptions())
+		rep := run(t, r, "target", resuming())
+		same(t, "collectors", collectors(rep), []string{"a", "b", "c", "d"})
+	})
+
+	t.Run("a failed collector still ran", func(t *testing.T) {
+		l := newLine("a", "b")
+		l.get("b").during = func(context.Context, *collect.Task) error { return errors.New("upstream went away") }
+		rep := run(t, newRunner(nil, l), "target", Options{})
+		same(t, "collectors", collectors(rep), []string{"a", "b"})
+	})
+}
+
+// TestRunnerStatesTheKindOfWhatItSays checks the runner's own warnings carry
+// the right kind: a collector left out is a gap, and a resume is a note.
+func TestRunnerStatesTheKindOfWhatItSays(t *testing.T) {
+	kindOf := func(rep model.Report, needle string) model.WarningKind {
+		for _, w := range rep.Warnings {
+			if strings.Contains(w.Message, needle) {
+				return w.Kind
+			}
+		}
+		t.Fatalf("no warning contains %q in %+v", needle, rep.Warnings)
+		return ""
+	}
+
+	rep := run(t, newRunner(nil, newLine("a", "b")), "target", Options{Only: []string{"a"}})
+	if got := kindOf(rep, "not run in this scan"); got != model.KindGap {
+		t.Errorf("a collector left out is recorded as %q, want a gap", got)
+	}
+
+	st := newMemStore()
+	l := newLine("a", "b", "c")
+	r := newRunner(st, l)
+	cutShort(t, r, l, "b", "target", DefaultOptions())
+	rep = run(t, r, "target", resuming())
+	if got := kindOf(rep, resumed); got != model.KindNote {
+		t.Errorf("the resume notice is recorded as %q, want a note", got)
+	}
+	if rep.Gaps() != 0 {
+		t.Errorf("a resumed scan that ran to the end counts %d gap(s): %+v", rep.Gaps(), rep.Warnings)
 	}
 }

@@ -62,7 +62,7 @@ const contribYearQuery = `query($u:String!,$from:DateTime!,$to:DateTime!){
         contributions{ totalCount }
       }
       pullRequestContributionsByRepository(maxRepositories:100){
-        repository{ nameWithOwner isFork owner{__typename login} }
+        repository{ nameWithOwner isFork isPrivate owner{__typename login} }
         contributions{ totalCount }
       }
     }
@@ -282,7 +282,7 @@ func (c Contribs) Collect(ctx context.Context, t *Task) error {
 		t.AddRepoContribs(rows...)
 	}
 	if len(privateSkipped) > 0 {
-		t.Warn(c.Name(), "%d private repository/repositories were left out of the contribution list: they are visible only because of the token running this scan, and they are not public exposure", len(privateSkipped))
+		t.Withheld(c.Name(), "%d private repository/repositories were left out of the contribution list: they are visible only because of the token running this scan, and they are not public exposure", len(privateSkipped))
 	}
 	if walkedWindow < len(windows) {
 		t.Warn(c.Name(), "walked %d of %d calendar years: the contribution totals below are a floor, not a total", walkedWindow, len(windows))
@@ -365,17 +365,22 @@ func contribWalk(ctx context.Context, t *Task, w slice.Window, depth int, tally 
 		"from": w.From.UTC().Format(time.RFC3339),
 		"to":   w.To.UTC().Format(time.RFC3339),
 	}
-	if err := t.Client.GraphQL(ctx, contribYearQuery, vars, &out); err != nil {
+	if err := graphQL(ctx, t, "contribs", "contributions for "+w.String(), contribYearQuery, vars, &out); err != nil {
 		return contribCollection{}, false, err
 	}
 	if out.User == nil {
 		return contribCollection{}, false, fmt.Errorf("contribs: no user node for %q in window %s", t.Target, w)
 	}
 	col := out.User.ContributionsCollection
-	saturated := len(col.CommitContributionsByRepository) >= contribRepoCap
+	// Both lists are cut at the same cap with no sign of it but their
+	// length. Only the commit list used to be looked at, so a year with a
+	// hundred repositories of pull requests lost the rest unnoticed.
+	saturated := len(col.CommitContributionsByRepository) >= contribRepoCap ||
+		len(col.PullRequestContributionsByRepository) >= contribRepoCap
+	capped := contribDistinct(col)
 
 	if saturated && depth < contribMaxDepth {
-		t.Warn("contribs", "window %s hit the %d repository cap, bisecting to recover the overflow", w, contribRepoCap)
+		t.Note("contribs", "window %s hit the %d repository cap, bisecting to recover the overflow", w, contribRepoCap)
 		left, right := w.Halves()
 		sub := make(map[string]*contribTally)
 		recovered := true
@@ -391,17 +396,32 @@ func contribWalk(ctx context.Context, t *Task, w slice.Window, depth int, tally 
 		}
 		// Only trust the bisection if it is at least as complete as the page
 		// it replaces. A half that errored out would otherwise lose data.
-		if recovered && len(sub) >= len(col.CommitContributionsByRepository) {
+		if recovered && len(sub) >= capped {
 			contribMergeTally(tally, sub)
 			return col, saturated, nil
 		}
-		t.Warn("contribs", "bisection of %s recovered %d repositories against %d in the capped page, keeping the capped page: repositories are missing from this window", w, len(sub), len(col.CommitContributionsByRepository))
+		t.Warn("contribs", "bisection of %s recovered %d repositories against %d in the capped page, keeping the capped page: repositories are missing from this window", w, len(sub), capped)
 	} else if saturated {
 		t.Warn("contribs", "window %s is still saturated at bisection depth %d, repositories are missing from this window", w, depth)
 	}
 
 	contribTallyCollection(tally, col)
 	return col, saturated, nil
+}
+
+// contribDistinct counts the repositories one window names, across both of
+// its lists. Private ones are left out, as they are from the tally a
+// bisection is compared against.
+func contribDistinct(col contribCollection) int {
+	seen := make(map[string]struct{})
+	for _, list := range [][]contribRepoEdge{col.CommitContributionsByRepository, col.PullRequestContributionsByRepository} {
+		for _, e := range list {
+			if e.Repository.NameWithOwner != "" && !e.Repository.IsPrivate {
+				seen[strings.ToLower(e.Repository.NameWithOwner)] = struct{}{}
+			}
+		}
+	}
+	return len(seen)
 }
 
 // contribTallyCollection folds one window's repository buckets into tally.
@@ -430,8 +450,9 @@ func contribTallyFor(tally map[string]*contribTally, e contribRepoEdge) *contrib
 		r = &contribTally{name: name, owner: e.Repository.Owner.Login, ownerType: e.Repository.Owner.Typename}
 		tally[key] = r
 	}
-	// A repository is a fork or private if any window said so. The PR bucket
-	// does not ask for isPrivate, so it can only ever add information here.
+	// A repository is a fork or private if any window, or either list, said
+	// so. Both lists are asked for isPrivate: the pull request list once was
+	// not, and a private repository seen only there passed as public.
 	r.isFork = r.isFork || e.Repository.IsFork
 	r.private = r.private || e.Repository.IsPrivate
 	if r.ownerType == "" {
@@ -502,7 +523,7 @@ func (c Contribs) crossCheck(ctx context.Context, t *Task, seen map[string]struc
 		return 0
 	}
 	var out contribReposResult
-	if err := t.Client.GraphQL(ctx, contribReposQuery, map[string]any{"u": t.Target}, &out); err != nil {
+	if err := graphQL(ctx, t, c.Name(), "the cross check of repositories contributed to", contribReposQuery, map[string]any{"u": t.Target}, &out); err != nil {
 		t.Warn(c.Name(), "repositoriesContributedTo cross check failed, the repository list is the year walk alone: %v", err)
 		return 0
 	}
@@ -525,6 +546,7 @@ func (c Contribs) crossCheck(ctx context.Context, t *Task, seen map[string]struc
 	}
 
 	var add []model.Repo
+	found := 0
 	for _, n := range list.Nodes {
 		if n.NameWithOwner == "" {
 			continue
@@ -534,15 +556,25 @@ func (c Contribs) crossCheck(ctx context.Context, t *Task, seen map[string]struc
 			continue
 		}
 		known[key] = struct{}{}
-		seen[key] = struct{}{}
 		add = append(add, contribRepoToModel(n))
+		// A private node is still handed to the report, which refuses it
+		// and keeps the tally of what it refused. It is not counted as
+		// found: counted, the number of repositories contributed to changed
+		// with the token that ran the scan.
+		if n.IsPrivate {
+			continue
+		}
+		seen[key] = struct{}{}
+		found++
 	}
 	if len(add) == 0 {
 		return 0
 	}
 	t.AddRepos(add...)
-	t.Say(c.Name(), "cross check added %d repositories the year walk missed", len(add))
-	return len(add)
+	if found > 0 {
+		t.Say(c.Name(), "cross check added %d repositories the year walk missed", found)
+	}
+	return found
 }
 
 // contribRepoToModel converts a GraphQL repository node into the report type.

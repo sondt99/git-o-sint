@@ -36,6 +36,12 @@ const (
 	// prFallbackYears bounds the slice plan when the profile is missing, which
 	// happens when the profile collector failed or was skipped.
 	prFallbackYears = 15
+	// prPlanCounts bounds what planning the date windows may spend: 240
+	// counts is eight minutes of the search allowance. A person's history
+	// plans in a few dozen. Only an account opening thousands of pull
+	// requests a day gets near it, and without a bound such an account
+	// would be planned for hours before a single pull request was read.
+	prPlanCounts = 240
 	// prSource is the provenance source string for every record here.
 	prSource = "search/issues"
 )
@@ -111,17 +117,18 @@ func (p PullRequests) Collect(ctx context.Context, t *Task) error {
 	}
 
 	t.Say(p.Name(), "planning date windows for author:%s", login)
-	windows, soft, err := slice.Plan(ctx, from, to, countFn)
-	// Every ErrTooNarrow marks a single day holding more than 1000 PRs, which
-	// means data that no query shape can reach. That is a real gap in the
-	// report and must be visible.
+	windows, soft, err := slice.Plan(ctx, from, to, countFn, prPlanCounts)
 	for _, s := range soft {
-		if errors.Is(s, slice.ErrTooNarrow) {
-			// A single day over the ceiling. The window loop below reads
-			// such a day from both ends and reports only what is still out
-			// of reach after that.
-			continue
-		} else {
+		switch {
+		case errors.Is(s, slice.ErrTooNarrow):
+			// More than 1000 pull requests in a single second. The window
+			// loop below reads such a window from both ends and reports
+			// only what is still out of reach after that.
+		case errors.Is(s, slice.ErrBudget):
+			// Said once here. The windows it left too wide are each
+			// reported below with what could and could not be read.
+			t.Warn(p.Name(), "planning the search stopped at its budget of %d counts, which an account opening pull requests at the rate of automation exhausts. Some date windows were left holding more than one query can return, so the list is incomplete", prPlanCounts)
+		default:
 			t.Warn(p.Name(), "slice planner: %v", s)
 		}
 	}
@@ -148,15 +155,33 @@ func (p PullRequests) Collect(ctx context.Context, t *Task) error {
 
 	for _, w := range windows {
 		q := base + " " + w.Qualifier("created")
-		want := counts[w.String()]
+		want, sized := counts[w.String()]
+		if !sized {
+			// The planner ran out of budget before it sized this window.
+			// One count here says whether it needs reading from both ends.
+			n, err := countFn(ctx, w)
+			if err != nil {
+				if ctx.Err() != nil {
+					return err
+				}
+				t.Warn(p.Name(), "window %s could not be sized (%v), so that slice is missing", w, err)
+				continue
+			}
+			want = n
+		}
+		if want == 0 {
+			continue
+		}
 		got := 0
 		before := len(out)
 
-		// Search will not page past 1000 results, and a window cannot be
-		// narrower than a day. So a day holding more than 1000 is read
-		// twice, oldest first and then newest first: each pass reaches 1000
-		// from its own end, which doubles what can be recovered. Anything
-		// in the middle of a day with more than 2000 stays out of reach.
+		// Search will not page past 1000 results. The planner cuts a window
+		// until it holds fewer, down to a single second, so one that still
+		// holds more is either a second in which over 1000 pull requests
+		// were opened, or a window the planner had no budget left to cut.
+		// Either way it is read twice, oldest first and then newest first:
+		// each pass reaches 1000 from its own end, which doubles what can
+		// be recovered. Whatever lies between stays out of reach.
 		orders := []string{""}
 		saturated := want > slice.Ceiling
 		if saturated {
@@ -216,7 +241,7 @@ func (p PullRequests) Collect(ctx context.Context, t *Task) error {
 		}
 		reached := len(out) - before
 		if saturated && reached < want {
-			t.Warn(p.Name(), "%s holds %d pull requests and %d could be reached, reading it from both ends: search stops at 1000 results a query and a window cannot be narrower than a day", w, want, reached)
+			t.Warn(p.Name(), "%s holds %d pull requests and %d could be reached, reading it from both ends: search stops at 1000 results a query, and this window was not cut any smaller", w, want, reached)
 		}
 		t.Say(p.Name(), "window %s: %d of %d", w, reached, want)
 	}
@@ -257,6 +282,8 @@ func (p PullRequests) sampleNewest(ctx context.Context, t *Task) error {
 
 	var out []model.PullRequest
 	total := 0
+	// answered is set once a search page came back.
+	answered := false
 	for page := 1; page <= t.Opts.PRSearchPages; page++ {
 		v := url.Values{}
 		v.Set("q", base)
@@ -272,7 +299,7 @@ func (p PullRequests) sampleNewest(ctx context.Context, t *Task) error {
 			t.Warn(p.Name(), "pull request search page %d failed (%v), so the list is shorter than planned", page, err)
 			break
 		}
-		total = res.TotalCount
+		total, answered = res.TotalCount, true
 		for _, it := range res.Items {
 			if pr, ok := prToModel(it); ok {
 				out = append(out, pr)
@@ -286,6 +313,12 @@ func (p PullRequests) sampleNewest(ctx context.Context, t *Task) error {
 		t.AddPRs(out...)
 	}
 
+	if !answered {
+		// The search never answered, so there is no total: the failure is
+		// already on record, and "0, exact total" would be a second, false
+		// statement on top of it.
+		return nil
+	}
 	merged := -1
 	if total > 0 {
 		if res, err := prSearchPage(ctx, t, base+" is:merged", 1, 1); err == nil {

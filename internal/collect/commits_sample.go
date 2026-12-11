@@ -96,7 +96,9 @@ func (c Commits) sampleBySearch(ctx context.Context, t *Task, alongsideWalk bool
 	set := dedupe.NewCommitSet(login)
 	forks := commitForkFlags(t)
 	for _, existing := range t.SnapshotCommits() {
-		set.Add(existing, forks[existing.Repo])
+		// The flags are keyed in lower case. Looked up as spelled, a fork
+		// with a capital in its name was fed back in as not a fork.
+		set.Add(existing, forks[strings.ToLower(existing.Repo)])
 	}
 
 	type repoYear struct {
@@ -109,6 +111,14 @@ func (c Commits) sampleBySearch(ctx context.Context, t *Task, alongsideWalk bool
 	repoFork := make(map[string]bool)
 	ownerType := make(map[string]string)
 	total, foreign := 0, 0
+	// answered is set once a search page came back. Until then the total is
+	// not a count of anything, and an empty sample is not an answer.
+	answered := false
+	// placed holds the hashes already given a time zone. Search returns one
+	// result per repository a commit is in, so a commit echoed by two forks
+	// arrives three times, and counted per result the zone figures added up
+	// to more commits than were read.
+	placed := make(map[string]struct{})
 
 	t.Say(c.Name(), "sampling the newest commits through search")
 	for page := 1; page <= pages; page++ {
@@ -134,7 +144,7 @@ func (c Commits) sampleBySearch(ctx context.Context, t *Task, alongsideWalk bool
 			}
 			break
 		}
-		total = res.TotalCount
+		total, answered = res.TotalCount, true
 		for _, it := range res.Items {
 			if it.Repository.Private || it.SHA == "" {
 				continue
@@ -159,8 +169,11 @@ func (c Commits) sampleBySearch(ctx context.Context, t *Task, alongsideWalk bool
 					"found by commit search, attributed to the account by GitHub. Signature status is not part of a search result, so it is unknown here rather than false"),
 			}
 			set.Add(commit, it.Repository.Fork)
-			_, offset := it.Commit.Author.Date.Zone()
-			zones[offset]++
+			if _, dup := placed[it.SHA]; !dup {
+				placed[it.SHA] = struct{}{}
+				_, offset := it.Commit.Author.Date.Zone()
+				zones[offset]++
+			}
 			repoFork[it.Repository.FullName] = it.Repository.Fork
 			ownerType[it.Repository.FullName] = it.Repository.Owner.Type
 			perRepo[repoYear{it.Repository.FullName, it.Commit.Author.Date.Year()}]++
@@ -173,10 +186,13 @@ func (c Commits) sampleBySearch(ctx context.Context, t *Task, alongsideWalk bool
 	commits := set.Commits()
 	t.SetCommits(commits)
 	if foreign > 0 {
-		t.Warn(c.Name(), "ignored %d search result(s) that GitHub attributes to a different account", foreign)
+		t.Note(c.Name(), "ignored %d search result(s) that GitHub attributes to a different account", foreign)
 	}
 	if len(commits) == 0 {
-		if !alongsideWalk {
+		// Said only when the search answered. A search that failed has been
+		// reported as failed, and "returned nothing" on top of that states
+		// an answer nobody got.
+		if !alongsideWalk && answered {
 			t.Warn(c.Name(), "the commit search returned nothing GitHub attributes to this account, so there is no commit detail and no addresses from commits")
 		}
 		return nil
@@ -220,6 +236,12 @@ func (c Commits) sampleBySearch(ctx context.Context, t *Task, alongsideWalk bool
 	}
 
 	commitZoneStats(t, zones)
+	if !answered {
+		// Commits from an earlier step or a resumed scan are in the report,
+		// but this search told us nothing: no total, and nothing to compare
+		// the sample against.
+		return nil
+	}
 	t.AddStats(model.Stat{Label: "Public commits attributed by GitHub", Value: total,
 		Note: "exact count in public repositories, from commit search"})
 	if alongsideWalk {
