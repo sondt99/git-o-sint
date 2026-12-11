@@ -169,4 +169,19 @@ func TestStepsLive(t *testing.T) {
 	if bounded != 1 {
 		t.Errorf("the bounded notice appears %d times across the whole scan, want exactly 1", bounded)
 	}
+	// Every collector ran, one per step, so none may be reported as left out.
+	// The first version of stepping told the reader eleven collectors had
+	// not run, and this test passed anyway because it never looked.
+	seen := map[string]int{}
+	for _, w := range report.Warnings {
+		if strings.Contains(w.Message, "not run in this scan") {
+			t.Errorf("collector %q is reported as not run, but every collector ran: %q", w.Collector, w.Message)
+		}
+		seen[w.Collector+"|"+w.Message]++
+	}
+	for key, n := range seen {
+		if n > 1 {
+			t.Errorf("the same gap is recorded %d times: %q", n, key)
+		}
+	}
 }

@@ -1112,3 +1112,37 @@ func TestRunnerPipelineOverride(t *testing.T) {
 		t.Errorf("Names is for help text and must keep listing the standard pipeline, got %v", got)
 	}
 }
+
+// TestStepDoesNotReportTheRestAsSkipped pins a regression that reached
+// production. A scan run one collector at a time uses Only for each step, and
+// the first step has no seed report yet. It was treated as a request to skip
+// every other collector, so its report said eleven collectors had not run,
+// and that statement stayed in the report while each of them ran.
+func TestStepDoesNotReportTheRestAsSkipped(t *testing.T) {
+	notRun := func(rep model.Report) int {
+		n := 0
+		for _, w := range rep.Warnings {
+			if strings.Contains(w.Message, "not run in this scan") {
+				n++
+			}
+		}
+		return n
+	}
+	rep, err := newRunner(nil, newLine("a", "b", "c")).Run(context.Background(), "target", Options{Only: []string{"a"}, Step: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := notRun(rep); n != 0 {
+		t.Errorf("a step reported %d collector(s) as not run; they are only not yet run", n)
+	}
+
+	// The same Only without Step is a person asking to leave collectors out,
+	// and that still has to be written down.
+	rep, err = newRunner(nil, newLine("a", "b", "c")).Run(context.Background(), "target", Options{Only: []string{"a"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := notRun(rep); n != 2 {
+		t.Errorf("--only a should record the 2 collectors left out, recorded %d", n)
+	}
+}

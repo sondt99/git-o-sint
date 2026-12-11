@@ -323,6 +323,7 @@ func Step(w http.ResponseWriter, r *http.Request) {
 
 	client, opts, anonymous := session(r)
 	opts.Only = []string{name}
+	opts.Step = true
 	if body.Report != nil {
 		if !strings.EqualFold(body.Report.Target, target) {
 			fail(w, http.StatusBadRequest, "the report sent with this step belongs to a different account")

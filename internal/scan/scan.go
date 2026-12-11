@@ -55,6 +55,10 @@ type Options struct {
 	// Fresh discards any partial scan saved for this target before starting.
 	// It wins over Resume when both are set.
 	Fresh bool
+	// Step marks this run as one step of a scan that a caller is driving a
+	// collector at a time. The collectors left out by Only are then not
+	// skipped, only not yet run, and must not be reported as gaps.
+	Step bool
 	// Seed is a report to continue from, handed in by the caller instead of
 	// loaded from the store. It is how a scan is run one collector at a time
 	// by a client that holds the state between calls, which is what a
@@ -141,9 +145,14 @@ func (r *Runner) Run(ctx context.Context, target string, opts Options) (model.Re
 
 	// A collector left out with --only or --skip leaves an empty section, and
 	// an empty section reads as "nothing there". So each one left out is
-	// written down. A seeded scan is exempt: it runs one collector at a time
-	// by design, and the others are not skipped, only not yet run.
-	if opts.Seed == nil && (len(opts.Only) > 0 || len(opts.Skip) > 0) {
+	// written down.
+	//
+	// A stepped scan is exempt, and it has to say so itself. The first
+	// version exempted any run that carried a seed report, but the first
+	// step of a stepped scan has no seed yet: it was taken for a request to
+	// skip everything else, and its report told the reader that eleven
+	// collectors had not run when each of them ran moments later.
+	if !opts.Step && opts.Seed == nil && (len(opts.Only) > 0 || len(opts.Skip) > 0) {
 		running := make(map[string]struct{}, len(pipeline))
 		for _, c := range pipeline {
 			running[c.Name()] = struct{}{}
