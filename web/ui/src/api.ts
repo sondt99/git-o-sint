@@ -196,6 +196,8 @@ export class StepError extends Error {
   constructor(
     message: string,
     readonly status: number,
+    /** The server's own name for the refusal, when it gave one. */
+    readonly code = "",
   ) {
     super(message);
     this.name = "StepError";
@@ -313,15 +315,15 @@ export async function stepHosted(
     );
   }
 
-  let body: Partial<StepResult> & { error?: string };
+  let body: Partial<StepResult> & { error?: string; code?: string };
   try {
-    body = (await res.json()) as Partial<StepResult> & { error?: string };
+    body = (await res.json()) as Partial<StepResult> & { error?: string; code?: string };
   } catch {
     // No JSON means the answer came from the platform in front of the server,
     // not from the server, so the status is all there is to go on.
     throw new StepError(platformReason(res.status), res.status);
   }
-  if (!res.ok) throw new StepError(body.error ?? `the server answered ${res.status}`, res.status);
+  if (!res.ok) throw new StepError(body.error ?? `the server answered ${res.status}`, res.status, body.code ?? "");
   if (!body.report) throw new StepError("the server returned no report", res.status);
   return body as StepResult;
 }

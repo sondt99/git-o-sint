@@ -241,6 +241,10 @@ func Scan(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, "target must be a valid GitHub username")
 		return
 	}
+	// One request here runs every collector.
+	if !admit(w, r, len(scan.Names())) {
+		return
+	}
 
 	deadline := Budget()
 	ctx, cancel := context.WithTimeout(r.Context(), deadline)
@@ -371,6 +375,12 @@ func Step(w http.ResponseWriter, r *http.Request) {
 	} else if at > 0 {
 		// Every collector after the first reads what earlier ones found.
 		fail(w, http.StatusBadRequest, "this step needs the report from the steps before it")
+		return
+	}
+
+	// Counted only now, once the request is known to be one that will run a
+	// collector: a malformed request costs the visitor nothing.
+	if !admit(w, r, 1) {
 		return
 	}
 

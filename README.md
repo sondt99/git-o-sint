@@ -176,6 +176,15 @@ A hosted scan runs **one collector per request**. The page holds the report so f
 
 `gosint serve --hosted` runs that same stateless interface on your own machine, for testing it without deploying.
 
+**Sharing a deployment.** A visitor who pastes their own token spends their own GitHub allowance. A visitor who does not spends something shared: GitHub's allowance for callers with no token, 60 requests an hour for everyone leaving through the same address, or the owner's own allowance if the deployment was given a token. So those scans are limited per visitor address, to about six an hour by default. A visitor past the limit is told so and told that their own token lifts it.
+
+| Setting | Effect |
+|---|---|
+| `GOSINT_VISITOR_RUNS` | Collector runs one visitor may spend an hour on the shared allowance. A scan is one run per collector. `0` turns the limit off |
+| a key value store attached to the project (`KV_REST_API_URL` and `KV_REST_API_TOKEN`, or the `UPSTASH_REDIS_REST_*` pair) | The count is shared by every instance, and the limit is exact |
+
+Without a store the count is kept in the running instance. That stops one visitor scanning again and again, which is the ordinary case, but it does not hold across instances or a cold start. The store path is written to the documented REST interface and tested against a stand in for it, not against a live store. For a deployment meant for one person or one team, the platform's Deployment Protection in front of it is simpler than either.
+
 Token handling on a hosted deployment: the visitor may paste their own token, which travels with each request in `X-GitHub-Token`, is never stored on the server and never logged. In the browser it is kept for the tab's lifetime unless the visitor ticks "Keep it on this device". With no token the scan still runs, on the anonymous plan above. Set `GITHUB_TOKEN` on the deployment only if you intend everyone who can reach the URL to spend your allowance.
 
 The page renders text that scanned accounts control, so it treats a profile as adversarial input: links are rendered only for plain `http` and `https` addresses, a content security policy stops any injected script from running, and the Markdown and CSV exports neutralise formula and markup injection.

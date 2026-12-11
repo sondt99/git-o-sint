@@ -751,6 +751,22 @@ async function scanInSteps(target: string, token: string): Promise<Report> {
       // on. A 4xx is the server refusing, and the next step would be refused
       // the same way.
       if (!report || [400, 401, 404, 413].includes(status)) throw new Error(reason);
+      // The server's limit on scans made on its own allowance. Every later
+      // step would be refused the same way, so the scan ends here with what
+      // it has, and says once why the rest is missing.
+      if (error instanceof StepError && error.code === "visitor_limit") {
+        report.warnings = [
+          ...(report.warnings ?? []),
+          {
+            collector: "hosted",
+            kind: "gap",
+            message: `the scan stopped after ${step} of ${names.length} parts, so the rest is missing. ${reason}`,
+            at: new Date().toISOString(),
+          },
+        ];
+        logProgress({ collector: name, message: "stopped: this server's limit for visitors was reached", done: step, total: names.length, error: true });
+        break;
+      }
       report.warnings = [
         ...(report.warnings ?? []),
         {
