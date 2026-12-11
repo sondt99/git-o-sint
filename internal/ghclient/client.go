@@ -46,8 +46,10 @@ type Cache interface {
 }
 
 const (
-	apiBase   = "https://api.github.com"
-	webBase   = "https://github.com"
+	apiHost   = "api.github.com"
+	webHost   = "github.com"
+	apiBase   = "https://" + apiHost
+	webBase   = "https://" + webHost
 	userAgent = "gosint"
 	// defaultAccept is the media type every ordinary REST call asks for.
 	defaultAccept = "application/vnd.github+json"
@@ -65,6 +67,17 @@ var ErrPaginationCapped = errors.New("ghclient: endpoint pagination limit reache
 
 // ErrNotFound is returned for a 404.
 var ErrNotFound = errors.New("ghclient: not found")
+
+// ErrForbidden is a 403 that is a refusal and not a rate limit: a list too
+// large to serve, an organization behind SAML, a repository under a block.
+// Asking again gets the same answer, so it is returned at once and says
+// nothing about the caller's allowance.
+var ErrForbidden = errors.New("ghclient: forbidden")
+
+// ErrNotGitHub is returned for an address that is not GitHub's. Every address
+// this client requests is one it built, or one GitHub handed it as the next
+// page, so anything else is a mistake or an attempt to send it somewhere.
+var ErrNotGitHub = errors.New("ghclient: not a GitHub address")
 
 // Client talks to GitHub.
 type Client struct {
@@ -106,7 +119,11 @@ func New(opts ...Option) *Client {
 	for _, o := range opts {
 		o(c)
 	}
-	if c.Token == "" && !c.ForceAnonymous {
+	if c.ForceAnonymous {
+		// "No credential at all" has to hold whatever else was passed in. A
+		// token given alongside used to be kept, and sent.
+		c.Token = ""
+	} else if c.Token == "" {
 		c.Token = DiscoverToken()
 	}
 	if c.Token == "" {
@@ -143,20 +160,67 @@ func DiscoverToken() string {
 	return ""
 }
 
-// bucketFor classifies a request path into its rate limit pool.
-func bucketFor(rawURL string) limiter.Bucket {
-	switch {
-	case strings.Contains(rawURL, "/graphql"):
-		return limiter.GraphQL
-	case strings.Contains(rawURL, "/search/code"):
-		return limiter.CodeSearch
-	case strings.Contains(rawURL, "/search/"):
-		return limiter.Search
-	case strings.HasPrefix(rawURL, webBase):
-		return limiter.HTML
-	default:
-		return limiter.Core
+// target is where a request is going, worked out once from its address.
+type target struct {
+	// api is true for the REST and GraphQL host, false for github.com pages.
+	api    bool
+	bucket limiter.Bucket
+}
+
+// classify reads an address into the host it is for and the rate limit pool
+// it spends from, and refuses one that is not GitHub's.
+//
+// The pool is decided by the endpoint, which is the path on the API host. It
+// used to be decided by looking for "/graphql" and "/search/" anywhere in the
+// address, so the releases of a repository called graphql-js were charged to
+// the GraphQL pool, which an anonymous caller does not have: the request was
+// refused without being sent.
+func classify(rawURL string) (target, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Scheme != "https" || u.User != nil {
+		return target{}, fmt.Errorf("%w: %q", ErrNotGitHub, rawURL)
 	}
+	switch strings.ToLower(u.Host) {
+	case apiHost:
+		switch {
+		case u.Path == "/graphql":
+			return target{api: true, bucket: limiter.GraphQL}, nil
+		case u.Path == "/search/code":
+			return target{api: true, bucket: limiter.CodeSearch}, nil
+		case strings.HasPrefix(u.Path, "/search/"):
+			return target{api: true, bucket: limiter.Search}, nil
+		}
+		return target{api: true, bucket: limiter.Core}, nil
+	case webHost:
+		return target{bucket: limiter.HTML}, nil
+	}
+	return target{}, fmt.Errorf("%w: %q", ErrNotGitHub, rawURL)
+}
+
+// bucketFor is the rate limit pool an address spends from. An address that
+// is not GitHub's spends from none, and is never requested.
+func bucketFor(rawURL string) limiter.Bucket {
+	to, err := classify(rawURL)
+	if err != nil {
+		return ""
+	}
+	return to.bucket
+}
+
+// rateLimited tells a 403 or 429 that means "slow down" from a 403 that means
+// "no". GitHub uses 403 for both. A refusal treated as a rate limit closed
+// the whole pool: one repository whose contributor list is too large to
+// serve, and every later request in the scan failed unsent, reported as the
+// token being used up.
+func rateLimited(status int, h http.Header, body []byte) bool {
+	if status == http.StatusTooManyRequests || h.Get("Retry-After") != "" {
+		return true
+	}
+	if h.Get("X-RateLimit-Remaining") == "0" {
+		return true
+	}
+	text := strings.ToLower(string(body))
+	return strings.Contains(text, "rate limit") || strings.Contains(text, "abuse detection")
 }
 
 // rawResponse is one completed HTTP exchange.
@@ -169,7 +233,11 @@ type rawResponse struct {
 
 // do performs one request with limiter, cache, retry and error mapping.
 func (c *Client) do(ctx context.Context, method, rawURL string, body []byte, accept string) (*rawResponse, error) {
-	bucket := bucketFor(rawURL)
+	to, err := classify(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	bucket := to.bucket
 	cacheable := method == http.MethodGet && c.Store != nil
 	// The same URL answers with a different body under a different media
 	// type: /users/{u}/starred only includes starred_at when asked for the
@@ -208,10 +276,12 @@ func (c *Client) do(ctx context.Context, method, rawURL string, body []byte, acc
 		if accept != "" {
 			req.Header.Set("Accept", accept)
 		}
-		if c.Token != "" && !strings.HasPrefix(rawURL, webBase) {
+		// The token goes to the API host and nowhere else. It used to go to
+		// anything that did not start with the address of github.com.
+		if c.Token != "" && to.api {
 			req.Header.Set("Authorization", "Bearer "+c.Token)
 		}
-		if strings.HasPrefix(rawURL, apiBase) {
+		if to.api {
 			req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 		}
 		if body != nil {
@@ -224,7 +294,7 @@ func (c *Client) do(ctx context.Context, method, rawURL string, body []byte, acc
 		resp, err := c.HTTP.Do(req)
 		if err != nil {
 			lastErr = err
-			if sleepErr := c.Lim.Sleep(ctx, backoff(attempt)); sleepErr != nil {
+			if sleepErr := c.pause(ctx, attempt, maxAttempts); sleepErr != nil {
 				return nil, sleepErr
 			}
 			continue
@@ -253,6 +323,9 @@ func (c *Client) do(ctx context.Context, method, rawURL string, body []byte, acc
 			return nil, fmt.Errorf("%w: %s", ErrNotFound, rawURL)
 
 		case resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests:
+			if !rateLimited(resp.StatusCode, resp.Header, data) {
+				return nil, fmt.Errorf("%w: %s: %s", ErrForbidden, rawURL, snippet(data))
+			}
 			wait := retryAfter(resp.Header)
 			if wait == 0 {
 				wait = backoff(attempt)
@@ -276,7 +349,7 @@ func (c *Client) do(ctx context.Context, method, rawURL string, body []byte, acc
 
 		case resp.StatusCode >= 500:
 			lastErr = fmt.Errorf("ghclient: %d from %s", resp.StatusCode, rawURL)
-			if sleepErr := c.Lim.Sleep(ctx, backoff(attempt)); sleepErr != nil {
+			if sleepErr := c.pause(ctx, attempt, maxAttempts); sleepErr != nil {
 				return nil, sleepErr
 			}
 			continue
@@ -299,6 +372,16 @@ func (c *Client) do(ctx context.Context, method, rawURL string, body []byte, acc
 	return nil, fmt.Errorf("ghclient: giving up after %d attempts: %w", maxAttempts, lastErr)
 }
 
+// pause backs off before another attempt. After the last attempt there is no
+// other, and nothing to wait for: it used to sleep sixteen seconds and then
+// return the error it already had.
+func (c *Client) pause(ctx context.Context, attempt, maxAttempts int) error {
+	if attempt >= maxAttempts {
+		return nil
+	}
+	return c.Lim.Sleep(ctx, backoff(attempt))
+}
+
 func (c *Client) observeLimits(bucket limiter.Bucket, h http.Header) {
 	rem, err1 := strconv.Atoi(h.Get("X-RateLimit-Remaining"))
 	reset, err2 := strconv.ParseInt(h.Get("X-RateLimit-Reset"), 10, 64)
@@ -312,6 +395,12 @@ func retryAfter(h http.Header) time.Duration {
 		if secs, err := strconv.Atoi(v); err == nil {
 			return time.Duration(secs) * time.Second
 		}
+	}
+	// The reset is only how long to wait when the allowance is spent. Every
+	// response carries it, and with allowance left it says when the hour
+	// rolls over, not when to come back.
+	if h.Get("X-RateLimit-Remaining") != "0" {
+		return 0
 	}
 	if v := h.Get("X-RateLimit-Reset"); v != "" {
 		if ts, err := strconv.ParseInt(v, 10, 64); err == nil {
@@ -372,6 +461,21 @@ func (c *Client) Paginate(ctx context.Context, path string, maxPages int, fn fun
 // PaginateAccept is Paginate with an explicit media type, for the few
 // endpoints that only return a field when asked for it by name.
 func (c *Client) PaginateAccept(ctx context.Context, path, accept string, maxPages int, fn func(page []byte) (bool, error)) error {
+	_, err := c.PaginateMore(ctx, path, accept, maxPages, fn)
+	return err
+}
+
+// PaginateMore is PaginateAccept that also reports whether the walk was
+// stopped by maxPages while GitHub was offering another page.
+//
+// That is the one fact a caller needs to say honestly that a list was cut
+// short, and it cannot be worked out from the rows. "The last page was full"
+// is true of a list that ends exactly on a page boundary, and "more rows
+// than the cap" is never true of a walk the cap itself stopped.
+func (c *Client) PaginateMore(ctx context.Context, path, accept string, maxPages int, fn func(page []byte) (bool, error)) (more bool, err error) {
+	if accept == "" {
+		accept = defaultAccept
+	}
 	next := c.restURL(path)
 	if !strings.Contains(next, "per_page=") {
 		sep := "?"
@@ -382,34 +486,50 @@ func (c *Client) PaginateAccept(ctx context.Context, path, accept string, maxPag
 	}
 	for page := 1; next != ""; page++ {
 		if maxPages > 0 && page > maxPages {
-			return nil
+			return true, nil
 		}
 		resp, err := c.do(ctx, http.MethodGet, next, nil, accept)
 		if err != nil {
-			if errors.Is(err, ErrPaginationCapped) {
-				return err
-			}
-			return err
+			return false, err
 		}
 		goOn, err := fn(resp.Body)
 		if err != nil {
-			return err
-		}
-		if !goOn {
-			return nil
+			return false, err
 		}
 		next = ""
 		if m := linkNext.FindStringSubmatch(resp.Header.Get("Link")); len(m) == 2 {
 			next = m[1]
 		}
+		if !goOn {
+			// The caller had enough. Whether GitHub had more is still true
+			// or false, and is reported either way.
+			return next != "", nil
+		}
 	}
-	return nil
+	return false, nil
 }
 
 // PaginateInto collects every page of a list endpoint into a single slice.
+//
+// An error does not mean nothing was read: the pages collected before it are
+// returned with it, and ErrPaginationCapped in particular means the list is
+// good as far as it goes and GitHub will not serve the rest. That one used to
+// be swallowed here, which made a capped list look like a complete one.
 func PaginateInto[T any](ctx context.Context, c *Client, path string, maxPages int) ([]T, error) {
-	var out []T
-	err := c.Paginate(ctx, path, maxPages, func(page []byte) (bool, error) {
+	out, _, err := ListInto[T](ctx, c, path, maxPages)
+	return out, err
+}
+
+// ListInto is PaginateInto that also reports whether maxPages stopped the
+// walk while GitHub was offering another page.
+func ListInto[T any](ctx context.Context, c *Client, path string, maxPages int) (out []T, more bool, err error) {
+	more, err = c.PaginateMore(ctx, path, defaultAccept, maxPages, func(page []byte) (bool, error) {
+		// No body is an empty list. GitHub answers 204 with nothing at all
+		// for the contributors of a repository that has no commits, and
+		// that was reported as a failure to parse.
+		if len(bytes.TrimSpace(page)) == 0 {
+			return false, nil
+		}
 		var chunk []T
 		if err := json.Unmarshal(page, &chunk); err != nil {
 			return false, err
@@ -417,10 +537,7 @@ func PaginateInto[T any](ctx context.Context, c *Client, path string, maxPages i
 		out = append(out, chunk...)
 		return len(chunk) > 0, nil
 	})
-	if err != nil && !errors.Is(err, ErrPaginationCapped) {
-		return out, err
-	}
-	return out, nil
+	return out, more, err
 }
 
 // GraphQLError is one error entry returned by the GraphQL API.
@@ -429,7 +546,25 @@ type GraphQLError struct {
 	Message string `json:"message"`
 }
 
-// GraphQL runs a query and decodes the data field into out.
+// PartialError means GraphQL answered with data and with errors: part of
+// what was asked for is missing, typically because an organization puts its
+// repositories behind single sign on. The data that did arrive has been
+// decoded. The caller decides whether it is enough to use, and has to say
+// that something is missing.
+type PartialError struct {
+	Errors []GraphQLError
+}
+
+func (e *PartialError) Error() string {
+	msgs := make([]string, 0, len(e.Errors))
+	for _, one := range e.Errors {
+		msgs = append(msgs, one.Message)
+	}
+	return "ghclient: graphql answered only in part: " + strings.Join(msgs, "; ")
+}
+
+// GraphQL runs a query and decodes the data field into out. When the answer
+// carries errors beside its data, out is filled and a *PartialError returned.
 func (c *Client) GraphQL(ctx context.Context, query string, vars map[string]any, out any) error {
 	payload, err := json.Marshal(map[string]any{"query": query, "variables": vars})
 	if err != nil {
@@ -451,17 +586,23 @@ func (c *Client) GraphQL(ctx context.Context, query string, vars map[string]any,
 		for _, e := range envelope.Errors {
 			msgs = append(msgs, e.Message)
 		}
-		// NOT_FOUND on a user lookup is a real answer, not a transport failure.
-		joined := strings.Join(msgs, "; ")
 		if envelope.Data == nil || string(envelope.Data) == "null" {
-			return fmt.Errorf("ghclient: graphql: %s", joined)
+			return fmt.Errorf("ghclient: graphql: %s", strings.Join(msgs, "; "))
 		}
-		// Partial data with errors: surface data, caller logs the warning.
+		// Data and errors together. The data is handed over and the errors
+		// with it: returning nil here, as this once did, reported a year
+		// with half its repositories missing as a complete year.
+		if out != nil {
+			if err := json.Unmarshal(envelope.Data, out); err != nil {
+				return err
+			}
+		}
+		return &PartialError{Errors: envelope.Errors}
 	}
 	if out == nil {
 		return nil
 	}
-	if envelope.Data == nil {
+	if envelope.Data == nil || string(envelope.Data) == "null" {
 		return errors.New("ghclient: graphql returned no data")
 	}
 	return json.Unmarshal(envelope.Data, out)

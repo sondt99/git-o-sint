@@ -55,6 +55,13 @@ type bucket struct {
 	// minGap spaces calls out inside the window instead of bursting.
 	minGap time.Duration
 	lastAt time.Time
+	// pausedUntil is a pause GitHub asked for: a Retry-After, or a
+	// secondary limit. It is kept apart from the allowance on purpose. A
+	// pause used to be recorded by emptying the allowance, which lasted
+	// until the window reset: a two second Retry-After closed the bucket
+	// for the rest of the hour, and the next response that reported the
+	// real allowance opened it again at once.
+	pausedUntil time.Time
 }
 
 func (b *bucket) refillLocked(now time.Time) {
@@ -67,11 +74,47 @@ func (b *bucket) refillLocked(now time.Time) {
 // Limiter holds every bucket and blocks callers until their bucket allows a call.
 type Limiter struct {
 	buckets map[Bucket]*bucket
-	// Sleep is swappable so tests do not actually wait.
+	// Sleep is swappable so tests do not actually wait. A Sleep that returns
+	// nil is taken at its word: the limiter counts the time as passed
+	// whether or not the wall clock agrees, so a stub is called once for a
+	// wait and not in a loop until the wall clock catches up.
 	Sleep func(context.Context, time.Duration) error
 	// MaxWait bounds how long Acquire sleeps for a refill. Zero means wait
 	// however long it takes.
 	MaxWait time.Duration
+
+	// ahead is how far the limiter's own clock runs ahead of the wall
+	// clock. It is zero for as long as Sleep really sleeps, which is always
+	// outside tests. See wait.
+	clock sync.Mutex
+	ahead time.Duration
+}
+
+// now is the limiter's clock: the wall clock, plus whatever time a Sleep has
+// claimed to have spent without the wall clock moving.
+func (l *Limiter) now() time.Time {
+	l.clock.Lock()
+	defer l.clock.Unlock()
+	return time.Now().Add(l.ahead)
+}
+
+// wait sleeps for d and then holds Sleep to its word. If Sleep returned
+// sooner than d, as a test's stub does, the difference is added to the
+// limiter's clock, so the wait counts as served. Reading the wall clock again
+// instead made a stub spin: a wait of a minute became hundreds of thousands
+// of calls to Sleep, each asked for a little less, until a real minute had
+// passed.
+func (l *Limiter) wait(ctx context.Context, d time.Duration) error {
+	before := time.Now()
+	if err := l.Sleep(ctx, d); err != nil {
+		return err
+	}
+	if short := d - time.Since(before); short > 0 {
+		l.clock.Lock()
+		l.ahead += short
+		l.clock.Unlock()
+	}
+	return nil
 }
 
 // New builds a limiter preloaded with GitHub's measured limits.
@@ -104,39 +147,74 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 }
 
 // Acquire blocks until one call against b is permitted, or ctx is cancelled.
+//
+// What it waits for, in this order: a pause GitHub asked for, the allowance
+// refilling, and the gap that spaces calls out. The first two are checked
+// before the gap so that a bucket that cannot be used fails at once, instead
+// of pacing politely first and then failing.
 func (l *Limiter) Acquire(ctx context.Context, name Bucket) error {
 	b, ok := l.buckets[name]
 	if !ok {
 		return fmt.Errorf("limiter: unknown bucket %q", name)
 	}
 	for {
+		// Checked on every pass, so a cancelled caller is never handed a
+		// slot, including one that needed no wait.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		b.mu.Lock()
-		now := time.Now()
+		now := l.now()
 		b.refillLocked(now)
 
-		if gap := b.minGap - now.Sub(b.lastAt); gap > 0 && !b.lastAt.IsZero() {
+		if b.limit <= 0 {
+			// No allowance at all, which is what an anonymous caller has
+			// for GraphQL. Waiting cannot help, whatever MaxWait says.
 			b.mu.Unlock()
-			if err := l.Sleep(ctx, gap); err != nil {
+			return fmt.Errorf("%w: the %s bucket has no allowance for this caller", ErrExhausted, name)
+		}
+
+		// A pause and an empty allowance can both be in force. The longer
+		// of the two is what has to be sat out, and it is weighed against
+		// MaxWait as one wait: a short pause must not make an hour long
+		// refill look like something worth sleeping towards.
+		var closed time.Duration
+		why := ""
+		if d := b.pausedUntil.Sub(now); d > 0 {
+			closed, why = d, "is paused at GitHub's request for"
+		}
+		if b.remaining <= 0 {
+			if d := b.resetAt.Sub(now); d >= closed {
+				closed, why = d, "refills in"
+			}
+		}
+		if why != "" {
+			b.mu.Unlock()
+			// Never less than a second, so a client whose clock runs a
+			// little ahead of GitHub's does not come back early.
+			if closed < time.Second {
+				closed = time.Second
+			}
+			if l.MaxWait > 0 && closed > l.MaxWait {
+				return fmt.Errorf("%w: %s bucket %s %s", ErrExhausted, name, why, closed.Round(time.Second))
+			}
+			if err := l.wait(ctx, closed); err != nil {
 				return err
 			}
 			continue
 		}
-		if b.remaining <= 0 {
-			wait := time.Until(b.resetAt)
+
+		// Pacing is never a reason to give up: it is at most a few seconds,
+		// and it is ours, not GitHub's.
+		if gap := b.minGap - now.Sub(b.lastAt); gap > 0 && !b.lastAt.IsZero() {
 			b.mu.Unlock()
-			if wait < time.Second {
-				wait = time.Second
-			}
-			if l.MaxWait > 0 && wait > l.MaxWait {
-				return fmt.Errorf("%w: %s bucket refills in %s", ErrExhausted, name, wait.Round(time.Second))
-			}
-			if err := l.Sleep(ctx, wait); err != nil {
+			if err := l.wait(ctx, gap); err != nil {
 				return err
 			}
 			continue
 		}
 		b.remaining--
-		b.lastAt = time.Now()
+		b.lastAt = now
 		b.mu.Unlock()
 		return nil
 	}
@@ -160,7 +238,7 @@ func (l *Limiter) SetAnonymous() {
 		b.mu.Lock()
 		defer b.mu.Unlock()
 		b.limit, b.remaining, b.window, b.minGap = limit, limit, window, gap
-		b.resetAt = time.Now().Add(window)
+		b.resetAt = l.now().Add(window)
 	}
 	set(Core, 60, time.Hour, 900*time.Millisecond)
 	set(Search, 10, time.Minute, 6200*time.Millisecond)
@@ -184,18 +262,19 @@ func (l *Limiter) Observe(name Bucket, remaining int, resetUnix int64) {
 	}
 }
 
-// Penalise forces a bucket closed for d, used when GitHub returns a secondary
-// rate limit or a Retry-After header.
+// Penalise pauses a bucket for d, used when GitHub returns a secondary rate
+// limit or a Retry-After header. The pause lasts as long as was asked and no
+// longer, it leaves the allowance alone, and a later response reporting the
+// allowance does not lift it. A second pause never shortens the first.
 func (l *Limiter) Penalise(name Bucket, d time.Duration) {
 	b, ok := l.buckets[name]
-	if !ok {
+	if !ok || d <= 0 {
 		return
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.remaining = 0
-	if until := time.Now().Add(d); until.After(b.resetAt) {
-		b.resetAt = until
+	if until := l.now().Add(d); until.After(b.pausedUntil) {
+		b.pausedUntil = until
 	}
 }
 
