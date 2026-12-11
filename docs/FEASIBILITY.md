@@ -170,18 +170,31 @@ Total: well under 400 core calls, about 15 graphql, about 10 search. **A complet
 
 ## 4. Beating the 1000 result ceiling
 
-The only correct technique is recursive date-window bisection, no AI needed:
+The only correct technique is recursive bisection of the time range, no AI needed:
 
 ```
 slice(query, from, to):
-    n = total_count(query + " author-date:from..to")
+    n = total_count(query + " created:from..to")
     if n == 0: return
     if n <= 1000: fetch all pages; return
     mid = midpoint(from, to)
-    slice(query, from, mid); slice(query, mid, to)
+    slice(query, from, mid); slice(query, mid + 1 second, to)
 ```
 
-Each split costs 1 search call, so budget 30 per minute and persist progress to disk so a run can resume. The same bisection works on `search/issues` with `created:from..to`.
+A plan costs one count for the range and two more for every cut, against 30 searches a minute.
+
+**The range goes down to the second.** This document first said a window could not be narrower than a day, and the tool was built on that for a while: a day with more than 1000 results was read from both ends and the middle declared out of reach. It was an assumption, and it was wrong. Measured on 2026-12-11:
+
+| Query window | Results |
+|---|---|
+| `created:2026-06-01..2026-06-01` | 72,490 |
+| `created:2026-06-01T00:00:00Z..2026-06-01T11:59:59Z` | 36,965 |
+| `created:2026-06-01T12:00:00Z..2026-06-01T23:59:59Z` | 35,525 |
+| one minute of that day | 41 |
+
+The halves sum exactly. A real day of 8,988 pull requests planned into 14 windows for 27 counts, none over the ceiling, covering the day to the second: all 8,988 read where 2,000 had been.
+
+What is still out of reach: more than 1000 results inside a single second, and a history whose plan would cost more than the budget of 240 counts (an account opening thousands of pull requests a day, which is automation). Both are reported as gaps with the numbers.
 
 ## 5. Killing fork pollution
 
@@ -192,51 +205,58 @@ Measured problem: 410,364 raw hits against a true value three orders of magnitud
 3. For upstream mirrors such as `torvalds/linux`, trust `contributionsCollection` counts over search counts.
 4. Report two separate numbers in the UI and never conflate them: `authored_unique_commits` and `commits_reachable_in_forks`.
 
-## 6. Proposed architecture
+## 6. Architecture as built
 
-Recommendation: **Go**. Reasons that actually matter here: one static binary ships both the TUI and the Web UI with no runtime to install, goroutines fit an API fan-out workload naturally, and `embed.FS` puts the web assets inside the binary. Rust with ratatui plus axum is an equally defensible choice. Python with Textual plus FastAPI is faster to prototype but loses single binary distribution.
+Go, for the reasons the plan gave: one static binary ships the terminal UI and the web UI with no runtime to install, and `embed.FS` puts the web assets inside it.
 
 ```
-cmd/gosint          CLI entrypoint, flags, subcommands
-  tui/              bubbletea, panes: Profile | Repos | Orgs | Contribs | Advisories | Emails
-  web/              embedded HTTP server, same JSON as the TUI consumes
+cmd/gosint          CLI: scan, tui, serve, runs, show, diff, cache, version
+tui/                bubbletea terminal UI
+web/                local HTTP server (loopback only) and the embedded page
+  ui/               page source: TypeScript, Tailwind v4, Vite. Built into web/assets
+hosted/             the stateless handlers a serverless deployment runs
+api/                one thin entrypoint per route, for Vercel's Go runtime
 internal/
-  ghclient/         transport: auth, retry, ETag, per-bucket token buckets
-  limiter/          4 independent buckets: core, graphql, search, html
-  collect/          one file per probe, each emits typed records
-    profile.go  repos.go  orgs.go  contribs.go  commits.go
-    prs.go      advisories.go  emails.go  keys.go
-  dedupe/           SHA set, fork filter, identity merge
-  slice/            date-window bisection for the 1000 cap
-  store/            SQLite cache, resume, ETag reuse, run history
-  model/            typed records shared by every consumer
-  export/           JSON, NDJSON, CSV, Markdown report
+  ghclient/         the only transport: auth, retry, ETag, which host gets the token
+  limiter/          one bucket per rate limit pool, with pauses kept apart from allowance
+  collect/          one file per collector, each writing typed records into a Task
+  scan/             the runner: pipeline, resume from checkpoints, stepped scans
+  dedupe/           commit set by hash, best home attribution, address merge
+  slice/            time window bisection for the 1000 result ceiling
+  store/            SQLite: HTTP cache, run history, checkpoints
+  history/          which stored scan came before which, and comparing them
+  diff/             what changed between two reports, and what may be claimed
+  model/            the report: typed records, provenance, format version, upgrade
+  export/           JSON, NDJSON, CSV, Markdown
+  reqbody/          request bodies, gzipped or not, under a hard size limit
 ```
 
-Load bearing design rules:
+Design rules that turned out to carry the weight:
 
-- **Every record carries provenance**: source endpoint, fetch timestamp, and a confidence of `verified` or `inferred`. The private-org guess must never render identically to a confirmed fact.
-- **SQLite is not optional.** It gives resume after a rate limit stall, ETag revalidation (a 304 costs no quota), and run-to-run diffing so you can answer "what changed since last week".
-- **Collector interface.** Each probe is `Collect(ctx, target) ([]Record, error)`. Adding a data source must never touch the TUI or the Web layer.
-- **One engine, two faces.** The TUI and the Web UI both read the same `model` records. No logic in either UI.
-- **Fail loudly.** The HTML advisory scraper must error out, not return an empty slice, when its control assertion fails.
+- **Every record carries provenance**: source endpoint, fetch time, and a confidence of `verified` or `inferred`. A guess never renders like a fact, and a record that states no confidence is drawn as a guess.
+- **Everything the scan says about itself has a kind**: a gap, something left out on purpose, or a note. Only a gap makes a section untrustworthy.
+- **A report describes public data only**, whoever runs the scan. One gate refuses private repositories, and every query that answers relative to the caller asks for public data by name.
+- **One wording.** The comparison of two scans is worded once, in Go. The page prints that text instead of composing its own.
+- **The hosted path is stateless.** The page holds the report and posts it back with each step, so what the server is handed is untrusted and is cleaned before any collector builds a request from it.
 
-## 7. Roadmap
+## 7. What building it found
 
-| Phase | Deliverable | Risk |
-|---|---|---|
-| 1 | `ghclient` plus `limiter` plus SQLite store, `collect profile/repos/orgs`, JSON out | low |
-| 2 | `contribs` via GraphQL year windows, `dedupe` with fork filter | low, highest value per line of code |
-| 3 | `commits` and `prs` with date bisection, resume support | medium, this is where the caps bite |
-| 4 | `advisories` two-step, `emails` and identity pivot | medium, HTML parse is the fragile part |
-| 5 | Bubbletea TUI over the finished engine | low |
-| 6 | Embedded Web UI, timeline and graph views, run diffing | low |
+The plan in this document was six phases, all done. These are the things that were not in it, each measured:
 
-Build order matters: the engine must be complete and correct before either UI exists, otherwise collection logic leaks into presentation.
+| Found | What it changed |
+|---|---|
+| Search results keep the author's UTC offset; the commits endpoint rewrites it to UTC | Reports state the time zone, and the commit rhythm chart is drawn on the author's own clock |
+| Several surfaces answer relative to the caller: an organization's repositories, the pull request search, the commit search, the starred list | With a privileged token, private work appeared in reports as public findings. Every query now asks for public data explicitly |
+| A profile address is self declared: seven accounts publish one well known address | Accounts sharing an address with the target are leads, never the same person |
+| The commit search attributes a commit only to an account that verified the address | Used to tie a co-author address to an account, where a profile search proves nothing |
+| A search range goes down to the second | Section 4 |
+| GitHub uses 403 for "no" as well as for "slow down" | A refusal no longer closes the rate limit pool |
+| The repository listing includes repositories the account was only added to | They are not counted as owned |
+| `.patch` of a merge commit carries the merged series, with other people's addresses | Not used as a source of addresses |
 
 ## 8. Operating constraints
 
-- Use a token. Unauthenticated is 60 per hour and makes the tool pointless.
+- A token gives the full picture. Without one the tool still runs, on a plan sized to what GitHub allows anyone (60 core requests an hour, 10 searches a minute, no GraphQL), and the report says what that plan could not read.
 - Respect `Retry-After` and secondary rate limits. Aggressive parallelism gets a token flagged for abuse.
 - This tool aggregates public data into a profile of a real person. Keep it to authorized use: your own exposure review, consented assessments, or a scoped engagement. The aggregation is what makes it sensitive, not any single field.
 - Cache aggressively. Re-running a full scan when ETags would have served 304s is wasted quota and avoidable load on GitHub.

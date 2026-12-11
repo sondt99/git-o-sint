@@ -16,7 +16,8 @@ Or build from source:
 
 ```bash
 git clone https://github.com/sondt99/gosint && cd gosint
-go build -o gosint ./cmd/gosint
+go build -o gosint ./cmd/gosint    # binary in this directory: run it as ./gosint
+go install ./cmd/gosint            # or put it on your PATH, in $(go env GOPATH)/bin
 ```
 
 No Node is needed to build. The web UI's compiled assets are committed and embedded in the binary.
@@ -36,6 +37,18 @@ gosint scan octocat --resume              # continue a scan that was cut short
 ```
 
 `gosint` reads `GITHUB_TOKEN`, `GH_TOKEN` or `GOSINT_TOKEN`, and falls back to `gh auth token`. It also runs with no token at all, described below.
+
+### Reading what the scan says about itself
+
+A report never leaves an empty section to speak for itself. Everything the scan has to say about its own result is listed, in three kinds that mean different things:
+
+| Kind | Meaning | Example |
+|---|---|---|
+| **Gap** | The scan fell short there. The section may be missing data, so an empty one is not evidence of anything | "the newest 300 of 1518 commits" |
+| **Left out on purpose** | Found, and deliberately kept out of the report | private repositories the scanning token could see |
+| **Note** | The result is complete as it stands, and this explains it | "no advisory credits found, and the parser was checked" |
+
+Only gaps are counted in the summary. `gosint scan --format csv --section warnings` writes all three with their kind, and `gosint diff` uses the kind to decide whether a difference between two scans may be claimed as a change.
 
 ## What it collects
 
@@ -132,23 +145,29 @@ A relation built only from stars or a one way follow is marked inferred. Shared 
 Each was measured against the live API, not read in documentation.
 
 1. **Fork pollution.** `search/commits?q=author:<login>` returned **410,364** results for an account with a few thousand real commits, because every fork re-counts the same commit. Everything is counted once per commit hash.
-2. **The 1000 result ceiling.** Every search query dies at page 1001 with HTTP 422. Full pull request history is recovered by recursive date window bisection.
+2. **The 1000 result ceiling.** Every search query dies at page 1001 with HTTP 422. Full pull request history is recovered by cutting the date range in half until each window holds fewer. A range can be given to the second, which was not obvious and not assumed at first: a day holding 72,490 results split into 36,965 and 35,525 by putting a time of day on each end. So a single very full day is not a wall. On a real day of 8,988 pull requests all 8,988 were read. What remains out of reach is more than 1000 results inside one second, or a history so large that planning it would exceed its budget of 240 counts, and the report says which.
 3. **The events window.** `users/{u}/events/public` caps at 300 records, roughly five days for an active account. It is a live feed, not an archive.
 4. **Attribution by patch.** Reading a commit's `.patch` looks like a free way to get an author address. For a merge commit it returns the patch series, and the address in it belongs to whoever wrote the merged commits. Addresses here come only from commits GitHub itself attributes to the account.
 5. **People are not organizations.** Not every repository owner an account commits into is an organization. An owner GitHub types as a user is a person, and is never listed as a hidden membership.
-6. **A profile address proves nothing.** The address on a profile is whatever its owner typed. Searching profiles for one well known address returned seven different accounts publishing it. An account that publishes the same address as the target is reported as a lead, never as the same person.
+6. **Not every 403 is a rate limit.** GitHub answers 403 to say "slow down" and also to say "no": a contributor list too large to serve, an organization behind single sign on. Read as a rate limit, one such refusal closed the whole allowance and failed every later request unsent. A refusal is now just a refusal.
+7. **The repository list is not a list of owned repositories.** Asked for everything, GitHub also returns repositories the account was only added to. For one well known account that was 189 of 197. They are marked as such, and lend the target neither their stars nor their language.
+8. **A profile address proves nothing.** The address on a profile is whatever its owner typed. Searching profiles for one well known address returned seven different accounts publishing it. An account that publishes the same address as the target is reported as a lead, never as the same person.
 
 See [docs/FEASIBILITY.md](docs/FEASIBILITY.md) for the measured capability matrix, including what is permanently blocked.
 
 ## The web UI
 
-`gosint serve` runs it locally, on loopback only. It is also deployable to Vercel:
+`gosint serve` runs it locally, on loopback only. The local page lists the scans kept on the machine, opens any of them, and for an account scanned before shows what changed since the previous scan, in the same words `gosint diff` prints.
+
+Loopback only means more than the listening address. A page open in your browser is also a loopback client, so the server checks that the request names a loopback host (which stops a hostile page pointing a domain of its own at `127.0.0.1` and reading the answers) and refuses API requests a browser says came from another site.
+
+It is also deployable to Vercel:
 
 ```bash
 npx vercel deploy --prod
 ```
 
-The repository ships `vercel.json` and three Go functions under `api/`.
+The repository ships `vercel.json` and one small Go function per route under `api/`.
 
 **A hosted deployment is not equivalent to the CLI, by design.** A serverless function has a wall clock limit (300 seconds on Vercel's Hobby plan), a read only filesystem, no cache between invocations, and it cannot stream. So the hosted path runs a bounded scan: commit and pull request history come from the search sample rather than a full walk, and the report says so in its own warnings.
 
