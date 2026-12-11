@@ -1,4 +1,6 @@
 // Package handler is the Vercel Function entrypoint for POST /api/step.
+// Its tests are in hosted/entrypoints_test.go: a test file here would be
+// globbed by the Vercel runtime as another function to build.
 package handler
 
 import (

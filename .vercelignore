@@ -4,6 +4,11 @@
 docs/
 *.md
 !README.md
+# Tests never run in the deployment, and a _test.go file beside an entrypoint
+# would be globbed by the runtime as another function to build. The tests for
+# these entrypoints live in hosted/entrypoints_test.go for that reason; this
+# line is here so that a test file placed beside one is harmless.
+*_test.go
 cache.db
 /gosint
 /dist/
