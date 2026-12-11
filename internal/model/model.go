@@ -359,6 +359,152 @@ type Discussion struct {
 // RelationSignal is one measurable interaction channel between the target and
 // another account. Every signal keeps its raw Count so a reader can audit the
 // score instead of trusting it.
+// Issue is one issue the account opened, or one it commented in without
+// having opened it.
+type Issue struct {
+	Repo   string `json:"repo"`
+	Number int    `json:"number"`
+	Title  string `json:"title,omitempty"`
+	// Role is "opened" or "commented".
+	Role      string     `json:"role"`
+	Author    string     `json:"author,omitempty"`
+	State     string     `json:"state,omitempty"`
+	Comments  int        `json:"comments,omitempty"`
+	CreatedAt time.Time  `json:"created_at"`
+	UpdatedAt time.Time  `json:"updated_at"`
+	URL       string     `json:"url"`
+	Prov      Provenance `json:"_prov"`
+}
+
+// The reasons a Presence is tied to the account, strongest first. They are
+// part of the report format.
+const (
+	// BasisProof: a proof both sides can be checked against, such as a
+	// signed statement posted from each account.
+	BasisProof = "proof"
+	// BasisLogin: the other service signs its users in with their GitHub
+	// account, and reports this one.
+	BasisLogin = "github_login"
+	// BasisDeclared: the account itself links to it, in its profile, its
+	// profile README or a funding file.
+	BasisDeclared = "declared"
+	// BasisPackages: it publishes the packages built from the account's
+	// repositories.
+	BasisPackages = "packages"
+	// BasisAddress: it is registered to an address the account commits
+	// under.
+	BasisAddress = "address"
+	// BasisSameName: it has the same name and nothing else ties the two. A
+	// lead to check, never a finding.
+	BasisSameName = "same_name"
+)
+
+// Presence is an account, a profile or a page outside GitHub that is tied to
+// the target, with the reason it is.
+type Presence struct {
+	// Platform is the service, in lower case: "keybase", "crates.io",
+	// "npm", "gitlab", "twitter", "website" and so on.
+	Platform string `json:"platform"`
+	Handle   string `json:"handle,omitempty"`
+	URL      string `json:"url,omitempty"`
+	// Name is the display name it carries there.
+	Name   string `json:"name,omitempty"`
+	Detail string `json:"detail,omitempty"`
+	// Basis is one of the Basis constants.
+	Basis string `json:"basis"`
+	// Via says where the tie was read: "keybase", "profile readme",
+	// "funding file", "npm registry".
+	Via  string     `json:"via,omitempty"`
+	Prov Provenance `json:"_prov"`
+}
+
+// Package is something published to a package registry from one of the
+// account's repositories.
+type Package struct {
+	// Registry is "npm", "pypi" or "crates.io".
+	Registry    string `json:"registry"`
+	Name        string `json:"name"`
+	Version     string `json:"version,omitempty"`
+	Description string `json:"description,omitempty"`
+	URL         string `json:"url"`
+	// Repo is the repository of the account the package says it is built
+	// from, as "owner/name". Empty when the tie is the publishing account
+	// and not a repository.
+	Repo string `json:"repo,omitempty"`
+	// Publisher and Maintainers are account names on the registry.
+	Publisher   string     `json:"publisher,omitempty"`
+	Maintainers []string   `json:"maintainers,omitempty"`
+	Downloads   int        `json:"downloads,omitempty"`
+	UpdatedAt   time.Time  `json:"updated_at"`
+	Prov        Provenance `json:"_prov"`
+}
+
+// RemovedCommit is a commit that a later push took out of a branch: a force
+// push, an amend or a reset. GitHub keeps serving it by its id.
+type RemovedCommit struct {
+	Repo string `json:"repo"`
+	Ref  string `json:"ref"`
+	SHA  string `json:"sha"`
+	// ReplacedBy is where the branch pointed after the push.
+	ReplacedBy  string `json:"replaced_by,omitempty"`
+	Message     string `json:"message,omitempty"`
+	AuthorName  string `json:"author_name,omitempty"`
+	AuthorLogin string `json:"author_login,omitempty"`
+	// AuthorEmail is set only on a commit GitHub attributes to the target.
+	AuthorEmail string    `json:"author_email,omitempty"`
+	AuthoredAt  time.Time `json:"authored_at"`
+	// RemovedAt is when the push that removed it happened.
+	RemovedAt time.Time  `json:"removed_at"`
+	URL       string     `json:"url"`
+	Prov      Provenance `json:"_prov"`
+}
+
+// Snapshot is an archived copy of the account's profile page.
+type Snapshot struct {
+	At  time.Time `json:"at"`
+	URL string    `json:"url"`
+	// Name is the display name the page carried then, when it was read.
+	Name string     `json:"name,omitempty"`
+	Prov Provenance `json:"_prov"`
+}
+
+// WebMention is a page outside GitHub that links to the account or to one of
+// its repositories.
+type WebMention struct {
+	// Site is where it was posted, such as "hackernews".
+	Site  string `json:"site"`
+	Title string `json:"title,omitempty"`
+	// URL is the page on that site. Link is what it points to on GitHub.
+	URL       string     `json:"url"`
+	Link      string     `json:"link,omitempty"`
+	Author    string     `json:"author,omitempty"`
+	Points    int        `json:"points,omitempty"`
+	Comments  int        `json:"comments,omitempty"`
+	CreatedAt time.Time  `json:"created_at"`
+	Prov      Provenance `json:"_prov"`
+}
+
+// Extras is what the account says about itself beyond the profile record.
+// All of it needs the GraphQL API, so a scan with no token has none.
+type Extras struct {
+	Pronouns string `json:"pronouns,omitempty"`
+	Status   string `json:"status,omitempty"`
+	// Flags are the programmes GitHub says the account is in, in words:
+	// "GitHub Star", "Campus Expert".
+	Flags []string `json:"flags,omitempty"`
+	// Pinned is what the account chose to show first, as "owner/name" for a
+	// repository and the file name for a gist.
+	Pinned []string `json:"pinned,omitempty"`
+	// Sponsors is how many accounts sponsor this one publicly. Nil when it
+	// was not read.
+	Sponsors *int `json:"sponsors,omitempty"`
+	// Sponsoring lists the accounts this one sponsors publicly.
+	Sponsoring      []string   `json:"sponsoring,omitempty"`
+	SponsoringTotal int        `json:"sponsoring_total,omitempty"`
+	Watching        int        `json:"watching,omitempty"`
+	Prov            Provenance `json:"_prov"`
+}
+
 type RelationSignal struct {
 	Kind   string  `json:"kind"`
 	Count  int     `json:"count"`
@@ -598,6 +744,13 @@ type Report struct {
 	Activity     []Activity         `json:"recent_activity,omitempty"`
 	Mentions     []Mention          `json:"mentions,omitempty"`
 	Discussions  []Discussion       `json:"discussions,omitempty"`
+	Issues       []Issue            `json:"issues,omitempty"`
+	Extras       *Extras            `json:"extras,omitempty"`
+	Presence     []Presence         `json:"elsewhere,omitempty"`
+	Packages     []Package          `json:"packages,omitempty"`
+	Removed      []RemovedCommit    `json:"removed_commits,omitempty"`
+	Snapshots    []Snapshot         `json:"snapshots,omitempty"`
+	WebMentions  []WebMention       `json:"web_mentions,omitempty"`
 	Gists        []Gist             `json:"gists,omitempty"`
 	Stats        []Stat             `json:"stats,omitempty"`
 	Warnings     []Warning          `json:"warnings,omitempty"`

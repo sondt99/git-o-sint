@@ -16,6 +16,7 @@ import (
 
 	"github.com/sondt99/gosint/internal/ghclient"
 	"github.com/sondt99/gosint/internal/model"
+	"github.com/sondt99/gosint/internal/outside"
 )
 
 // Options tunes how aggressive a scan is.
@@ -91,6 +92,24 @@ type Options struct {
 	// CoAuthorLookups caps how many co-author addresses are resolved to
 	// accounts, one search call each.
 	CoAuthorLookups int `json:"co_author_lookups"`
+	// IssuePages caps pages of 100 read of the issues the account opened,
+	// and again of those it commented in. 0 turns the issues collector off.
+	IssuePages int `json:"issue_pages"`
+	// RemovedLookups caps how many pushes from the public events feed are
+	// checked for commits they removed, one core call each. 0 turns the
+	// removed commits collector off.
+	RemovedLookups int `json:"removed_lookups"`
+	// External lets the scan ask services other than GitHub about the
+	// account: package registries, Keybase, the Wayback Machine and the
+	// like. Each of them then sees the name being looked up, which is why
+	// it can be turned off.
+	External bool `json:"external"`
+	// PackageRepos caps how many of the account's repositories are looked
+	// up by name on a registry that has no search by repository.
+	PackageRepos int `json:"package_repos"`
+	// ArchiveSnapshots caps how many archived copies of the profile page
+	// are fetched and read, one a year at most.
+	ArchiveSnapshots int `json:"archive_snapshots"`
 }
 
 // Anonymous returns the options clamped to what GitHub allows a caller with
@@ -130,6 +149,9 @@ func (o Options) Anonymous() Options {
 	clamp(&o.DiscussionPages, 1)
 	clamp(&o.CommentPages, 1)
 	clamp(&o.CoAuthorLookups, 2)
+	clamp(&o.IssuePages, 1)
+	// One core call each, out of sixty an hour.
+	clamp(&o.RemovedLookups, 5)
 	// Reviews are GraphQL only, which an anonymous caller does not have.
 	o.ReviewYears = 0
 	return o
@@ -163,6 +185,12 @@ func DefaultOptions() Options {
 		ReviewYears:     3,
 		CommentPages:    2,
 		CoAuthorLookups: 8,
+
+		IssuePages:       2,
+		RemovedLookups:   30,
+		External:         true,
+		PackageRepos:     20,
+		ArchiveSnapshots: 5,
 	}
 }
 
@@ -170,8 +198,11 @@ func DefaultOptions() Options {
 // concurrent use so collectors may fan out internally.
 type Task struct {
 	Client *ghclient.Client
-	Target string
-	Opts   Options
+	// Outside reaches the services that are not GitHub. It carries no
+	// credential of any kind.
+	Outside *outside.Client
+	Target  string
+	Opts    Options
 
 	mu     sync.Mutex
 	report model.Report
@@ -188,9 +219,10 @@ type Task struct {
 // NewTask prepares a scan against target.
 func NewTask(c *ghclient.Client, target string, opts Options) *Task {
 	return &Task{
-		Client: c,
-		Target: target,
-		Opts:   opts,
+		Client:  c,
+		Outside: outside.New(),
+		Target:  target,
+		Opts:    opts,
 		report: model.Report{
 			Schema:    model.SchemaVersion,
 			Target:    target,
@@ -520,6 +552,82 @@ func (t *Task) SetDiscussions(v []model.Discussion) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.report.Discussions = v
+}
+
+func (t *Task) SetIssues(v []model.Issue) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.report.Issues = v
+}
+
+func (t *Task) SetExtras(v model.Extras) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.report.Extras = &v
+}
+
+// AddPresence is additive because three collectors find accounts elsewhere.
+// One account reached twice is kept once, on the stronger of its two bases:
+// see mergePresence.
+func (t *Task) AddPresence(v ...model.Presence) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.report.Presence = mergePresence(t.report.Presence, v)
+}
+
+func (t *Task) SnapshotPresence() []model.Presence {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return append([]model.Presence(nil), t.report.Presence...)
+}
+
+func (t *Task) SetPackages(v []model.Package) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.report.Packages = v
+}
+
+func (t *Task) SetRemoved(v []model.RemovedCommit) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.report.Removed = v
+}
+
+func (t *Task) SetSnapshots(v []model.Snapshot) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.report.Snapshots = v
+}
+
+func (t *Task) SetWebMentions(v []model.WebMention) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.report.WebMentions = v
+}
+
+// SnapshotSocial returns the social accounts the profile lists.
+func (t *Task) SnapshotSocial() []model.SocialAccount {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return append([]model.SocialAccount(nil), t.report.Social...)
+}
+
+// SnapshotEmails returns the addresses found so far.
+func (t *Task) SnapshotEmails() []model.Email {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return append([]model.Email(nil), t.report.Emails...)
+}
+
+// outsideOff reports whether services other than GitHub may not be asked in
+// this scan, and when they may not, records that the collector left its
+// work undone on purpose.
+func (t *Task) outsideOff(collector, what string) bool {
+	if t.Opts.External {
+		return false
+	}
+	t.Withheld(collector, "%s was not looked up: this scan was told not to ask services other than GitHub", what)
+	return true
 }
 
 func (t *Task) SnapshotDiscussions() []model.Discussion {
