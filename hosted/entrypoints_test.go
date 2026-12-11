@@ -359,6 +359,7 @@ var entrypointFiles = []entrypointFile{
 	{"step", "Step"},
 	{"meta", "Meta"},
 	{"render", "Render"},
+	{"repo", "RepoHistory"},
 }
 
 func TestEntrypointSourceKeepsWhatTheRuntimeNeeds(t *testing.T) {
