@@ -504,7 +504,14 @@ func (m *uiModel) paneLines(key string) []string {
 		if len(r.Stats) > 0 {
 			add("%s", sHead.Render("  METRICS"))
 			for _, s := range r.Stats {
-				line := fmt.Sprintf("  %-34s %10s", s.Label, humanInt(s.Value))
+				// A counter can carry a word as well as a number, such as a
+				// language or a time zone. Without it "Commits made at 281"
+				// says nothing.
+				label := s.Label
+				if s.Text != "" {
+					label += " " + s.Text
+				}
+				line := fmt.Sprintf("  %-34s %10s", label, humanInt(s.Value))
 				if s.Note != "" {
 					line += sMuted.Render("  " + s.Note)
 				}

@@ -121,3 +121,26 @@ func TestServeRendered(t *testing.T) {
 		}
 	}
 }
+
+// TestMarkdownKeepsTheWordOnACounter pins a loss that only showed up when the
+// terminal UI was finally run for real. Counters gained a text value, and the
+// renderers kept printing label and number alone, so "Commits made at
+// UTC+07:00: 299" came out as "Commits made at: 299", with the finding gone.
+func TestMarkdownKeepsTheWordOnACounter(t *testing.T) {
+	rep := &model.Report{
+		Target: "octocat",
+		Stats: []model.Stat{
+			{Label: "Commits made at", Text: "UTC+07:00", Value: 299},
+			{Label: "Top language", Text: "Go", Value: 12},
+		},
+	}
+	var buf bytes.Buffer
+	if err := Markdown(&buf, rep); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"Commits made at UTC+07:00", "Top language Go"} {
+		if !strings.Contains(buf.String(), want) {
+			t.Errorf("the report lost %q", want)
+		}
+	}
+}

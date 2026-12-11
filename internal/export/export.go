@@ -311,7 +311,13 @@ func Markdown(w io.Writer, r *model.Report) error {
 		p("| Metric | Value | Note |")
 		p("|---|---:|---|")
 		for _, s := range r.Stats {
-			p("| %s | %d | %s |", escape(s.Label), s.Value, escape(s.Note))
+			// A counter can carry a word as well as a number, such as a
+			// language or a time zone, and the row means nothing without it.
+			label := escape(s.Label)
+			if s.Text != "" {
+				label += " " + escape(s.Text)
+			}
+			p("| %s | %d | %s |", label, s.Value, escape(s.Note))
 		}
 		p("")
 	}
