@@ -73,6 +73,17 @@ jobs:
       - run: npm ci
       - name: Type check and build
         run: npm run build
+      # The built page is committed and embedded in the binary, so what ships
+      # is web/assets and not web/ui. Nothing checked that the two agree, and
+      # a source change pushed without a rebuild shipped the old page with
+      # every test green.
+      - name: The committed build matches the source
+        run: |
+          if [ -n "$(git status --porcelain -- ../assets)" ]; then
+            echo "web/assets is not what web/ui builds. Run 'npm run build' in web/ui and commit the result."
+            git status --short -- ../assets
+            exit 1
+          fi
       - name: Test
         run: npm test
 

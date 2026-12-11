@@ -169,6 +169,9 @@ export async function scanHosted(
   try {
     body = (await res.json()) as { error?: string; report?: Report };
   } catch {
+    // Cancelled while the answer was still arriving: that is a cancel, not
+    // an unreadable answer.
+    if (signal.aborted) throw new ScanCancelled();
     // A platform timeout or crash answers with an HTML error page, not JSON.
     throw new Error(
       res.status === 504
@@ -319,6 +322,7 @@ export async function stepHosted(
   try {
     body = (await res.json()) as Partial<StepResult> & { error?: string; code?: string };
   } catch {
+    if (signal.aborted) throw new ScanCancelled();
     // No JSON means the answer came from the platform in front of the server,
     // not from the server, so the status is all there is to go on.
     throw new StepError(platformReason(res.status), res.status);

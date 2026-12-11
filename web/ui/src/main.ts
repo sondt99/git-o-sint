@@ -13,13 +13,13 @@ import {
   scanHosted,
   scanLocal,
   stepHosted,
-  StepError,
   storeToken,
 } from "./api";
 import type { ScanProgress } from "./api";
 import { clock, duration, escapeHtml, num, when } from "./format";
 import { renderMarkdown } from "./markdown";
 import { wireCharts } from "./charts";
+import { isUsername, scanInSteps } from "./scan";
 import { SECTIONS, gapCount, renderSection, sectionByKey } from "./views";
 import type { Layout } from "./views";
 import type { Changes, Meta, QuotaBucket, Report } from "./types";
@@ -588,8 +588,6 @@ function newScan(): void {
 
 /* ----------------------------------------------------------------- scan --- */
 
-const USERNAME = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?!-))*$/;
-
 async function startScan(): Promise<void> {
   const input = byId<HTMLInputElement>("target");
   const help = byId("target-help");
@@ -600,7 +598,7 @@ async function startScan(): Promise<void> {
     input?.focus();
   };
   if (!target) return complain("Type the username of the account to scan.");
-  if (target.length > 39 || !USERNAME.test(target) || target.endsWith("-")) {
+  if (!isUsername(target)) {
     return complain("A GitHub username has only letters, digits and single hyphens, and is at most 39 characters.");
   }
 
@@ -615,7 +613,7 @@ async function startScan(): Promise<void> {
   try {
     let report: Report;
     if (hosted() && state.meta.steps) {
-      report = await scanInSteps(target, token);
+      report = await runStepScan(target, token);
     } else if (hosted()) {
       const anonymous = !token && !state.meta.server_token;
       const started = Date.now();
@@ -659,58 +657,14 @@ async function startScan(): Promise<void> {
   }
 }
 
-/** What a collector found, said in a few words for the scan log. */
-function found(collector: string, r: Report, anonymous: boolean): string {
-  const n = (list: unknown[] | undefined, one: string, many: string) => {
-    const count = list?.length ?? 0;
-    return `${num(count)} ${count === 1 ? one : many}`;
-  };
-  switch (collector) {
-    case "profile":
-      return r.profile?.name ? `found ${r.profile.name}` : "profile read";
-    case "orgs":
-      return n(r.orgs, "organization", "organizations");
-    case "repos":
-      return n(r.repos, "repository", "repositories");
-    case "contribs":
-      if (r.contributions?.length) return `${num(r.contributions.length)} years of contributions`;
-      // Empty for a reason worth saying: this history exists only in
-      // GraphQL, which GitHub does not open to a caller with no token.
-      return anonymous ? "skipped, it needs a token" : "no contribution history";
-    case "releases":
-      return n(r.releases, "release", "releases");
-    case "commits":
-      return n(r.commits, "commit", "commits");
-    case "prs":
-      return n(r.pull_requests, "pull request", "pull requests");
-    case "advisories":
-      return n(r.advisories, "advisory", "advisories");
-    case "emails":
-      return n(r.emails, "address", "addresses");
-    case "stars":
-      return n(r.starred, "starred repository", "starred repositories");
-    case "activity":
-      return n(r.recent_activity, "recent event", "recent events");
-    case "mentions":
-      return n(r.mentions, "thread naming the account", "threads naming the account");
-    case "discussions":
-      return n(r.discussions, "discussion", "discussions");
-    case "relations":
-      return n(r.relations, "relationship", "relationships");
-    default:
-      return "done";
-  }
-}
-
 /**
- * Runs a hosted scan one collector at a time.
+ * Shows a hosted scan that runs one collector at a time.
  *
- * Each step is its own request, so the log below is real: a line appears when
- * a collector actually returns. A step that fails after the first does not end
- * the scan. The gap is written into the report and the next collector runs,
- * because a report missing one section is worth more than no report.
+ * The loop itself is scanInSteps in scan.ts, which knows nothing of the page
+ * so that it can be tested. What stays here is what the page adds to it: the
+ * scan screen, the status line with its clock, and the cancel button.
  */
-async function scanInSteps(target: string, token: string): Promise<Report> {
+async function runStepScan(target: string, token: string): Promise<Report> {
   const names = state.meta.collectors;
   const anonymous = !token && !state.meta.server_token;
   const started = Date.now();
@@ -730,61 +684,24 @@ async function scanInSteps(target: string, token: string): Promise<Report> {
   const abort = new AbortController();
   cancelScan = () => abort.abort();
 
-  let report: Report | null = null;
-  let limits: QuotaBucket[] | undefined;
-  for (step = 0; step < names.length; step++) {
-    const name = names[step] as string;
-    const began = Date.now();
-    try {
-      const result = await stepHosted(target, name, token, report, limits, abort.signal);
-      report = result.report;
-      limits = result.limits ?? limits;
-      logProgress({
-        collector: name,
-        message: `${found(name, report, anonymous)}, ${((Date.now() - began) / 1000).toFixed(1)} s`,
-        done: step + 1,
-        total: names.length,
-      });
-      refreshStatus(step + 1);
-    } catch (error) {
-      if (error instanceof ScanCancelled) throw error;
-      const status = error instanceof StepError ? error.status : 0;
-      const reason = error instanceof Error ? error.message : String(error);
-      // The first step is the profile: without it there is nothing to build
-      // on. A 4xx is the server refusing, and the next step would be refused
-      // the same way.
-      if (!report || [400, 401, 404, 413].includes(status)) throw new Error(reason);
-      // The server's limit on scans made on its own allowance. Every later
-      // step would be refused the same way, so the scan ends here with what
-      // it has, and says once why the rest is missing.
-      if (error instanceof StepError && error.code === "visitor_limit") {
-        report.warnings = [
-          ...(report.warnings ?? []),
-          {
-            collector: "hosted",
-            kind: "gap",
-            message: `the scan stopped after ${step} of ${names.length} parts, so the rest is missing. ${reason}`,
-            at: new Date().toISOString(),
-          },
-        ];
-        logProgress({ collector: name, message: "stopped: this server's limit for visitors was reached", done: step, total: names.length, error: true });
-        break;
-      }
-      report.warnings = [
-        ...(report.warnings ?? []),
-        {
-          collector: name,
-          kind: "gap",
-          message: `this part of the scan did not return (${reason}), so anything it would have added is missing`,
-          at: new Date().toISOString(),
-        },
-      ];
-      logProgress({ collector: name, message: `did not return: ${reason}`, done: step + 1, total: names.length, error: true });
-    }
-  }
-  if (!report) throw new Error("The scan returned nothing.");
-  report.finished_at = new Date().toISOString();
-  return report;
+  return scanInSteps({
+    target,
+    token,
+    collectors: names,
+    anonymous,
+    step: stepHosted,
+    onProgress(event) {
+      logProgress(event);
+      // The count the clock reads. It is the number of steps over with, which
+      // is also the place in the list of the step now running.
+      step = event.done;
+      // Redrawn at once, whether the step returned or failed: the log has
+      // just gained a line for it, and a status that still names the step
+      // before contradicts the log until the clock catches up.
+      refreshStatus(step);
+    },
+    signal: abort.signal,
+  });
 }
 
 /* ----------------------------------------------------------------- boot --- */
