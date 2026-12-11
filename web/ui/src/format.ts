@@ -35,19 +35,54 @@ export function escapeHtml(value: unknown): string {
  * needs escaping and still runs when clicked. A profile is adversarial input
  * to this tool, so a link is rendered only when its scheme is known to be
  * inert, and everything else is shown as plain text.
+ *
+ * The address also has to lead somewhere public. A scanned account chooses
+ * this text, and it must not be able to choose where a reader's click lands
+ * on the reader's own machine or network: an address that is an IP in any
+ * spelling ("127.1" and "2130706433" are both 127.0.0.1), a bare machine
+ * name, or a name under a suffix reserved for local use is shown as text.
  */
 export function safeUrl(raw: string | undefined): string | null {
   const value = (raw ?? "").trim();
   if (!value) return null;
-  const candidate = /^[a-z][a-z0-9+.-]*:/i.test(value) ? value : `https://${value}`;
+  // "example.com:8080" starts like a scheme and is a host with a port. It is
+  // told apart by what follows the colon, and by the dot no real scheme has
+  // before it.
+  const scheme = /^([a-z][a-z0-9+.-]*):(.*)$/is.exec(value);
+  const hostWithPort = scheme && scheme[1]?.includes(".") && /^\d{1,5}(?:[/?#]|$)/.test(scheme[2] ?? "");
+  const candidate = scheme && !hostWithPort ? value : `https://${value}`;
   try {
     const url = new URL(candidate);
     if (url.protocol !== "http:" && url.protocol !== "https:") return null;
-    if (!url.hostname.includes(".")) return null;
+    // Credentials in an address serve no reader, and "github.com@evil.example"
+    // is how one host is dressed up as another.
+    if (url.username || url.password) return null;
+    if (!publicHost(url.hostname)) return null;
     return url.href;
   } catch {
     return null;
   }
+}
+
+/** Suffixes set aside for names that only mean something on a local network. */
+const LOCAL_SUFFIXES = ["localhost", "local", "internal", "lan", "home", "corp", "arpa"];
+
+/**
+ * Whether a host name, as the URL parser normalised it, can be a public one:
+ * at least two labels, ending in something that looks like a top level
+ * domain, and not an IP address. The parser has already turned every numeric
+ * spelling of an IPv4 address into four dotted numbers by this point, which
+ * is what makes the check sound.
+ */
+function publicHost(hostname: string): boolean {
+  const host = hostname.replace(/\.$/, "").toLowerCase();
+  if (host.startsWith("[") || /^\d+(?:\.\d+){3}$/.test(host)) return false;
+  const labels = host.split(".");
+  const last = labels.at(-1) ?? "";
+  if (labels.length < 2 || labels.some((label) => label === "")) return false;
+  // A top level domain is letters, or punycode for letters. Never a number.
+  if (!/^(?:[a-z]{2,}|xn--[a-z0-9-]+)$/.test(last)) return false;
+  return !LOCAL_SUFFIXES.includes(last);
 }
 
 /**

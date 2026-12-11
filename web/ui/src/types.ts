@@ -222,6 +222,21 @@ export interface Mention {
   _prov: Provenance;
 }
 
+/** A public discussion the account opened, or commented in. */
+export interface Discussion {
+  role: "opened" | "commented";
+  repo: string;
+  number: number;
+  title?: string;
+  /** Who opened it: the account itself when role is "opened". */
+  author?: string;
+  comments?: number;
+  created_at: string;
+  updated_at: string;
+  url: string;
+  _prov: Provenance;
+}
+
 export interface Stat {
   label: string;
   value: number;
@@ -322,6 +337,7 @@ export interface Report {
   starred?: Star[];
   recent_activity?: Activity[];
   mentions?: Mention[];
+  discussions?: Discussion[];
   gists?: Gist[];
   stats?: Stat[];
   warnings?: Warning[];

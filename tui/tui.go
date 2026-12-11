@@ -65,6 +65,7 @@ var panes = []pane{
 	{"starred", "Starred"},
 	{"activity", "Activity"},
 	{"mentions", "Mentions"},
+	{"discussions", "Discussions"},
 	{"identities", "Identities"},
 	{"keys", "Keys"},
 	{"warnings", "Gaps"},
@@ -512,6 +513,8 @@ func (m *uiModel) paneCount(key string) int {
 		return len(r.Activity)
 	case "mentions":
 		return len(r.Mentions)
+	case "discussions":
+		return len(r.Discussions)
 	case "identities":
 		return len(r.Identities)
 	case "keys":
@@ -753,6 +756,13 @@ func (m *uiModel) paneLines(key string) []string {
 			if m.Excerpt != "" {
 				add("%s", sMuted.Render("              "+oneLine(m.Excerpt)))
 			}
+		}
+
+	case "discussions":
+		add("%s", sHead.Render(fmt.Sprintf("  %-11s %-10s %-36s %-18s %s", "UPDATED", "ROLE", "DISCUSSION", "OPENED BY", "TITLE")))
+		for _, v := range r.Discussions {
+			add("  %-11s %-10s %-36s %-18s %s", dayOf(v.UpdatedAt), v.Role,
+				fmt.Sprintf("%s#%d", v.Repo, v.Number), v.Author, oneLine(v.Title))
 		}
 
 	case "identities":

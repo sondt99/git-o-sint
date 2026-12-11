@@ -81,6 +81,11 @@ type Options struct {
 	// search for threads that mention the account. 0 turns the mentions
 	// collector off.
 	MentionPages int `json:"mention_pages"`
+	// DiscussionPages caps how much is read of the discussions the account
+	// opened and of those it commented in: that many pages of ten each from
+	// the search page, or one request of up to fifty times that with a
+	// token. 0 turns the discussions collector off.
+	DiscussionPages int `json:"discussion_pages"`
 	// CommentPages caps pages of 100 threads the account commented on.
 	CommentPages int `json:"comment_pages"`
 	// CoAuthorLookups caps how many co-author addresses are resolved to
@@ -122,6 +127,7 @@ func (o Options) Anonymous() Options {
 	clamp(&o.StarPages, 1)
 	clamp(&o.ActivityPages, 1)
 	clamp(&o.MentionPages, 1)
+	clamp(&o.DiscussionPages, 1)
 	clamp(&o.CommentPages, 1)
 	clamp(&o.CoAuthorLookups, 2)
 	// Reviews are GraphQL only, which an anonymous caller does not have.
@@ -153,6 +159,7 @@ func DefaultOptions() Options {
 		StarPages:       5,
 		ActivityPages:   3,
 		MentionPages:    2,
+		DiscussionPages: 2,
 		ReviewYears:     3,
 		CommentPages:    2,
 		CoAuthorLookups: 8,
@@ -509,6 +516,24 @@ func (t *Task) SetMentions(v []model.Mention) {
 	t.report.Mentions = v
 }
 
+func (t *Task) SetDiscussions(v []model.Discussion) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.report.Discussions = v
+}
+
+func (t *Task) SnapshotDiscussions() []model.Discussion {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return append([]model.Discussion(nil), t.report.Discussions...)
+}
+
+func (t *Task) SnapshotMentions() []model.Mention {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return append([]model.Mention(nil), t.report.Mentions...)
+}
+
 func (t *Task) SetRelations(v []model.Relation) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -626,6 +651,7 @@ func Pipeline() []Collector {
 		Stars{},
 		Activity{},
 		Mentions{},
+		Discussions{},
 		Relations{},
 	}
 }

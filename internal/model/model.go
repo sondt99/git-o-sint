@@ -333,6 +333,24 @@ type Mention struct {
 	Prov      Provenance `json:"_prov"`
 }
 
+// Discussion is a public discussion the account took part in: one it opened,
+// or one somebody else opened that it commented in.
+type Discussion struct {
+	// Role is "opened" or "commented".
+	Role   string `json:"role"`
+	Repo   string `json:"repo"`
+	Number int    `json:"number"`
+	Title  string `json:"title,omitempty"`
+	// Author is who opened the discussion: the account itself when Role is
+	// "opened", somebody else when it is "commented".
+	Author    string     `json:"author,omitempty"`
+	Comments  int        `json:"comments,omitempty"`
+	CreatedAt time.Time  `json:"created_at"`
+	UpdatedAt time.Time  `json:"updated_at"`
+	URL       string     `json:"url"`
+	Prov      Provenance `json:"_prov"`
+}
+
 // RelationSignal is one measurable interaction channel between the target and
 // another account. Every signal keeps its raw Count so a reader can audit the
 // score instead of trusting it.
@@ -518,6 +536,7 @@ type Report struct {
 	Starred      []Star             `json:"starred,omitempty"`
 	Activity     []Activity         `json:"recent_activity,omitempty"`
 	Mentions     []Mention          `json:"mentions,omitempty"`
+	Discussions  []Discussion       `json:"discussions,omitempty"`
 	Gists        []Gist             `json:"gists,omitempty"`
 	Stats        []Stat             `json:"stats,omitempty"`
 	Warnings     []Warning          `json:"warnings,omitempty"`

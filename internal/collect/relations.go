@@ -41,6 +41,7 @@ const (
 	wReviewed      = 6.0  // read and judged their code
 	wFollow        = 3.0  // one directional interest
 	wCommented     = 2.0  // took part in a thread they opened
+	wNamed         = 2.0  // opened a thread that names the target
 	wStargazer     = 1.0  // cheapest possible action
 )
 
@@ -56,7 +57,16 @@ const (
 	sigReviewed      = "reviewed_their_pr"
 	sigCommented     = "commented_on_their_thread"
 	sigTargetStarred = "target_starred_their_repos"
+	// sigNamedBy is worded for what is actually known. A search result says
+	// a thread names the target and not who in it did, so the one person
+	// known is whoever opened the thread.
+	sigNamedBy = "named_target_in_their_thread"
 )
+
+// relNamedCap bounds how many threads by one person count towards the
+// ranking. A maintainer whose weekly announcement thanks the same people
+// would otherwise outrank someone the target writes code with.
+const relNamedCap = 5
 
 // relAccount accumulates every signal observed for one other account.
 type relAccount struct {
@@ -383,6 +393,7 @@ func (r Relations) Collect(ctx context.Context, t *Task) error {
 	// live here and nowhere else.
 	relReviews(ctx, t, b)
 	relComments(ctx, t, b)
+	relThreads(t, b)
 
 	relations := b.rank(t.Opts.RelationTop)
 	relNames(ctx, t, relations)
@@ -522,6 +533,7 @@ func (b *relBuilder) rank(top int) []model.Relation {
 		addSignal(sigSharedOrg, a.counts[sigSharedOrg], wSharedOrg, "organizations both accounts publicly belong to")
 		addSignal(sigReviewed, a.counts[sigReviewed], wReviewed, "pull requests by this account that the target reviewed")
 		addSignal(sigCommented, a.counts[sigCommented], wCommented, "public threads opened by this account that the target commented on")
+		addSignal(sigNamedBy, min(a.counts[sigNamedBy], relNamedCap), wNamed, "public threads opened by this account that name the target")
 		addSignal(sigStargazer, a.counts[sigStargazer], wStargazer, "repositories of the target this account starred")
 		addSignal(sigTargetStarred, a.counts[sigTargetStarred], wStargazer, "repositories of this account the target starred")
 

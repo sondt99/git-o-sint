@@ -121,6 +121,7 @@ const (
 	SectionKeys       CSVSection = "keys"
 	SectionWarnings   CSVSection = "warnings"
 	SectionMentions   CSVSection = "mentions"
+	SectionDiscussion CSVSection = "discussions"
 )
 
 // csvTable is one section laid out as a table: its column names, and the
@@ -197,7 +198,7 @@ var csvTables = []csvTable{
 			return out
 		}},
 	{SectionRelations,
-		[]string{"rank", "login", "name", "score", "normalized", "strength", "mutual_follow", "co_author", "co_contributor", "pr_into_their_repo", "reviewed_their_pr", "commented_on_their_thread", "shared_org", "starred_their_repos", "target_starred_their_repos", "shared_repos", "confidence"},
+		[]string{"rank", "login", "name", "score", "normalized", "strength", "mutual_follow", "co_author", "co_contributor", "pr_into_their_repo", "reviewed_their_pr", "commented_on_their_thread", "shared_org", "named_target_in_their_thread", "starred_their_repos", "target_starred_their_repos", "shared_repos", "confidence"},
 		func(r *model.Report) (out [][]string) {
 			for _, v := range r.Relations {
 				sig := map[string]int{}
@@ -208,7 +209,7 @@ var csvTables = []csvTable{
 					itoa(v.Rank), v.Login, v.Name, fmt.Sprintf("%.1f", v.Score), fmt.Sprintf("%.1f", v.Normalized),
 					v.Strength(), b(v.Mutual), itoa(sig["co_author"]), itoa(sig["co_contributor"]),
 					itoa(sig["pr_into_their_repo"]), itoa(sig["reviewed_their_pr"]), itoa(sig["commented_on_their_thread"]),
-					itoa(sig["shared_org"]), itoa(sig["starred_their_repos"]), itoa(sig["target_starred_their_repos"]),
+					itoa(sig["shared_org"]), itoa(sig["named_target_in_their_thread"]), itoa(sig["starred_their_repos"]), itoa(sig["target_starred_their_repos"]),
 					strings.Join(v.SharedRepos, "|"), string(v.Prov.Confidence),
 				})
 			}
@@ -278,6 +279,14 @@ var csvTables = []csvTable{
 		func(r *model.Report) (out [][]string) {
 			for _, v := range r.Mentions {
 				out = append(out, []string{v.Kind, v.Repo, itoa(v.Number), v.Title, v.Author, v.State, itoa(v.Comments), d(v.CreatedAt), d(v.UpdatedAt), string(v.Prov.Confidence), v.Excerpt, v.URL})
+			}
+			return out
+		}},
+	{SectionDiscussion,
+		[]string{"role", "repo", "number", "title", "opened_by", "comments", "created_at", "updated_at", "url"},
+		func(r *model.Report) (out [][]string) {
+			for _, v := range r.Discussions {
+				out = append(out, []string{v.Role, v.Repo, itoa(v.Number), v.Title, v.Author, itoa(v.Comments), d(v.CreatedAt), d(v.UpdatedAt), v.URL})
 			}
 			return out
 		}},
@@ -531,6 +540,30 @@ func Markdown(w io.Writer, r *model.Report) error {
 			p("%s", line)
 			if m.Excerpt != "" {
 				p("  - \"%s\"", escape(m.Excerpt))
+			}
+		}
+		p("")
+	}
+
+	if len(r.Discussions) > 0 {
+		opened := 0
+		for _, v := range r.Discussions {
+			if v.Role == "opened" {
+				opened++
+			}
+		}
+		p("## Discussions (%d opened, %d commented in)", opened, len(r.Discussions)-opened)
+		p("")
+		const shown = 40
+		for i, v := range r.Discussions {
+			if i == shown {
+				p("- and %d more, all of them in the JSON and CSV output", len(r.Discussions)-shown)
+				break
+			}
+			if v.Role == "opened" {
+				p("- opened %s#%d, %s: %s", escape(v.Repo), v.Number, d(v.UpdatedAt), escape(v.Title))
+			} else {
+				p("- commented in %s#%d, opened by %s, %s: %s", escape(v.Repo), v.Number, escape(v.Author), d(v.UpdatedAt), escape(v.Title))
 			}
 		}
 		p("")

@@ -126,14 +126,26 @@ describe("safeUrl refuses anything that is not plain http or https", () => {
     expect(safeUrl(null as unknown as undefined)).toBeNull();
   });
 
-  // Safe, but a gap in what gets linked: the text before the colon is read as
-  // a scheme, so a website written as host and port is shown as plain text.
-  it.each(["example.com:8080", "example.com:8080/path", "localhost:3000"])(
-    "does not link a bare host and port: %s",
-    (input) => {
-      expect(safeUrl(input)).toBeNull();
-    },
-  );
+  // A website written as host and port used to be shown as plain text,
+  // because the text before the colon was read as a scheme.
+  it.each([
+    ["example.com:8080", "https://example.com:8080/"],
+    ["example.com:8080/path", "https://example.com:8080/path"],
+    ["example.com:443?x=1", "https://example.com/?x=1"],
+  ])("links a bare host and port: %s", (input, href) => {
+    expect(safeUrl(input)).toBe(href);
+  });
+
+  // And telling a port from a scheme must not let a scheme through.
+  it.each([
+    "localhost:3000", // a machine name, with or without a port
+    "javascript:8080", // no dot before the colon: a scheme, whatever follows
+    "java.script:alert(1)", // a dot, but what follows is not a port
+    "example.com:99999999", // not a port number
+    "data.x:1,<script>alert(1)</script>",
+  ])("still refuses %s", (input) => {
+    expect(safeUrl(input)).toBeNull();
+  });
 });
 
 describe("safeUrl returns the parsed spelling of an http or https address", () => {
@@ -176,39 +188,61 @@ describe("safeUrl returns the parsed spelling of an http or https address", () =
     expectInertOrNull(input);
   });
 
-  // Inert as an href, but the link goes to the host after the @ sign. The
-  // page shows the raw text as the label, so the reader sees the same thing.
+  // An address with credentials in it goes to the host after the @ sign, which
+  // is how one site is dressed up as another. None of them is linked.
   it.each([
-    ["https://a@b.example", "https://a@b.example/", "b.example"],
-    ["https://github.com@evil.example/", "https://github.com@evil.example/", "evil.example"],
-    ["github.com@evil.example", "https://github.com@evil.example/", "evil.example"],
-    ["https://javascript:alert(1)@example.com/", "https://javascript:alert(1)@example.com/", "example.com"],
-  ])("keeps userinfo: %s", (input, href, host) => {
-    expect(safeUrl(input)).toBe(href);
-    expect(new URL(href).hostname).toBe(host);
+    "https://a@b.example",
+    "https://github.com@evil.example/",
+    "github.com@evil.example",
+    "https://javascript:alert(1)@example.com/",
+    "https://user:pass@example.com/",
+  ])("does not link an address carrying credentials: %s", (input) => {
+    expect(safeUrl(input)).toBeNull();
   });
 
-  // Inert, and worth knowing: the "host must contain a dot" rule keeps out
-  // `localhost` but not these spellings of the viewer's own machine.
+  // A scanned account chooses this text. It must not choose where a reader's
+  // click lands on the reader's own machine or network, in any spelling.
   it.each([
-    ["127.0.0.1", "https://127.0.0.1/"],
-    ["127.1", "https://127.0.0.1/"],
-    ["2130706433", "https://127.0.0.1/"],
-    ["0x7f000001", "https://127.0.0.1/"],
-    ["017700000001", "https://127.0.0.1/"],
-    ["localhost.", "https://localhost./"],
-    ["http://localhost./", "http://localhost./"],
-  ])("links a loopback address written as %s", (input, href) => {
-    expect(safeUrl(input)).toBe(href);
+    "127.0.0.1",
+    "127.1",
+    "2130706433",
+    "0x7f000001",
+    "017700000001",
+    "http://[::1]/",
+    "http://[fd00::1]/",
+    "10.0.0.1",
+    "192.168.1.1:8080",
+    "169.254.169.254/latest/meta-data",
+    "8.8.8.8", // any address at all: a website is a name
+    "localhost.",
+    "http://localhost./",
+    "router.local",
+    "db.internal",
+    "printer.lan",
+    "nas.home",
+    "wiki.corp",
+    "1.0.0.127.in-addr.arpa",
+  ])("does not link the reader's own machine or network: %s", (input) => {
+    expect(safeUrl(input)).toBeNull();
   });
 
-  // Inert, but junk: a website field holding only punctuation becomes a link.
+  // A website field holding only punctuation, or a name that ends in nothing
+  // a domain can end in.
+  it.each([".", "..", ".a", "a.", "a..b.com", "example.123", "example.c", "ex ample.com"])(
+    "does not link something that is not a domain: %s",
+    (input) => {
+      expect(safeUrl(input)).toBeNull();
+    },
+  );
+
   it.each([
-    [".", "https://./"],
-    ["..", "https://../"],
-    [".a", "https://.a/"],
-    ["a.", "https://a./"],
-  ])("links a host that is mostly dots: %s", (input, href) => {
+    ["example.com", "https://example.com/"],
+    ["sub.example.co.uk/path", "https://sub.example.co.uk/path"],
+    ["xn--bcher-kva.example", "https://xn--bcher-kva.example/"],
+    ["b\u00fccher.example", "https://xn--bcher-kva.example/"],
+    ["example.xn--p1ai", "https://example.xn--p1ai/"],
+    ["EXAMPLE.COM.", "https://example.com./"],
+  ])("still links an ordinary public name: %s", (input, href) => {
     expect(safeUrl(input)).toBe(href);
   });
 

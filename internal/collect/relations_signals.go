@@ -258,3 +258,30 @@ func relComments(ctx context.Context, t *Task, b *relBuilder) {
 		t.Say("relations", "counted %d public thread(s) the account commented on", counted)
 	}
 }
+
+// relThreads adds what the mentions and discussions collectors found. It
+// makes no request: both ran before this one and their records are in the
+// report.
+//
+// Two signals come out of it. A discussion the target commented in counts
+// towards whoever opened it, exactly as an issue thread does. And a thread
+// that names the target counts towards whoever opened that: someone who
+// keeps thanking an account, crediting it or asking for its review has a
+// relationship with it that shared repositories do not show.
+func relThreads(t *Task, b *relBuilder) {
+	skip := func(login string) bool {
+		return login == "" || strings.EqualFold(login, t.Target) || strings.HasSuffix(login, "[bot]")
+	}
+	for _, d := range t.SnapshotDiscussions() {
+		if d.Role != "commented" || skip(d.Author) {
+			continue
+		}
+		b.add(d.Author, sigCommented, 1, d.Repo)
+	}
+	for _, m := range t.SnapshotMentions() {
+		if skip(m.Author) {
+			continue
+		}
+		b.add(m.Author, sigNamedBy, 1, m.Repo)
+	}
+}

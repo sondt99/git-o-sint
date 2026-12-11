@@ -5,9 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"html"
 	"net/url"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -45,12 +43,9 @@ func (Mentions) Name() string { return "mentions" }
 
 const (
 	mentionSearchSource = "GET /search/issues?q=mentions:{login} is:public"
-	mentionGraphSource  = "graphql search(type: DISCUSSION)"
-	mentionPageSource   = "github.com/search?type=discussions"
 	// mentionDiscussions is how many discussions are read. Search returns
 	// them best match first, and one page is what the page route serves.
 	mentionDiscussions = 50
-	mentionExcerptMax  = 240
 )
 
 type mentionIssue struct {
@@ -207,152 +202,44 @@ func (m Mentions) discussions(ctx context.Context, t *Task) (out []model.Mention
 	return out, found, true, nil
 }
 
-const mentionDiscussionQuery = `query($q:String!,$n:Int!){
-  search(query:$q, type:DISCUSSION, first:$n){
-    discussionCount
-    nodes{ ... on Discussion{
-      number title url createdAt updatedAt
-      author{ login }
-      comments{ totalCount }
-      repository{ nameWithOwner isPrivate }
-    } }
-  }
-}`
-
 func (m Mentions) discussionsFromGraph(ctx context.Context, t *Task, query string) ([]model.Mention, int, error) {
-	var res struct {
-		Search struct {
-			DiscussionCount int `json:"discussionCount"`
-			Nodes           []struct {
-				Number    int       `json:"number"`
-				Title     string    `json:"title"`
-				URL       string    `json:"url"`
-				CreatedAt time.Time `json:"createdAt"`
-				UpdatedAt time.Time `json:"updatedAt"`
-				Author    *struct {
-					Login string `json:"login"`
-				} `json:"author"`
-				Comments struct {
-					TotalCount int `json:"totalCount"`
-				} `json:"comments"`
-				Repository struct {
-					NameWithOwner string `json:"nameWithOwner"`
-					IsPrivate     bool   `json:"isPrivate"`
-				} `json:"repository"`
-			} `json:"nodes"`
-		} `json:"search"`
-	}
-	vars := map[string]any{"q": query, "n": mentionDiscussions}
-	if err := graphQL(ctx, t, m.Name(), "the search for discussions that name this account", mentionDiscussionQuery, vars, &res); err != nil {
+	hits, total, private, err := searchDiscussionsGraph(ctx, t, m.Name(), "the search for discussions that name this account", query, mentionDiscussions)
+	if err != nil {
 		return nil, 0, err
 	}
-	var out []model.Mention
-	private := 0
-	for _, n := range res.Search.Nodes {
-		if n.Repository.NameWithOwner == "" || n.Number == 0 {
-			continue
-		}
-		// The query asks for public threads. This is the backstop for the
-		// day that qualifier stops doing what it says.
-		if n.Repository.IsPrivate {
-			private++
-			continue
-		}
-		author := ""
-		if n.Author != nil {
-			author = n.Author.Login
-		}
+	out := make([]model.Mention, 0, len(hits))
+	for _, h := range hits {
 		out = append(out, model.Mention{
-			Kind: "discussion", Repo: n.Repository.NameWithOwner, Number: n.Number, Title: n.Title,
-			Author: author, Comments: n.Comments.TotalCount,
-			CreatedAt: n.CreatedAt, UpdatedAt: n.UpdatedAt, URL: n.URL,
-			Prov: Prov(mentionGraphSource, model.Inferred,
+			Kind: "discussion", Repo: h.Repo, Number: h.Number, Title: h.Title,
+			Author: h.Opener, Comments: h.Comments,
+			CreatedAt: h.Created, UpdatedAt: h.Updated, URL: h.URL,
+			Prov: Prov(discussionGraphSource, model.Inferred,
 				"the account's name appears in this discussion or its comments. GitHub has no index of mentions for discussions, so this is a text match and could be another use of the same word"),
 		})
 	}
 	if private > 0 {
 		t.Withheld(m.Name(), "%d discussion(s) in private repositories were left out: only the scanning token can see them", private)
 	}
-	return out, res.Search.DiscussionCount - private, nil
+	return out, total, nil
 }
 
-// mentionPagePayload is the JSON the search page carries for its own script.
-var mentionPagePayload = regexp.MustCompile(`(?s)<script type="application/json" data-target="react-app\.embeddedData">(.*?)</script>`)
-
-// mentionTags strips the highlighting the page puts around a match.
-var mentionTags = regexp.MustCompile(`<[^>]*>`)
-
 func (m Mentions) discussionsFromPage(ctx context.Context, t *Task, query string) ([]model.Mention, int, error) {
-	body, err := t.Client.GetHTML(ctx, "/search", url.Values{"q": {query}, "type": {"discussions"}})
+	hits, total, _, err := searchDiscussionsPage(ctx, t, query, 1)
 	if err != nil {
 		return nil, 0, err
 	}
-	// The page is not an API and can change shape without notice. Every way
-	// it can stop being what this reads is an error, never an empty answer:
-	// "no discussions name this account" must not be what a broken reader
-	// says.
-	found := mentionPagePayload.FindSubmatch(body)
-	if found == nil {
-		return nil, 0, errors.New("the search page no longer carries its results in the form this tool reads")
-	}
-	var page struct {
-		Payload struct {
-			Route *struct {
-				Type        string `json:"type"`
-				ResultCount *int   `json:"result_count"`
-				Results     []struct {
-					Number      int    `json:"number"`
-					Title       string `json:"title"`
-					URL         string `json:"url"`
-					UserLogin   string `json:"user_login"`
-					Created     string `json:"created"`
-					Updated     string `json:"updated"`
-					NumComments int    `json:"num_comments"`
-					Excerpt     string `json:"hl_text"`
-				} `json:"results"`
-			} `json:"blackbirdSearchRoute"`
-		} `json:"payload"`
-	}
-	if err := json.Unmarshal(found[1], &page); err != nil {
-		return nil, 0, fmt.Errorf("the search page's results could not be read: %w", err)
-	}
-	route := page.Payload.Route
-	if route == nil || route.Type != "discussions" || route.ResultCount == nil {
-		return nil, 0, errors.New("the search page answered with something other than discussion results, which is what it does when it wants a visitor to sign in")
-	}
-
-	var out []model.Mention
-	for _, r := range route.Results {
-		// "/owner/name/discussions/12", as the page links it.
-		parts := strings.Split(strings.Trim(r.URL, "/"), "/")
-		if len(parts) != 4 || parts[2] != "discussions" || r.Number == 0 {
-			continue
-		}
-		excerpt := mentionExcerpt(r.Excerpt)
+	out := make([]model.Mention, 0, len(hits))
+	for _, h := range hits {
 		conf, note := model.Inferred, "the account's name appears in this discussion or its comments. GitHub has no index of mentions for discussions, so this is a text match and could be another use of the same word"
-		if strings.Contains(strings.ToLower(excerpt), "@"+strings.ToLower(t.Target)) {
+		if strings.Contains(strings.ToLower(h.Excerpt), "@"+strings.ToLower(t.Target)) {
 			conf, note = model.Verified, "the matching passage, quoted in the excerpt, addresses the account as @"+t.Target
 		}
-		created, _ := time.Parse(time.RFC3339, r.Created)
-		updated, _ := time.Parse(time.RFC3339, r.Updated)
 		out = append(out, model.Mention{
-			Kind: "discussion", Repo: parts[0] + "/" + parts[1], Number: r.Number, Title: r.Title,
-			Author: r.UserLogin, Comments: r.NumComments, Excerpt: excerpt,
-			CreatedAt: created, UpdatedAt: updated, URL: "https://github.com" + "/" + strings.Join(parts, "/"),
-			Prov: Prov(mentionPageSource, conf, note),
+			Kind: "discussion", Repo: h.Repo, Number: h.Number, Title: h.Title,
+			Author: h.Opener, Comments: h.Comments, Excerpt: h.Excerpt,
+			CreatedAt: h.Created, UpdatedAt: h.Updated, URL: h.URL,
+			Prov: Prov(discussionPageSource, conf, note),
 		})
 	}
-	return out, *route.ResultCount, nil
-}
-
-// mentionExcerpt turns the page's highlighted passage into plain text of a
-// bounded length. It is other people's writing, quoted only as far as it
-// takes to show the account being named.
-func mentionExcerpt(raw string) string {
-	text := html.UnescapeString(mentionTags.ReplaceAllString(raw, ""))
-	text = strings.Join(strings.Fields(text), " ")
-	if r := []rune(text); len(r) > mentionExcerptMax {
-		text = string(r[:mentionExcerptMax]) + "..."
-	}
-	return text
+	return out, total, nil
 }

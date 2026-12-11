@@ -385,6 +385,29 @@ function build(pen: Pen): Report {
       { kind: "star", repo: "acme-corp/platform", at: pen.time("2024-05-29T08:00:00Z"), _prov: prov("GET /users/{login}/events/public") },
       { kind: "issue", repo: "", at: pen.time("2024-05-28T08:00:00Z"), _prov: prov("GET /users/{login}/events/public") },
     ],
+    discussions: [
+      {
+        role: "commented",
+        repo: t("discussion.repo", "acme-corp/platform"),
+        number: 31,
+        title: t("discussion.title", "How should plugins load?"),
+        author: t("discussion.author", "a-friend"),
+        comments: 9,
+        created_at: pen.time("2024-03-01T08:00:00Z"),
+        updated_at: pen.time("2024-03-04T08:00:00Z"),
+        url: pen.url("discussion.url", "https://github.com/acme-corp/platform/discussions/31"),
+        _prov: prov("github.com/search?type=discussions"),
+      },
+      {
+        role: t("discussion.role", "opened") as "opened",
+        repo: "target/widget",
+        number: 2,
+        created_at: pen.time("2024-02-01T08:00:00Z"),
+        updated_at: pen.time("2024-02-02T08:00:00Z"),
+        url: "https://github.com/target/widget/discussions/2",
+        _prov: prov("github.com/search?type=discussions"),
+      },
+    ],
     mentions: [
       {
         // Every part of this record is somebody else's text: the thread's
@@ -455,6 +478,7 @@ const FULL_COUNTS: Record<string, number> = {
   contributions: 3,
   commits: 6,
   prs: 2,
+  discussions: 2,
   releases: 2,
   starred: 9,
   activity: 3,
@@ -536,6 +560,7 @@ describe("the section list", () => {
       "Contributions",
       "Commits",
       "Pull requests",
+      "Discussions",
       "Releases",
       "Starred",
       "Recent activity",

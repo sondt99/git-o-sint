@@ -284,6 +284,7 @@ const STEP_LABELS: Record<string, string> = {
   stars: "Starred",
   activity: "Recent activity",
   mentions: "Named by others",
+  discussions: "Discussions",
   relations: "Relationships",
   runner: "Scan",
   scan: "Scan",
@@ -692,6 +693,8 @@ function found(collector: string, r: Report, anonymous: boolean): string {
       return n(r.recent_activity, "recent event", "recent events");
     case "mentions":
       return n(r.mentions, "thread naming the account", "threads naming the account");
+    case "discussions":
+      return n(r.discussions, "discussion", "discussions");
     case "relations":
       return n(r.relations, "relationship", "relationships");
     default:

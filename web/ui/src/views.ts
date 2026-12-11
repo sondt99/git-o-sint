@@ -37,6 +37,7 @@ export const SECTIONS: Section[] = [
   { key: "contributions", title: "Contributions", count: (r) => r.contributions?.length ?? 0, csv: "contribs" },
   { key: "commits", title: "Commits", count: (r) => r.commits?.length ?? 0, csv: "commits" },
   { key: "prs", title: "Pull requests", count: (r) => r.pull_requests?.length ?? 0, csv: "prs" },
+  { key: "discussions", title: "Discussions", count: (r) => r.discussions?.length ?? 0, csv: "discussions" },
   { key: "releases", title: "Releases", count: (r) => r.releases?.length ?? 0, csv: "releases" },
   { key: "starred", title: "Starred", count: (r) => r.starred?.length ?? 0, csv: "starred" },
   { key: "activity", title: "Recent activity", count: (r) => r.recent_activity?.length ?? 0, csv: "activity" },
@@ -306,6 +307,8 @@ export function renderSection(key: string, report: Report, layout: Layout): stri
       return pullRequests(report, layout);
     case "mentions":
       return mentions(report, layout);
+    case "discussions":
+      return discussions(report, layout);
     case "releases":
       return releases(report, layout);
     case "starred":
@@ -462,6 +465,7 @@ function relations(r: Report, layout: Layout): string {
         count(sig["reviewed_their_pr"]),
         count(sig["commented_on_their_thread"]),
         count(sig["shared_org"]),
+        count(sig["named_target_in_their_thread"]),
         count(sig["starred_their_repos"]),
         count(sig["target_starred_their_repos"]),
         text(follow),
@@ -490,6 +494,7 @@ function relations(r: Report, layout: Layout): string {
             { label: "Reviews", role: "fact", num: true },
             { label: "Threads", role: "fact", num: true },
             { label: "Shared orgs", role: "fact", num: true },
+            { label: "Named it", role: "fact", num: true },
             { label: "Stars from them", role: "fact", num: true },
             { label: "Stars to them", role: "fact", num: true },
             { label: "Follow", role: "plain" },
@@ -771,6 +776,42 @@ function activity(r: Report, layout: Layout): string {
           layout,
         )
       : nothing("No recent public events. The account has been quiet in public lately, or this scan did not read the feed."))
+  );
+}
+
+function discussions(r: Report, layout: Layout): string {
+  const rows: Row[] = (r.discussions ?? []).map((d) => ({
+    prov: d._prov,
+    cells: [
+      raw(
+        `${link(d.url, `${d.repo}#${d.number}`, "data")}${
+          d.title ? `<div class="mt-0.5 font-normal">${escapeHtml(d.title)}</div>` : ""
+        }`,
+      ),
+      text(d.role === "opened" ? "Opened" : d.role === "commented" ? "Commented" : sentence(d.role)),
+      raw(d.author ? github(d.author, d.author) : "", !d.author),
+      count(d.comments),
+      code(day(d.updated_at)),
+    ],
+  }));
+  return (
+    heading(
+      "Discussions",
+      "Public discussions this account opened, and ones somebody else opened that it commented in. Many projects now hold their questions, proposals and announcements here and not in issues.",
+    ) +
+    (rows.length
+      ? ledger(
+          [
+            { label: "Discussion", role: "title" },
+            { label: "Part taken", role: "aside", width: "7.5rem" },
+            { label: "Opened by", role: "fact", short: "by", width: "10rem" },
+            { label: "Comments", role: "fact", short: "comments", num: true, width: "6rem" },
+            { label: "Last activity", role: "plain", width: "7.5rem" },
+          ],
+          rows,
+          layout,
+        )
+      : nothing("No public discussion this account opened or commented in was found, as far as this scan read."))
   );
 }
 

@@ -406,7 +406,7 @@ func TestMentionExcerpt(t *testing.T) {
 		}
 	}
 	long := mentionExcerpt(strings.Repeat("字", 1000))
-	if n := len([]rune(long)); n != mentionExcerptMax+3 {
-		t.Errorf("a long passage was cut to %d characters, want %d and an ellipsis", n, mentionExcerptMax)
+	if n := len([]rune(long)); n != discussionExcerptMax+3 {
+		t.Errorf("a long passage was cut to %d characters, want %d and an ellipsis", n, discussionExcerptMax)
 	}
 }
