@@ -109,6 +109,9 @@ export function subject(message: string | undefined): string {
 }
 
 export function duration(from: string, to: string): string {
+  // A moment that was never recorded arrives as year 1, and the span from
+  // there to now is not a duration of anything.
+  if (!isMoment(from) || !isMoment(to)) return "";
   const ms = new Date(to).getTime() - new Date(from).getTime();
   if (!Number.isFinite(ms) || ms <= 0) return "";
   if (ms < 1000) return "under a second";
@@ -118,7 +121,17 @@ export function duration(from: string, to: string): string {
   if (total < 60) return total === 1 ? "1 second" : `${total} seconds`;
   const minutes = Math.floor(total / 60);
   const rest = total % 60;
-  return rest ? `${minutes} min ${rest} s` : `${minutes} min`;
+  if (minutes < 60) return rest ? `${minutes} min ${rest} s` : `${minutes} min`;
+  // Past an hour the seconds stop mattering, and "1440 min" is not how
+  // anyone reads a day.
+  const hours = Math.floor(minutes / 60);
+  const left = minutes % 60;
+  return left ? `${hours} h ${left} min` : `${hours} h`;
+}
+
+/** A timestamp as the server writes one, and not the year 1 that means "never". */
+function isMoment(value: string | undefined): boolean {
+  return !!value && /^\d{4}-\d{2}-\d{2}T/.test(value) && !value.startsWith(ZERO_DATE);
 }
 
 /**
@@ -126,8 +139,10 @@ export function duration(from: string, to: string): string {
  * Empty when the value is missing or is not a date.
  */
 export function when(value: string | undefined): string {
-  if (!value || value.startsWith(ZERO_DATE)) return "";
-  const at = new Date(value);
+  // Only a real timestamp. Date reads far more than that: handed "x 1" it
+  // answers with the first of January 2001.
+  if (!isMoment(value)) return "";
+  const at = new Date(value as string);
   if (Number.isNaN(at.getTime())) return "";
   return at.toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short" });
 }

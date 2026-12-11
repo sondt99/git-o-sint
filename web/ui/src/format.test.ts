@@ -525,9 +525,9 @@ describe("duration", () => {
     expect(after(ms)).toBe(text);
   });
 
-  it("has no hours: a long scan is counted in minutes", () => {
-    expect(after(3_600_000)).toBe("60 min");
-    expect(after(3_661_000)).toBe("61 min 1 s");
+  it("counts a long scan in hours, and drops the seconds past the hour", () => {
+    expect(after(3_600_000)).toBe("1 h");
+    expect(after(3_661_000)).toBe("1 h 1 min");
   });
 
   it("compares instants, not clock faces, and accepts Go's nanosecond precision", () => {
@@ -628,5 +628,31 @@ describe("uniq", () => {
   it("drops repeats and keeps the order of first appearance", () => {
     expect(uniq(["commit", "gpg", "commit", "profile", "gpg"])).toEqual(["commit", "gpg", "profile"]);
     expect(uniq([])).toEqual([]);
+  });
+});
+
+describe("spans and moments that are not real", () => {
+  const at = (ms: number) => new Date(Date.UTC(2024, 0, 1) + ms).toISOString();
+
+  it("reads a long span in hours", () => {
+    expect(duration(at(0), at(60 * 60_000))).toBe("1 h");
+    expect(duration(at(0), at(90 * 60_000))).toBe("1 h 30 min");
+    expect(duration(at(0), at(24 * 60 * 60_000))).toBe("24 h");
+    // Just under the hour still reads in minutes.
+    expect(duration(at(0), at(59 * 60_000 + 30_000))).toBe("59 min 30 s");
+  });
+
+  it("gives no duration from or to a moment that was never recorded", () => {
+    expect(duration("0001-01-01T00:00:00Z", at(0))).toBe("");
+    expect(duration(at(0), "0001-01-01T00:00:00Z")).toBe("");
+    expect(duration("", at(0))).toBe("");
+    expect(duration("yesterday", at(0))).toBe("");
+  });
+
+  it("prints a moment only for a real timestamp", () => {
+    for (const junk of ["x 1", "1", "2024", "tomorrow", "0001-01-01T00:00:00Z", ""]) {
+      expect(when(junk), junk).toBe("");
+    }
+    expect(when("2024-03-05T10:00:00Z")).not.toBe("");
   });
 });
