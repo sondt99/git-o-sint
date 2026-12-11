@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/sondt99/gosint/hosted"
+	"github.com/sondt99/gosint/internal/collect"
 	"github.com/sondt99/gosint/internal/diff"
 	"github.com/sondt99/gosint/internal/export"
 	"github.com/sondt99/gosint/internal/ghclient"
@@ -74,10 +75,12 @@ func (s *server) routes() (http.Handler, error) {
 		mux.HandleFunc("/api/meta", hosted.Meta)
 		mux.HandleFunc("/api/scan", hosted.Scan)
 		mux.HandleFunc("/api/step", hosted.Step)
+		mux.HandleFunc("/api/repo", hosted.RepoHistory)
 		mux.HandleFunc("/api/render", hosted.Render)
 	} else {
 		mux.HandleFunc("/api/meta", s.handleMeta)
 		mux.HandleFunc("/api/scan", s.handleScan)
+		mux.HandleFunc("/api/repo", s.handleRepoHistory)
 		mux.HandleFunc("/api/report", s.handleReport)
 		mux.HandleFunc("/api/export", s.handleExport)
 		mux.HandleFunc("/api/render", export.ServeRendered)
@@ -223,8 +226,59 @@ func (s *server) handleMeta(w http.ResponseWriter, r *http.Request) {
 		"collectors": scan.Names(),
 		"has_report": s.last != nil,
 		"running":    s.running,
-		"whoami":     s.cfg.Client.Whoami(r.Context()),
+		// The page offers the repository history form when this is set. Both
+		// modes serve it, from the same collector.
+		"repo_history": true,
+		"whoami":       s.cfg.Client.Whoami(r.Context()),
 	})
+}
+
+// handleRepoHistory serves GET /api/repo?repo=owner/name[&author=login]: one
+// repository's commit history, read and kept the way `gosint repo` does it,
+// so the page and the command line cannot tell two stories.
+func (s *server) handleRepoHistory(w http.ResponseWriter, r *http.Request) {
+	full := strings.TrimSpace(r.URL.Query().Get("repo"))
+	if !collect.ValidRepoName(full) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "repo must be a repository, written as owner/name"})
+		return
+	}
+	author := strings.TrimSpace(strings.TrimPrefix(r.URL.Query().Get("author"), "@"))
+	if author != "" && !hosted.ValidTarget(author) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "author must be a valid GitHub username"})
+		return
+	}
+
+	// The run is opened before the read, as a scan's is, so a read that never
+	// finishes leaves a row saying so rather than no trace at all.
+	var runID int64
+	keep := s.cfg.Store != nil
+	if keep {
+		id, err := s.cfg.Store.StartRunKind(full, store.KindRepoHistory)
+		if err != nil {
+			keep = false
+		}
+		runID = id
+	}
+	history, err := collect.ReadRepoHistory(r.Context(), s.cfg.Client, full,
+		collect.RepoHistoryOptions{Author: author}, nil)
+	if err != nil {
+		code := http.StatusBadGateway
+		if msg := err.Error(); strings.Contains(msg, "no public repository") || strings.Contains(msg, "is a private repository") {
+			code = http.StatusNotFound
+		}
+		writeJSON(w, code, map[string]string{"error": err.Error()})
+		return
+	}
+	if keep {
+		// A history that could not be kept is still a history. The reader is
+		// told which run it is only when there is one.
+		if err := s.cfg.Store.FinishRun(runID, history); err != nil {
+			runID = 0
+		}
+	} else {
+		runID = 0
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"mode": "local", "run_id": runID, "history": history})
 }
 
 func (s *server) handleQuota(w http.ResponseWriter, _ *http.Request) {

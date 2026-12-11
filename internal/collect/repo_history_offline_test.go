@@ -2,6 +2,7 @@ package collect
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -9,6 +10,26 @@ import (
 
 	"github.com/sondt99/gosint/internal/model"
 )
+
+// deadlineAt is a context whose time runs out the moment done is closed. A
+// test cannot sit out a real deadline, and the difference between a budget
+// that ran out and a person pressing Ctrl-C decides whether a partial history
+// is returned or nothing is.
+type deadlineAt struct {
+	context.Context
+	done chan struct{}
+}
+
+func (c *deadlineAt) Done() <-chan struct{} { return c.done }
+
+func (c *deadlineAt) Err() error {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
 
 const (
 	historyRepoPath    = "/repos/acme-corp/engine"
@@ -239,6 +260,47 @@ func TestRepoHistoryEdges(t *testing.T) {
 		h := readHistory(t, gh, RepoHistoryOptions{})
 		if h.CommitsRead != 1 || h.Complete || !historyHas(h, model.KindGap, "so it is incomplete") {
 			t.Errorf("history = read %d, complete %v, warnings %+v", h.CommitsRead, h.Complete, h.Warnings)
+		}
+	})
+	t.Run("out of time keeps what was read and says so", func(t *testing.T) {
+		// What a hosted deployment hits: a function has a wall clock, the
+		// caller hands the read a deadline, and a repository with more
+		// history than fits in it must still answer with what it read.
+		gh := newFakeGitHub(t)
+		historyRepo(t, gh, false)
+		expired := make(chan struct{})
+		gh.rest(historyCommitsPath).replyFunc(func(fakeRequest) fakeReply {
+			// The page is served, and the clock runs out before the next one
+			// can be asked for.
+			close(expired)
+			return fakeReply{Status: http.StatusOK, Header: linkNext("https://api.github.com/repos/acme-corp/engine/commits?per_page=100&page=2"),
+				Body: toJSON(t, []any{historyCommit("e1", "target", "Target", "t@example.com", "2026-01-01T10:00:00Z", false)})}
+		})
+		h, err := ReadRepoHistory(&deadlineAt{Context: context.Background(), done: expired}, tokenClient(t, gh), "acme-corp/engine", RepoHistoryOptions{}, nil)
+		if err != nil {
+			t.Fatalf("ReadRepoHistory: %v, want the partial history and no error", err)
+		}
+		if h.CommitsRead != 1 || h.Complete {
+			t.Errorf("history = read %d, complete %v, want the one commit read and a partial history", h.CommitsRead, h.Complete)
+		}
+		if !historyHas(h, model.KindGap, "the time limit was reached") {
+			t.Errorf("a history cut short by the clock does not say so: %+v", h.Warnings)
+		}
+	})
+	t.Run("a cancelled read returns nothing", func(t *testing.T) {
+		// A deadline is a budget. A cancel is a person pressing Ctrl-C, and
+		// there is no report to hand them.
+		gh := newFakeGitHub(t)
+		historyRepo(t, gh, false)
+		ctx, cancel := context.WithCancel(context.Background())
+		gh.rest(historyCommitsPath).replyFunc(func(fakeRequest) fakeReply {
+			cancel()
+			return fakeReply{Status: http.StatusOK, Header: linkNext("https://api.github.com/repos/acme-corp/engine/commits?per_page=100&page=2"),
+				Body: toJSON(t, []any{historyCommit("f1", "target", "Target", "t@example.com", "2026-01-01T10:00:00Z", false)})}
+		})
+		defer cancel()
+		if _, err := ReadRepoHistory(ctx, tokenClient(t, gh), "acme-corp/engine", RepoHistoryOptions{}, nil); !errors.Is(err, context.Canceled) {
+			t.Errorf("a cancelled read returned %v, want context.Canceled", err)
 		}
 	})
 	t.Run("an account with no commits there", func(t *testing.T) {

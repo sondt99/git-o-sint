@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ScanCancelled, StepError } from "./api";
 import type { ScanProgress, StepResult } from "./api";
-import { USERNAME, found, isUsername, scanInSteps } from "./scan";
+import { USERNAME, cleanRepoName, found, isRepoName, isUsername, scanInSteps } from "./scan";
 import type { Step, StepScan } from "./scan";
 import type { Basis, Presence, Profile, QuotaBucket, Report, Warning } from "./types";
 
@@ -1050,5 +1050,96 @@ describe("what a step of a later collector found", () => {
     expect(found("elsewhere", one, false)).toBe("3 accounts elsewhere");
     // Rows with nothing in them, as a careless report could carry, are not counted.
     expect(found("declared", { ...EMPTY, elsewhere: some(3) }, false)).toBe("0 declared links");
+  });
+});
+
+/* -------------------------------------------- the check on a repository --- */
+
+describe("the check on a repository name", () => {
+  const VALID = [
+    "a/b",
+    "octocat/Hello-World",
+    "acme-corp/engine",
+    "acme-corp/engine.js",
+    "acme-corp/.github",
+    "acme-corp/a_b-c.d",
+    "0/0",
+    `${"a".repeat(39)}/${"b".repeat(100)}`,
+  ];
+
+  const INVALID: [why: string, value: string][] = [
+    ["empty", ""],
+    ["an account and not a repository", "octocat"],
+    ["an owner with no name", "acme-corp/"],
+    ["a name with no owner", "/engine"],
+    ["a third part", "acme-corp/engine/extra"],
+    ["a path that climbs out", "acme-corp/../../users/target"],
+    ["a dot segment", "acme-corp/.."],
+    ["a query string", "acme-corp/engine?per_page=1"],
+    ["a hash", "acme-corp/engine#readme"],
+    ["a percent escape", "acme-corp/engine%2f.."],
+    ["a space inside", "acme corp/engine"],
+    ["a space in the name", "acme-corp/en gine"],
+    ["a leading hyphen on the owner", "-acme/engine"],
+    ["an underscore in the owner", "acme_corp/engine"],
+    ["a 40 character owner", `${"a".repeat(40)}/engine`],
+    ["a 101 character name", `acme-corp/${"b".repeat(101)}`],
+    ["a backslash", "acme-corp\\engine"],
+    ["a line break", "acme-corp/engine\n"],
+    ["a null character", "acme-corp/eng\u0000ine"],
+    ["an at sign", "acme-corp/engine@main"],
+  ];
+
+  it("accepts what GitHub allows: owner/name", () => {
+    for (const value of VALID) expect(isRepoName(value), value).toBe(true);
+  });
+
+  it.each(INVALID)("refuses %s", (_why, value) => {
+    expect(isRepoName(value)).toBe(false);
+  });
+
+  /** The rule the server applies, collect.ValidRepoName, rewritten here by hand. */
+  function serverRule(s: string): boolean {
+    if (s.includes("..")) return false;
+    return /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._-]{1,100}$/.test(s);
+  }
+
+  // The page must never let through a name the server then refuses, nor turn
+  // away one it would read. Every short string over a small alphabet is
+  // tried, so no corner is left to an example nobody thought of.
+  it("agrees with the server's rule on every short string there is", () => {
+    const alphabet = ["a", "7", "-", ".", "/", "_", " "];
+    let words = [""];
+    for (let length = 0; length <= 4; length++) {
+      for (const word of words) {
+        if (isRepoName(word) !== serverRule(word)) {
+          throw new Error(`the page and the server disagree on ${JSON.stringify(word)}`);
+        }
+      }
+      words = words.flatMap((word) => alphabet.map((c) => word + c));
+    }
+  });
+
+  it("takes the repository out of what a person pastes", () => {
+    const cases: [typed: string, want: string][] = [
+      ["acme-corp/engine", "acme-corp/engine"],
+      ["  acme-corp/engine  ", "acme-corp/engine"],
+      ["https://github.com/acme-corp/engine", "acme-corp/engine"],
+      ["https://github.com/acme-corp/engine/", "acme-corp/engine"],
+      ["http://github.com/acme-corp/engine", "acme-corp/engine"],
+      ["github.com/acme-corp/engine", "acme-corp/engine"],
+      ["https://github.com/acme-corp/engine.git", "acme-corp/engine"],
+      ["https://GitHub.com/acme-corp/engine", "acme-corp/engine"],
+      ["@acme-corp/engine", "acme-corp/engine"],
+      // Left as it is: the address of a page inside the repository is not the
+      // repository, and silently reading a different one would be worse than
+      // saying no.
+      ["https://github.com/acme-corp/engine/tree/main", "acme-corp/engine/tree/main"],
+      ["https://example.com/acme-corp/engine", "https://example.com/acme-corp/engine"],
+    ];
+    for (const [typed, want] of cases) expect(cleanRepoName(typed), typed).toBe(want);
+    expect(isRepoName(cleanRepoName("https://github.com/acme-corp/engine.git"))).toBe(true);
+    expect(isRepoName(cleanRepoName("https://example.com/acme-corp/engine"))).toBe(false);
+    expect(isRepoName(cleanRepoName("https://github.com/acme-corp/engine/tree/main"))).toBe(false);
   });
 });

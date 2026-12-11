@@ -29,6 +29,39 @@ export function isUsername(value: string): boolean {
   return value.length <= 39 && USERNAME.test(value) && !value.endsWith("-");
 }
 
+/* ------------------------------------------------------------ repository --- */
+
+/**
+ * A repository's full name, owner/name, as GitHub allows them. The same rule
+ * the server applies before it spends a request (collect.ValidRepoName), so a
+ * mistyped name is answered here and not by a failed read.
+ */
+export const REPO_NAME = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._-]{1,100}$/;
+
+export function isRepoName(value: string): boolean {
+  return REPO_NAME.test(value) && !value.includes("..");
+}
+
+/**
+ * Takes what a person actually types or pastes and leaves owner/name.
+ *
+ * The address in the browser's bar is the obvious thing to paste, and
+ * `git clone` hands out the same address with .git on the end. Neither is a
+ * repository name, and both mean one.
+ */
+export function cleanRepoName(value: string): string {
+  let name = value.trim();
+  for (const prefix of ["https://github.com/", "http://github.com/", "github.com/", "@"]) {
+    if (name.toLowerCase().startsWith(prefix)) {
+      name = name.slice(prefix.length);
+      break;
+    }
+  }
+  name = name.replace(/\/+$/, "");
+  if (name.toLowerCase().endsWith(".git")) name = name.slice(0, -4);
+  return name;
+}
+
 /* ---------------------------------------------------------- the scan log --- */
 
 /** What a collector found, said in a few words for the scan log. */

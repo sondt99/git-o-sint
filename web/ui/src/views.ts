@@ -9,7 +9,17 @@ import {
   uniq,
 } from "./format";
 import { languages, rhythm, starTimeline, yearly } from "./charts";
-import type { Extras, Issue, Presence, Provenance, Relation, Report, Warning, WarningKind } from "./types";
+import type {
+  Extras,
+  Issue,
+  Presence,
+  Provenance,
+  Relation,
+  RepoHistory,
+  Report,
+  Warning,
+  WarningKind,
+} from "./types";
 
 /**
  * The same records are set two ways. On a wide screen they are a table. On a
@@ -1387,27 +1397,16 @@ const REMARKS: { kind: WarningKind; title: string; meaning: string; mark: string
   },
 ];
 
-function gaps(r: Report): string {
-  const warnings = r.warnings ?? [];
-  const clean = `<p class="mark mark-verified max-w-[60ch] py-0.5 text-[0.9375rem] leading-relaxed">Every collector finished without being cut short. Nothing was skipped, capped or blocked.</p>`;
-  if (warnings.length === 0) return heading("Gaps") + clean;
-
-  const groups = REMARKS.map((group) => ({
-    ...group,
-    items: warnings.filter((w) => kindOf(w) === group.kind),
-  })).filter((group) => group.items.length > 0);
-
-  return (
-    heading(
-      "Gaps",
-      "What the scan has to say about its own result. Only the first kind means a section may be missing data.",
-    ) +
-    // With no gaps the reader is told so before anything else, so the notes
-    // below are not mistaken for shortfalls.
-    (gapCount(r) === 0 ? `<div class="mb-8">${clean}</div>` : "") +
-    groups
-      .map(
-        (group) => `<section class="mb-9 max-w-[70ch]">
+/**
+ * The remarks themselves, grouped by kind. A repository history has the same
+ * three kinds to say about itself as a scan does, and says them in the same
+ * words: this is shared so the two cannot drift apart.
+ */
+function remarkGroups(warnings: readonly Warning[]): string {
+  return REMARKS.map((group) => ({ ...group, items: warnings.filter((w) => kindOf(w) === group.kind) }))
+    .filter((group) => group.items.length > 0)
+    .map(
+      (group) => `<section class="mb-9 max-w-[70ch]">
           <h3 class="text-base font-semibold">${group.title} <span class="data text-sm font-normal text-ink-soft">${num(group.items.length)}</span></h3>
           <p class="mt-1 mb-4 text-sm leading-relaxed text-ink-soft">${group.meaning}</p>
           <ul class="space-y-4">${group.items
@@ -1419,7 +1418,165 @@ function gaps(r: Report): string {
             )
             .join("")}</ul>
         </section>`,
-      )
-      .join("")
+    )
+    .join("");
+}
+
+function gaps(r: Report): string {
+  const warnings = r.warnings ?? [];
+  const clean = `<p class="mark mark-verified max-w-[60ch] py-0.5 text-[0.9375rem] leading-relaxed">Every collector finished without being cut short. Nothing was skipped, capped or blocked.</p>`;
+  if (warnings.length === 0) return heading("Gaps") + clean;
+
+  return (
+    heading(
+      "Gaps",
+      "What the scan has to say about its own result. Only the first kind means a section may be missing data.",
+    ) +
+    // With no gaps the reader is told so before anything else, so the notes
+    // below are not mistaken for shortfalls.
+    (gapCount(r) === 0 ? `<div class="mb-8">${clean}</div>` : "") +
+    remarkGroups(warnings)
   );
+}
+
+/* ------------------------------------------------- one repository's past --- */
+
+/** A share as a whole percentage, saying so when there is nothing to take a share of. */
+function share(part: number, whole: number): string {
+  if (whole <= 0) return "n/a";
+  return `${Math.round((part * 100) / whole)}%`;
+}
+
+/** The sentence under the heading: what was read, over what period, and whether it is all of it. */
+function historyNote(h: RepoHistory): string {
+  const span =
+    h.oldest && h.newest ? `, from ${escapeHtml(day(h.oldest))} to ${escapeHtml(day(h.newest))}` : "";
+  const whole = h.complete
+    ? "the whole of it"
+    : `<strong class="font-medium">not the whole of it</strong>, see what the read says about itself below`;
+  if (h.author) {
+    return `${num(h.commits_read)} commits by <span class="data">${escapeHtml(h.author)}</span> were read${span}: ${whole}.`;
+  }
+  const authors = h.authors?.length ?? 0;
+  return `${num(h.commits_read)} commits were read${span}: ${whole}. They are by ${
+    authors === 1 ? "one author" : `${num(authors)} authors`
+  }.`;
+}
+
+/**
+ * One repository's commit history.
+ *
+ * Read for one account, it shows that account's own addresses and commits.
+ * Read for everyone, it counts authors by the account GitHub links their
+ * commits to and shows nobody's address: this page must not become the list
+ * of other people's addresses the tool refuses to collect.
+ */
+export function renderRepoHistory(h: RepoHistory, layout: Layout): string {
+  const title = h.author ? `${h.author} in ${h.repo}` : `Commit history of ${h.repo}`;
+  const parts: string[] = [
+    heading(
+      title,
+      `${historyNote(h)} Dates here are in UTC: this is what GitHub serves for a commit list, so the time of day says nothing about where a commit was made.`,
+    ),
+    remarkGroups(h.warnings ?? []),
+  ];
+
+  const addresses: Row[] = (h.addresses ?? []).map((a) => ({
+    cells: [
+      raw(`${code(a.address).html}${a.github_noreply ? ` <span class="text-ink-soft">privacy address</span>` : ""}`),
+      count(a.commits),
+      text((a.names ?? []).join(", ")),
+      code(day(a.first)),
+      code(day(a.last)),
+    ],
+  }));
+  if (addresses.length) {
+    parts.push(
+      `<h3 class="mb-3 text-base font-semibold">Addresses committed under</h3>`,
+      ledger(
+        [
+          { label: "Address", role: "title" },
+          { label: "Commits", role: "aside", num: true, short: "commits" },
+          { label: "Names used with it", role: "fact", short: "as" },
+          { label: "First", role: "fact", short: "first" },
+          { label: "Last", role: "fact", short: "last" },
+        ],
+        addresses,
+        layout,
+      ),
+    );
+  }
+
+  const authors: Row[] = h.author
+    ? []
+    : (h.authors ?? []).map((a) => ({
+        cells: [
+          raw(
+            a.login
+              ? github(a.login, a.login)
+              : `<span class="text-ink-soft">no account linked:</span> ${escapeHtml((a.names ?? []).join(", "))}`,
+          ),
+          count(a.commits),
+          raw(escapeHtml(share(a.commits, h.commits_read)), !h.commits_read),
+          raw(escapeHtml(share(a.signed, a.commits)), !a.commits),
+          code(day(a.first)),
+          code(day(a.last)),
+        ],
+      }));
+  if (authors.length) {
+    parts.push(
+      `<h3 class="mb-2 text-base font-semibold">Who committed</h3>
+       <p class="mb-3 max-w-[64ch] text-[0.9375rem] leading-relaxed text-ink-soft">By the account GitHub links the commits to. An author with no account linked is listed by the name on the commits, which is whatever the committer typed, and two such names are not known to be one person. Their addresses are not read: the tool was not asked about them.</p>`,
+      ledger(
+        [
+          { label: "Author", role: "title" },
+          { label: "Commits", role: "aside", num: true, short: "commits" },
+          { label: "Share", role: "fact", num: true, short: "share" },
+          { label: "Signed", role: "fact", num: true, short: "signed" },
+          { label: "First", role: "fact", short: "first" },
+          { label: "Last", role: "fact", short: "last" },
+        ],
+        authors,
+        layout,
+      ),
+    );
+  }
+
+  const commitRows: Row[] = newestFirst(h.commits, (c) => moment(c.authored_at)).map((c) => ({
+    prov: c._prov,
+    cells: [
+      raw(dataLink(c.url, c.sha.slice(0, 8))),
+      code(day(c.authored_at)),
+      text(subject(c.message)),
+      text(c.author_name),
+      code(c.author_email),
+    ],
+  }));
+  if (commitRows.length) {
+    parts.push(
+      `<h3 class="mb-3 text-base font-semibold">Commits, newest first</h3>`,
+      ledger(
+        [
+          { label: "Commit", role: "aside", short: "commit" },
+          { label: "Date", role: "fact", short: "on" },
+          { label: "Subject", role: "title" },
+          { label: "Name on it", role: "fact", short: "as" },
+          { label: "Address on it", role: "fact", short: "address" },
+        ],
+        commitRows,
+        layout,
+      ),
+    );
+  }
+
+  if (!addresses.length && !authors.length && !commitRows.length) {
+    parts.push(
+      nothing(
+        h.author
+          ? "GitHub links no commit in this repository to that account. A commit made under an address the account never verified is not linked to it, and would not be found this way."
+          : "No commit was read in this repository. An empty repository, or one whose history could not be reached, both look like this, and the remarks above say which.",
+      ),
+    );
+  }
+  return parts.join("");
 }

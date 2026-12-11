@@ -18,6 +18,10 @@
     "api/step/index.go": {
       "maxDuration": 300,
       "memory": 512
+    },
+    "api/repo/index.go": {
+      "maxDuration": 300,
+      "memory": 512
     }
   },
   "headers": [

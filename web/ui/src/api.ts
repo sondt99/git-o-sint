@@ -1,4 +1,4 @@
-import type { Changes, Meta, QuotaBucket, Report, RunInfo } from "./types";
+import type { Changes, Meta, QuotaBucket, RepoHistory, Report, RunInfo } from "./types";
 
 export interface ScanProgress {
   collector: string;
@@ -184,6 +184,52 @@ export async function scanHosted(
   return body.report;
 }
 
+/**
+ * Reads one repository's commit history.
+ *
+ * One request and one answer, on both servers: the local one reads the
+ * repository to the end, a hosted one reads what fits in its time limit and
+ * says so in the history's own warnings. There is nothing to stream, so the
+ * page shows a clock and this returns when the read does.
+ */
+export async function fetchRepoHistory(
+  repo: string,
+  author: string,
+  token: string,
+  signal: AbortSignal,
+): Promise<RepoHistory> {
+  const headers: Record<string, string> = {};
+  if (token) headers["X-GitHub-Token"] = token;
+  const query = new URLSearchParams({ repo });
+  if (author) query.set("author", author);
+
+  let res: Response;
+  try {
+    res = await fetch(`/api/repo?${query.toString()}`, { headers, signal });
+  } catch (error) {
+    if (signal.aborted) throw new ScanCancelled();
+    throw new Error(
+      `Could not reach the server (${error instanceof Error ? error.message : String(error)}). Check your connection and try again.`,
+    );
+  }
+
+  let body: { error?: string; history?: RepoHistory };
+  try {
+    body = (await res.json()) as { error?: string; history?: RepoHistory };
+  } catch {
+    if (signal.aborted) throw new ScanCancelled();
+    // A platform timeout or crash answers with an HTML error page, not JSON.
+    throw new Error(
+      res.status === 504
+        ? "The read ran past the server's time limit before it could answer. Run the command line tool for a repository this large."
+        : `The server answered ${res.status} without a readable body.`,
+    );
+  }
+  if (!res.ok) throw new Error(body.error ?? `The server answered ${res.status}.`);
+  if (!body.history) throw new Error("The server returned no history.");
+  return body.history;
+}
+
 export interface StepResult {
   collector: string;
   /** The collector to run next, empty when the scan is finished. */
@@ -361,6 +407,12 @@ function saveBlob(blob: Blob, filename: string): void {
 export function downloadJson(report: Report): void {
   const blob = new Blob([JSON.stringify(report, null, 2)], { type: "application/json" });
   saveBlob(blob, `gosint-${report.target}.json`);
+}
+
+/** The same, for one repository's history. The page holds all of it already. */
+export function downloadHistoryJson(history: RepoHistory): void {
+  const blob = new Blob([JSON.stringify(history, null, 2)], { type: "application/json" });
+  saveBlob(blob, `gosint-${history.repo.replace(/\//g, "-")}.json`);
 }
 
 /**

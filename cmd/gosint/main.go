@@ -435,15 +435,26 @@ func cmdRuns(args []string) error {
 		fmt.Println("no runs stored yet at " + st.Path())
 		return nil
 	}
-	fmt.Printf("%-6s %-24s %-20s %s\n", "ID", "TARGET", "STARTED", "STATE")
+	// The kind is in the listing because the target alone does not say what a
+	// row is: a repository history is filed under owner/name and a scan under
+	// a login, and the two are not the same kind of report.
+	fmt.Printf("%-6s %-12s %-30s %-20s %s\n", "ID", "KIND", "TARGET", "STARTED", "STATE")
 	for _, r := range runs {
 		state := "incomplete"
 		if r.Complete {
 			state = "complete"
 		}
-		fmt.Printf("%-6d %-24s %-20s %s\n", r.ID, r.Target, r.StartedAt.Format("2006-01-02 15:04:05"), state)
+		fmt.Printf("%-6d %-12s %-30s %-20s %s\n", r.ID, runKindLabel(r.Kind), r.Target, r.StartedAt.Format("2006-01-02 15:04:05"), state)
 	}
 	return nil
+}
+
+// runKindLabel names a run's kind for a person reading a listing.
+func runKindLabel(kind store.RunKind) string {
+	if kind == store.KindRepoHistory {
+		return "repo"
+	}
+	return "scan"
 }
 
 func cmdShow(args []string) error {
@@ -457,7 +468,7 @@ func cmdShow(args []string) error {
 		return err
 	}
 	if len(pos) < 1 {
-		return errors.New("show needs a run id, or a username to show its latest run")
+		return errors.New("show needs a run id, or a name to show its latest run: a username, or a repository as owner/name")
 	}
 	st, err := store.Open(*cachePath)
 	if err != nil {
@@ -466,14 +477,30 @@ func cmdShow(args []string) error {
 	defer st.Close()
 
 	var blob []byte
+	var kind store.RunKind
 	arg := pos[0]
 	if id, convErr := parseInt64(arg); convErr == nil {
-		blob, err = st.LoadRun(id)
+		blob, kind, err = st.LoadRunKind(id)
 	} else {
-		blob, err = st.LatestRun(arg)
+		blob, kind, err = st.LatestRunKind(strings.TrimPrefix(strings.TrimSpace(arg), "@"))
 	}
 	if err != nil {
 		return err
+	}
+	// What the blob holds depends on the kind. Decoding a repository history
+	// as a report would succeed and print an empty scan of an account that
+	// was never scanned.
+	if kind == store.KindRepoHistory {
+		switch strings.ToLower(*format) {
+		case "md", "markdown", "json":
+		default:
+			return fmt.Errorf("that run is a repository commit history, which is written as md or json, not %q", *format)
+		}
+		history, convErr := decodeHistory(blob)
+		if convErr != nil {
+			return convErr
+		}
+		return writeHistory(&history, *format, *outPath)
 	}
 	report, err := model.Decode(blob)
 	if err != nil {
