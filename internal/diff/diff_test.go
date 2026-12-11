@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sondt99/git-o-sint/internal/model"
+	"github.com/sondt99/gosint/internal/model"
 )
 
 var (
@@ -31,7 +31,7 @@ func fullScan(at time.Time) *model.Report {
 		Target:     "target",
 		StartedAt:  at,
 		FinishedAt: at.Add(3 * time.Minute),
-		Tool:       "git-o-sint",
+		Tool:       "gosint",
 		Profile:    &model.Profile{Login: "target", ID: 1001},
 		Repos: []model.Repo{
 			{FullName: "target/alpha", Relation: "owned", CreatedAt: created, Prov: stated()},
@@ -696,7 +696,7 @@ func TestScanWithNoProfileClaimsNothing(t *testing.T) {
 	from := fullScan(older)
 	// What the runner stores when the profile collector fails: a finished
 	// run, with a target and nothing else, and no warning to explain it.
-	to := &model.Report{Target: "target", StartedAt: newer, FinishedAt: newer, Tool: "git-o-sint"}
+	to := &model.Report{Target: "target", StartedAt: newer, FinishedAt: newer, Tool: "gosint"}
 
 	res := Compare(from, to)
 	if res.Changed() {

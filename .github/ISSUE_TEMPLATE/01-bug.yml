@@ -9,7 +9,7 @@ body:
         Thanks for taking the time to file this properly.
 
         Before you start: if the problem is that a piece of data is **missing**, check
-        [docs/FEASIBILITY.md](https://github.com/sondt99/git-o-sint/blob/main/docs/FEASIBILITY.md)
+        [docs/FEASIBILITY.md](https://github.com/sondt99/gosint/blob/main/docs/FEASIBILITY.md)
         first. Private repos, private contribution detail, and login timestamps are blocked by GitHub
         itself and will be closed as `wontfix: platform-limit`.
 

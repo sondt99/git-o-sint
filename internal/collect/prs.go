@@ -9,9 +9,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sondt99/git-o-sint/internal/ghclient"
-	"github.com/sondt99/git-o-sint/internal/model"
-	"github.com/sondt99/git-o-sint/internal/slice"
+	"github.com/sondt99/gosint/internal/ghclient"
+	"github.com/sondt99/gosint/internal/model"
+	"github.com/sondt99/gosint/internal/slice"
 )
 
 // PullRequests collects every pull request the target authored, across every

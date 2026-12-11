@@ -12,10 +12,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sondt99/git-o-sint/internal/collect"
-	"github.com/sondt99/git-o-sint/internal/ghclient"
-	"github.com/sondt99/git-o-sint/internal/model"
-	"github.com/sondt99/git-o-sint/internal/store"
+	"github.com/sondt99/gosint/internal/collect"
+	"github.com/sondt99/gosint/internal/ghclient"
+	"github.com/sondt99/gosint/internal/model"
+	"github.com/sondt99/gosint/internal/store"
 )
 
 // These tests pin what resuming a scan is allowed to do: reuse the collectors

@@ -8,8 +8,8 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/sondt99/git-o-sint/internal/ghclient"
-	"github.com/sondt99/git-o-sint/internal/model"
+	"github.com/sondt99/gosint/internal/ghclient"
+	"github.com/sondt99/gosint/internal/model"
 )
 
 // Relations ranks how strongly the target interacts with every other account

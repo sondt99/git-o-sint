@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sondt99/git-o-sint/internal/model"
+	"github.com/sondt99/gosint/internal/model"
 )
 
 // These tests pin one promise: a report describes PUBLIC exposure, so it must

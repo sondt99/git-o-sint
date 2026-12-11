@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sondt99/git-o-sint/internal/model"
-	"github.com/sondt99/git-o-sint/internal/scan"
+	"github.com/sondt99/gosint/internal/model"
+	"github.com/sondt99/gosint/internal/scan"
 )
 
 func postStep(t *testing.T, url string, report *model.Report) *httptest.ResponseRecorder {

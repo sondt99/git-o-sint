@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sondt99/git-o-sint/internal/limiter"
-	"github.com/sondt99/git-o-sint/internal/model"
+	"github.com/sondt99/gosint/internal/limiter"
+	"github.com/sondt99/gosint/internal/model"
 )
 
 // Advisories collects the security advisories the target is credited on,

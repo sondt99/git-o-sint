@@ -3,7 +3,7 @@ package collect
 import (
 	"testing"
 
-	"github.com/sondt99/git-o-sint/internal/model"
+	"github.com/sondt99/gosint/internal/model"
 )
 
 // TestRelLoginFromTrailer guards the one piece of parsing in the relationship

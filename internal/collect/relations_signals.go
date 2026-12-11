@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sondt99/git-o-sint/internal/limiter"
+	"github.com/sondt99/gosint/internal/limiter"
 )
 
 // plainAddress is deliberately narrow. The address is written into a search

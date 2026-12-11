@@ -7,8 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sondt99/git-o-sint/internal/model"
-	"github.com/sondt99/git-o-sint/internal/slice"
+	"github.com/sondt99/gosint/internal/model"
+	"github.com/sondt99/gosint/internal/slice"
 )
 
 // Contribs walks the GraphQL contributions calendar year by year.

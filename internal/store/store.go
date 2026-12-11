@@ -19,7 +19,7 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/sondt99/git-o-sint/internal/ghclient"
+	"github.com/sondt99/gosint/internal/ghclient"
 	_ "modernc.org/sqlite"
 )
 
@@ -55,15 +55,34 @@ CREATE TABLE IF NOT EXISTS progress (
 );
 `
 
+// legacyDir is the cache directory name from before the project was renamed.
+const legacyDir = "git-o-sint"
+
 // DefaultPath returns the per user cache location.
+//
+// The project used to be called git-o-sint and kept its cache under that
+// name. A cache found there is moved to the new name the first time this
+// runs, so stored scans and cached responses survive the rename instead of
+// being silently orphaned.
 func DefaultPath() string {
-	dir, err := os.UserCacheDir()
-	if err != nil || dir == "" {
-		dir = filepath.Join(os.TempDir(), "git-o-sint")
-	} else {
-		dir = filepath.Join(dir, "git-o-sint")
+	base, err := os.UserCacheDir()
+	if err != nil || base == "" {
+		return filepath.Join(os.TempDir(), "gosint", "cache.db")
+	}
+	dir := filepath.Join(base, "gosint")
+	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+		if old := filepath.Join(base, legacyDir); dirExists(old) {
+			// Best effort. If the move fails the tool starts a fresh cache,
+			// which costs requests but loses nothing that cannot be refetched.
+			_ = os.Rename(old, dir)
+		}
 	}
 	return filepath.Join(dir, "cache.db")
+}
+
+func dirExists(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.IsDir()
 }
 
 // Open creates or opens the store at path. An empty path uses DefaultPath.

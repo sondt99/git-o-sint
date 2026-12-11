@@ -16,14 +16,14 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/sondt99/git-o-sint/internal/collect"
-	"github.com/sondt99/git-o-sint/internal/export"
-	"github.com/sondt99/git-o-sint/internal/ghclient"
-	"github.com/sondt99/git-o-sint/internal/model"
-	"github.com/sondt99/git-o-sint/internal/scan"
-	"github.com/sondt99/git-o-sint/internal/store"
-	"github.com/sondt99/git-o-sint/tui"
-	"github.com/sondt99/git-o-sint/web"
+	"github.com/sondt99/gosint/internal/collect"
+	"github.com/sondt99/gosint/internal/export"
+	"github.com/sondt99/gosint/internal/ghclient"
+	"github.com/sondt99/gosint/internal/model"
+	"github.com/sondt99/gosint/internal/scan"
+	"github.com/sondt99/gosint/internal/store"
+	"github.com/sondt99/gosint/tui"
+	"github.com/sondt99/gosint/web"
 )
 
 // version is overridden at build time with -ldflags "-X main.version=...".
@@ -60,7 +60,7 @@ COLLECTORS
   %s
 
 AUTH
-  gosint reads GITHUB_TOKEN, GH_TOKEN or GITOSINT_TOKEN, and falls back to
+  gosint reads GITHUB_TOKEN, GH_TOKEN or GOSINT_TOKEN, and falls back to
   "gh auth token". It also runs with no token at all, on a much smaller
   budget: 60 core calls per hour, 10 search calls per minute, and no GraphQL,
   which means no cross repository contribution history. Use --anonymous to

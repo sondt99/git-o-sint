@@ -19,7 +19,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sondt99/git-o-sint/internal/model"
+	"github.com/sondt99/gosint/internal/model"
 )
 
 // MaxRelationMoves caps the score changes one result lists. A ranking of a

@@ -6,8 +6,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/sondt99/git-o-sint/internal/dedupe"
-	"github.com/sondt99/git-o-sint/internal/model"
+	"github.com/sondt99/gosint/internal/dedupe"
+	"github.com/sondt99/gosint/internal/model"
 )
 
 // Emails aggregates every address attributable to the target and, when the

@@ -9,8 +9,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/sondt99/git-o-sint/internal/ghclient"
-	"github.com/sondt99/git-o-sint/internal/model"
+	"github.com/sondt99/gosint/internal/ghclient"
+	"github.com/sondt99/gosint/internal/model"
 )
 
 // Releases finds the tags and releases the target personally cut.

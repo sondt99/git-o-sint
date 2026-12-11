@@ -1,4 +1,4 @@
-# git-o-sint: Feasibility Analysis
+# gosint: Feasibility Analysis
 
 Scope: given one GitHub username, collect everything reachable without AI, and expose it through a TUI and a Web UI.
 

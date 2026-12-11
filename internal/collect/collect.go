@@ -10,8 +10,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/sondt99/git-o-sint/internal/ghclient"
-	"github.com/sondt99/git-o-sint/internal/model"
+	"github.com/sondt99/gosint/internal/ghclient"
+	"github.com/sondt99/gosint/internal/model"
 )
 
 // Options tunes how aggressive a scan is.
@@ -174,7 +174,7 @@ func NewTask(c *ghclient.Client, target string, opts Options) *Task {
 		report: model.Report{
 			Target:    target,
 			StartedAt: time.Now().UTC(),
-			Tool:      "git-o-sint",
+			Tool:      "gosint",
 		},
 	}
 }
@@ -234,7 +234,7 @@ func (t *Task) Restore(saved model.Report) {
 	target := t.report.Target
 	t.report = saved
 	t.report.Target = target
-	t.report.Tool = "git-o-sint"
+	t.report.Tool = "gosint"
 }
 
 // Say reports progress to whatever UI is attached.

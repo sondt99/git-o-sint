@@ -1,4 +1,4 @@
-module github.com/sondt99/git-o-sint
+module github.com/sondt99/gosint
 
 go 1.24.0
 

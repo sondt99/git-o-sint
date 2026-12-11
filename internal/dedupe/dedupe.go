@@ -13,7 +13,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/sondt99/git-o-sint/internal/model"
+	"github.com/sondt99/gosint/internal/model"
 )
 
 // CommitSet deduplicates commits by SHA and tracks fork reachability

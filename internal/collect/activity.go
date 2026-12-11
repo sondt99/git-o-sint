@@ -7,7 +7,7 @@ import (
 	"sort"
 	"time"
 
-	"github.com/sondt99/git-o-sint/internal/model"
+	"github.com/sondt99/gosint/internal/model"
 )
 
 // Activity reads the account's recent public events.

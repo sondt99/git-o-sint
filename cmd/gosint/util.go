@@ -5,7 +5,7 @@ import (
 	"flag"
 	"strconv"
 
-	"github.com/sondt99/git-o-sint/internal/model"
+	"github.com/sondt99/gosint/internal/model"
 )
 
 // parsePositional parses args allowing flags to appear after positional

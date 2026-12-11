@@ -1,4 +1,4 @@
-# git-o-sint
+# gosint
 
 Name a GitHub account and read what it has left in public: its repositories, the organizations it quietly works inside, the advisories that credit it, the addresses in its commits, and the people it actually builds with.
 
@@ -9,13 +9,13 @@ Three faces, one engine: a CLI, a terminal UI and a web UI all read the same typ
 ## Install
 
 ```bash
-go install github.com/sondt99/git-o-sint/cmd/gosint@latest
+go install github.com/sondt99/gosint/cmd/gosint@latest
 ```
 
 Or build from source:
 
 ```bash
-git clone https://github.com/sondt99/git-o-sint && cd git-o-sint
+git clone https://github.com/sondt99/gosint && cd gosint
 go build -o gosint ./cmd/gosint
 ```
 
@@ -35,7 +35,7 @@ gosint diff octocat                       # what changed since the previous scan
 gosint scan octocat --resume              # continue a scan that was cut short
 ```
 
-`gosint` reads `GITHUB_TOKEN`, `GH_TOKEN` or `GITOSINT_TOKEN`, and falls back to `gh auth token`. It also runs with no token at all, described below.
+`gosint` reads `GITHUB_TOKEN`, `GH_TOKEN` or `GOSINT_TOKEN`, and falls back to `gh auth token`. It also runs with no token at all, described below.
 
 ## What it collects
 

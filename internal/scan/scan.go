@@ -11,9 +11,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sondt99/git-o-sint/internal/collect"
-	"github.com/sondt99/git-o-sint/internal/ghclient"
-	"github.com/sondt99/git-o-sint/internal/model"
+	"github.com/sondt99/gosint/internal/collect"
+	"github.com/sondt99/gosint/internal/ghclient"
+	"github.com/sondt99/gosint/internal/model"
 )
 
 // runnerName is the collector name carried by warnings and progress that come

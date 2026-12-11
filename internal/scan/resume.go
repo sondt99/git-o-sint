@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sondt99/git-o-sint/internal/collect"
-	"github.com/sondt99/git-o-sint/internal/model"
+	"github.com/sondt99/gosint/internal/collect"
+	"github.com/sondt99/gosint/internal/model"
 )
 
 // This file is the resume half of the runner. A deep scan of a busy account

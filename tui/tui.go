@@ -14,11 +14,11 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
-	"github.com/sondt99/git-o-sint/internal/export"
-	"github.com/sondt99/git-o-sint/internal/ghclient"
-	"github.com/sondt99/git-o-sint/internal/model"
-	"github.com/sondt99/git-o-sint/internal/scan"
-	"github.com/sondt99/git-o-sint/internal/store"
+	"github.com/sondt99/gosint/internal/export"
+	"github.com/sondt99/gosint/internal/ghclient"
+	"github.com/sondt99/gosint/internal/model"
+	"github.com/sondt99/gosint/internal/scan"
+	"github.com/sondt99/gosint/internal/store"
 )
 
 // Config configures the terminal UI.
@@ -352,7 +352,7 @@ func (m *uiModel) View() string {
 
 func (m *uiModel) viewInput() string {
 	var b strings.Builder
-	b.WriteString("\n  " + sTitle.Render("git-o-sint") + sMuted.Render("  "+m.cfg.Version) + "\n\n")
+	b.WriteString("\n  " + sTitle.Render("gosint") + sMuted.Render("  "+m.cfg.Version) + "\n\n")
 	b.WriteString("  GitHub reconnaissance from a single username. No AI, only deterministic probes.\n\n")
 	b.WriteString("  username: " + m.input + "█\n\n")
 	b.WriteString(sMuted.Render("  enter to scan, esc to quit") + "\n")
@@ -389,7 +389,7 @@ func (m *uiModel) viewReport() string {
 	if p := m.report.Profile; p != nil && p.Name != "" {
 		title += "  " + p.Name
 	}
-	b.WriteString(" " + sTitle.Render("git-o-sint") + "  " + title + "\n")
+	b.WriteString(" " + sTitle.Render("gosint") + "  " + title + "\n")
 
 	tabs := make([]string, 0, len(panes))
 	for i, p := range panes {

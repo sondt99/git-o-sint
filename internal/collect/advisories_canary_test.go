@@ -6,7 +6,7 @@ import (
 	"regexp"
 	"testing"
 
-	"github.com/sondt99/git-o-sint/internal/ghclient"
+	"github.com/sondt99/gosint/internal/ghclient"
 )
 
 // ghsaPattern mirrors the id shape the advisory collector extracts from the

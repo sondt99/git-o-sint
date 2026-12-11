@@ -10,10 +10,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sondt99/git-o-sint/internal/dedupe"
-	"github.com/sondt99/git-o-sint/internal/ghclient"
-	"github.com/sondt99/git-o-sint/internal/limiter"
-	"github.com/sondt99/git-o-sint/internal/model"
+	"github.com/sondt99/gosint/internal/dedupe"
+	"github.com/sondt99/gosint/internal/ghclient"
+	"github.com/sondt99/gosint/internal/limiter"
+	"github.com/sondt99/gosint/internal/model"
 )
 
 // commitSearchQuery is the commit search this collector runs.

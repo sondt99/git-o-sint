@@ -10,9 +10,9 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/sondt99/git-o-sint/internal/diff"
-	"github.com/sondt99/git-o-sint/internal/model"
-	"github.com/sondt99/git-o-sint/internal/store"
+	"github.com/sondt99/gosint/internal/diff"
+	"github.com/sondt99/gosint/internal/model"
+	"github.com/sondt99/gosint/internal/store"
 )
 
 // everyRun is the limit that asks ListRuns for the whole history. ListRuns

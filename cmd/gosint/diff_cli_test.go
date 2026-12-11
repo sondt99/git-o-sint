@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sondt99/git-o-sint/internal/diff"
-	"github.com/sondt99/git-o-sint/internal/model"
-	"github.com/sondt99/git-o-sint/internal/store"
+	"github.com/sondt99/gosint/internal/diff"
+	"github.com/sondt99/gosint/internal/model"
+	"github.com/sondt99/gosint/internal/store"
 )
 
 // report is a small complete scan. repos sets what its inventory holds.
@@ -21,7 +21,7 @@ func report(target string, repos ...string) *model.Report {
 		Target:     target,
 		StartedAt:  time.Now().UTC(),
 		FinishedAt: time.Now().UTC(),
-		Tool:       "git-o-sint",
+		Tool:       "gosint",
 		Profile:    &model.Profile{Login: target, ID: 1001},
 	}
 	for _, name := range repos {

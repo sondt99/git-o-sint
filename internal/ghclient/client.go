@@ -21,7 +21,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sondt99/git-o-sint/internal/limiter"
+	"github.com/sondt99/gosint/internal/limiter"
 )
 
 // CacheEntry is one previously fetched response.
@@ -48,7 +48,7 @@ type Cache interface {
 const (
 	apiBase   = "https://api.github.com"
 	webBase   = "https://github.com"
-	userAgent = "git-o-sint"
+	userAgent = "gosint"
 	// defaultAccept is the media type every ordinary REST call asks for.
 	defaultAccept = "application/vnd.github+json"
 	// AcceptStar makes the starred list include when each star was given.
@@ -127,7 +127,9 @@ func (c *Client) Anonymous() bool { return c.Token == "" }
 // gh CLI. Running unauthenticated is 60 calls per hour and makes this tool
 // useless, so callers should treat an empty result as a hard error.
 func DiscoverToken() string {
-	for _, k := range []string{"GITHUB_TOKEN", "GH_TOKEN", "GITOSINT_TOKEN"} {
+	// GITOSINT_TOKEN is the name from before the project was renamed. It is
+	// still read so an existing setup keeps working.
+	for _, k := range []string{"GITHUB_TOKEN", "GH_TOKEN", "GOSINT_TOKEN", "GITOSINT_TOKEN"} {
 		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
 			return v
 		}

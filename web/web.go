@@ -19,12 +19,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/sondt99/git-o-sint/hosted"
-	"github.com/sondt99/git-o-sint/internal/export"
-	"github.com/sondt99/git-o-sint/internal/ghclient"
-	"github.com/sondt99/git-o-sint/internal/model"
-	"github.com/sondt99/git-o-sint/internal/scan"
-	"github.com/sondt99/git-o-sint/internal/store"
+	"github.com/sondt99/gosint/hosted"
+	"github.com/sondt99/gosint/internal/export"
+	"github.com/sondt99/gosint/internal/ghclient"
+	"github.com/sondt99/gosint/internal/model"
+	"github.com/sondt99/gosint/internal/scan"
+	"github.com/sondt99/gosint/internal/store"
 )
 
 //go:embed assets
@@ -93,9 +93,9 @@ func Serve(ctx context.Context, cfg Config) error {
 
 	url := "http://" + ln.Addr().String()
 	if cfg.Announce {
-		fmt.Printf("\n  git-o-sint web UI\n  %s\n\n", url)
+		fmt.Printf("\n  gosint web UI\n  %s\n\n", url)
 	} else {
-		fmt.Printf("git-o-sint listening on %s\n", url)
+		fmt.Printf("gosint listening on %s\n", url)
 	}
 
 	errCh := make(chan error, 1)
@@ -121,7 +121,7 @@ func localOnly(next http.Handler) http.Handler {
 		host, _, err := net.SplitHostPort(r.RemoteAddr)
 		if err == nil {
 			if ip := net.ParseIP(host); ip != nil && !ip.IsLoopback() {
-				http.Error(w, "git-o-sint only serves loopback clients", http.StatusForbidden)
+				http.Error(w, "gosint only serves loopback clients", http.StatusForbidden)
 				return
 			}
 		}

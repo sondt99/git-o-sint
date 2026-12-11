@@ -4,7 +4,7 @@ package handler
 import (
 	"net/http"
 
-	"github.com/sondt99/git-o-sint/hosted"
+	"github.com/sondt99/gosint/hosted"
 )
 
 // Handler renders a posted report as Markdown or CSV.

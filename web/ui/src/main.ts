@@ -71,7 +71,7 @@ function modeLine(): string {
  * of its own.
  */
 function topBar(onReport: boolean): string {
-  const mark = `<span class="font-semibold tracking-tight">git-o-sint</span>`;
+  const mark = `<span class="font-semibold tracking-tight">gosint</span>`;
   if (!onReport) {
     return `<div class="flex min-h-9 items-center justify-between gap-4 text-sm">
       ${mark}<span class="text-ink-soft">${modeLine()}</span>
@@ -88,7 +88,7 @@ function topBar(onReport: boolean): string {
 
 function mountCover(): void {
   window.clearInterval(ticker);
-  document.title = "git-o-sint";
+  document.title = "gosint";
   const saved = loadToken();
 
   const tokenBlock = asksForToken()
@@ -103,7 +103,7 @@ function mountCover(): void {
         <p class="text-sm leading-relaxed text-ink-soft">
           Without one the scan still runs, on what GitHub allows anyone: 60 requests an hour and no
           contribution history. <a class="link" target="_blank" rel="noreferrer noopener"
-          href="https://github.com/settings/tokens/new?description=git-o-sint">Create a token with no scopes ticked</a>
+          href="https://github.com/settings/tokens/new?description=gosint">Create a token with no scopes ticked</a>
           to lift that. It travels with each request and is never stored on the server.
         </p>
       </div>`
@@ -256,7 +256,7 @@ function navItems(report: Report): string {
 
 function mountDossier(report: Report): void {
   window.clearInterval(ticker);
-  document.title = `${report.target} | git-o-sint`;
+  document.title = `${report.target} | gosint`;
   const gapCount = report.warnings?.length ?? 0;
   const took = duration(report.started_at, report.finished_at);
   const name = report.profile?.name;

@@ -35,12 +35,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sondt99/git-o-sint/internal/collect"
-	"github.com/sondt99/git-o-sint/internal/export"
-	"github.com/sondt99/git-o-sint/internal/ghclient"
-	"github.com/sondt99/git-o-sint/internal/limiter"
-	"github.com/sondt99/git-o-sint/internal/model"
-	"github.com/sondt99/git-o-sint/internal/scan"
+	"github.com/sondt99/gosint/internal/collect"
+	"github.com/sondt99/gosint/internal/export"
+	"github.com/sondt99/gosint/internal/ghclient"
+	"github.com/sondt99/gosint/internal/limiter"
+	"github.com/sondt99/gosint/internal/model"
+	"github.com/sondt99/gosint/internal/scan"
 )
 
 // PlatformLimit is the wall clock the platform allows one invocation.
