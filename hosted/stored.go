@@ -59,6 +59,9 @@ const (
 	storedTimeout = 20 * time.Second
 	// publishedShown is how many published accounts the cover lists.
 	publishedShown = 50
+	// scansShown is how many of an account's kept scans are listed. The
+	// store keeps ten of each, so this never cuts anything off.
+	scansShown = 20
 )
 
 // scanStore is what this package needs of the shared database, and nothing
@@ -71,6 +74,7 @@ type scanStore interface {
 	SetPublished(ctx context.Context, login string, published bool) error
 	Latest(ctx context.Context, login string) (pgstore.ScanInfo, *model.Report, error)
 	One(ctx context.Context, login string, id int64) (pgstore.ScanInfo, *model.Report, error)
+	ListScans(ctx context.Context, login string, limit int) ([]pgstore.ScanInfo, error)
 	ListProfiles(ctx context.Context, limit int, publishedOnly bool) ([]pgstore.Profile, error)
 	Delete(ctx context.Context, login string) error
 }
@@ -321,6 +325,10 @@ func storedRead(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, "login must be a valid GitHub username")
 		return
 	}
+	if r.URL.Query().Has("scans") {
+		storedScans(w, r, login)
+		return
+	}
 	var id int64
 	if raw := strings.TrimSpace(r.URL.Query().Get("id")); raw != "" {
 		n, err := strconv.ParseInt(raw, 10, 64)
@@ -394,6 +402,45 @@ func notStored(w http.ResponseWriter, login string) {
 		"error": login + " has not been scanned here. This address serves scans this deployment kept, " +
 			"and there is none for that account: it is not a report of an account with nothing to find.",
 	})
+}
+
+// StoredScans is the list of scans kept for one account, newest first, with
+// no report in any of them.
+type StoredScans struct {
+	Mode  string             `json:"mode"`
+	Login string             `json:"login"`
+	Scans []pgstore.ScanInfo `json:"scans"`
+}
+
+// storedScans answers which scans of an account are kept.
+//
+// Without it a reader can open the newest scan and a scan whose number they
+// already know, and has no way to learn that number: the older scans are
+// there and unreachable, which is worse than not keeping them, because the
+// page would show one photograph and give no sign that others exist.
+func storedScans(w http.ResponseWriter, r *http.Request, login string) {
+	s, err := storeFor(r.Context())
+	if err != nil {
+		if storingOff(err) {
+			// An empty list, not a failure: a deployment that keeps nothing
+			// has no scans of this account, which is a true answer.
+			writeJSON(w, StoredScans{Mode: "stored", Login: login, Scans: []pgstore.ScanInfo{}})
+			return
+		}
+		fail(w, http.StatusServiceUnavailable, "the store for kept scans could not be reached: "+pgstore.Safe(err))
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), storedTimeout)
+	defer cancel()
+	scans, err := s.ListScans(ctx, login, scansShown)
+	if err != nil {
+		fail(w, http.StatusServiceUnavailable, "the kept scans of that account could not be listed: "+pgstore.Safe(err))
+		return
+	}
+	if scans == nil {
+		scans = []pgstore.ScanInfo{}
+	}
+	writeJSON(w, StoredScans{Mode: "stored", Login: login, Scans: scans})
 }
 
 func storedProfiles(w http.ResponseWriter, r *http.Request) {

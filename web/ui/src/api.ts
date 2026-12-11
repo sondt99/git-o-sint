@@ -1,13 +1,4 @@
-import type {
-  Changes,
-  Meta,
-  PublishedProfile,
-  QuotaBucket,
-  RepoHistory,
-  Report,
-  RunInfo,
-  StoredScan,
-} from "./types";
+import type { Changes, Meta, PublishedProfile, QuotaBucket, RepoHistory, Report, RunInfo, StoredScan, StoredScanInfo, StoredScanList } from "./types";
 
 export interface ScanProgress {
   collector: string;
@@ -309,6 +300,25 @@ export class StoredMissing extends Error {
   constructor(readonly login: string) {
     super(`nothing is stored for ${login}`);
     this.name = "StoredMissing";
+  }
+}
+
+/**
+ * Lists the scans this deployment kept of one account, newest first and
+ * without their reports.
+ *
+ * A failure here is an empty list and not an error: the page it decorates
+ * has already loaded, and a reader who gets the scan they asked for should
+ * not be shown a failure about the list of the others.
+ */
+export async function fetchStoredScans(login: string): Promise<StoredScanInfo[]> {
+  try {
+    const res = await fetch(`/api/stored?login=${encodeURIComponent(login)}&scans=1`);
+    if (!res.ok) return [];
+    const body = (await res.json()) as Partial<StoredScanList>;
+    return Array.isArray(body?.scans) ? body.scans : [];
+  } catch {
+    return [];
   }
 }
 

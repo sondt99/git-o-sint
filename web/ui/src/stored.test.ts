@@ -1,8 +1,8 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { StoredMissing, fetchPublished, fetchStored } from "./api";
-import { missingNote, profileHref, publishedList, setRobots, storedAddress, storedNote } from "./stored";
-import type { PublishedProfile, Report, StoredScan } from "./types";
+import { earlierScans, missingNote, profileHref, publishedList, setRobots, storedAddress, storedNote } from "./stored";
+import type { PublishedProfile, Report, StoredScan, StoredScanInfo } from "./types";
 
 const HOSTILE = '"><img src=x onerror=alert(1)><script>alert(1)</script>';
 
@@ -249,5 +249,85 @@ describe("asking the server for a stored scan", () => {
 
     vi.stubGlobal("fetch", () => Promise.reject(new Error("network down")));
     expect(await fetchPublished()).toEqual([]);
+  });
+});
+
+describe("the scans kept of one account", () => {
+  const info = (over: Partial<StoredScanInfo> = {}): StoredScanInfo => ({
+    id: 1,
+    login: "octocat",
+    finished_at: "2026-12-11T07:21:49Z",
+    created_at: "2026-12-11T09:12:25Z",
+    ...over,
+  });
+
+  it("says nothing when only one scan is kept, because one is not a history", () => {
+    expect(earlierScans("octocat", 1, [info()])).toBe("");
+    expect(earlierScans("octocat", 0, [])).toBe("");
+  });
+
+  it("lists every scan kept, with the one being read marked rather than left out", () => {
+    const html = earlierScans("octocat", 9, [
+      info({ id: 9, finished_at: "2026-12-11T07:21:49Z" }),
+      info({ id: 4, finished_at: "2026-12-09T07:21:49Z" }),
+    ]);
+    // The one shown is in the list and is not a link to itself.
+    expect(html).toContain('aria-current="page"');
+    expect(html).toContain("the one shown");
+    expect(html).not.toContain('href="/octocat/9"');
+    // The other is reachable, which is the whole point.
+    expect(html).toContain('href="/octocat/4"');
+    expect(html).toContain("2 scans are kept here");
+  });
+
+  it("says what each scan is worth, so two of them can be told apart", () => {
+    const html = earlierScans("octocat", 9, [
+      info({ id: 9, gaps: 6, anonymous: false }),
+      info({ id: 4, gaps: 0, anonymous: true }),
+    ]);
+    expect(html).toContain("6 gaps");
+    expect(html).toContain("no token");
+    // A scan with no gaps says nothing rather than "0 gaps".
+    expect(html).not.toContain("0 gaps");
+  });
+
+  it("renders no row it cannot address, and escapes what it does", () => {
+    const html = earlierScans("octocat", 9, [
+      info({ id: 9 }),
+      info({ id: 0 }),
+      info({ id: -3 }),
+      info({ id: Number.NaN }),
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      ...([null, undefined] as any[]),
+      info({ id: 4 }),
+    ]);
+    expect(html).toContain('href="/octocat/4"');
+    expect(html).not.toContain("/octocat/0");
+    expect(html).not.toContain("/octocat/-3");
+    expect(html).not.toContain("NaN");
+  });
+
+  it("refuses a login that cannot be one, as every other address here does", () => {
+    const html = earlierScans("not a login", 9, [info({ id: 9 }), info({ id: 4 })]);
+    expect(html).not.toContain("href=");
+    expect(html).not.toContain("not a login");
+  });
+
+  it("never renders a date or a name as markup", () => {
+    const html = earlierScans("octocat", 9, [
+      info({ id: 9, finished_at: `<img src=x onerror="alert(1)">` }),
+      info({ id: 4 }),
+    ]);
+    expect(html).not.toContain("<img");
+    expect(html).not.toContain("onerror");
+  });
+
+  it("falls back to when the scan was stored if it does not say when it finished", () => {
+    const html = earlierScans("octocat", 9, [
+      info({ id: 9, finished_at: "", created_at: "2026-12-11T09:12:25Z" }),
+      info({ id: 4, finished_at: "", created_at: "" }),
+    ]);
+    expect(html).toContain("at an unrecorded time");
+    expect(html).toMatch(/11 Dec 2026/);
   });
 });

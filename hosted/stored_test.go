@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	neturl "net/url"
 	"strings"
 	"testing"
 	"time"
@@ -36,6 +37,7 @@ type fakeDB struct {
 	info     pgstore.ScanInfo
 	report   *model.Report
 	profiles []pgstore.Profile
+	scans    []pgstore.ScanInfo
 }
 
 func newFakeDB() *fakeDB {
@@ -85,6 +87,22 @@ func (f *fakeDB) ListProfiles(_ context.Context, _ int, publishedOnly bool) ([]p
 			continue
 		}
 		out = append(out, p)
+	}
+	return out, nil
+}
+
+func (f *fakeDB) ListScans(_ context.Context, login string, limit int) ([]pgstore.ScanInfo, error) {
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	out := make([]pgstore.ScanInfo, 0, len(f.scans))
+	for _, in := range f.scans {
+		if strings.EqualFold(in.Login, login) {
+			out = append(out, in)
+		}
+	}
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
 	}
 	return out, nil
 }
@@ -686,6 +704,111 @@ func TestADeploymentWithNoDatabaseIsSilentWhicheverWayTheGateIsSet(t *testing.T)
 		keepScan(context.Background(), report)
 		if len(report.Warnings) != 0 {
 			t.Errorf("GOSINT_HOSTED_WRITE=%q: a deployment with no database said %v", hostedWrite, report.Warnings)
+		}
+	}
+}
+
+/* ------------------------------------------- which scans are kept here --- */
+
+// TestListingTheScansKeptForAnAccount: a reader can open the newest scan and
+// one whose number they already know. Without this they have no way to learn
+// that number, so the older scans are there and unreachable, and the page
+// shows one photograph with no sign that others exist.
+func TestListingTheScansKeptForAnAccount(t *testing.T) {
+	quiet(t)
+	f := newFakeDB()
+	now := time.Now().UTC()
+	f.scans = []pgstore.ScanInfo{
+		{ID: 9, Login: "octocat", CreatedAt: now, FinishedAt: now},
+		{ID: 4, Login: "octocat", CreatedAt: now.Add(-48 * time.Hour)},
+		{ID: 2, Login: "someone-else", CreatedAt: now},
+	}
+	useStore(t, f, nil)
+
+	rec := askStored(http.MethodGet, "/api/stored?login=octocat&scans=1")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+	}
+	var out StoredScans
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("the answer is not the list: %s", rec.Body.String())
+	}
+	if out.Login != "octocat" || len(out.Scans) != 2 {
+		t.Fatalf("list = %+v, want the two scans of this account", out)
+	}
+	if out.Scans[0].ID != 9 || out.Scans[1].ID != 4 {
+		t.Errorf("ids = %d, %d, want the newest first", out.Scans[0].ID, out.Scans[1].ID)
+	}
+	// A listing must never carry a report: that is the whole reason the
+	// counts are kept in their own columns.
+	if strings.Contains(rec.Body.String(), `"repositories"`) || len(rec.Body.Bytes()) > 4096 {
+		t.Errorf("the listing carries a report: %d bytes", len(rec.Body.Bytes()))
+	}
+	// A crawler must not index it, as with every other answer here.
+	if rec.Header().Get("X-Robots-Tag") != "noindex" {
+		t.Errorf("the listing may be indexed")
+	}
+}
+
+// TestListingScansOfAnAccountWithNoneKept: an empty list is a true answer
+// and must not read as a failure, whether the account has no scans or the
+// deployment keeps nothing at all.
+func TestListingScansOfAnAccountWithNoneKept(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T)
+	}{
+		{"an account with nothing kept", func(t *testing.T) { useStore(t, newFakeDB(), nil) }},
+		{"a deployment that keeps nothing", func(t *testing.T) { useStore(t, nil, pgstore.ErrNotConfigured) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			quiet(t)
+			tc.setup(t)
+			rec := askStored(http.MethodGet, "/api/stored?login=octocat&scans=1")
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+			}
+			var out StoredScans
+			if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+				t.Fatalf("not the list: %s", rec.Body.String())
+			}
+			if out.Scans == nil {
+				t.Errorf("the list is null rather than empty, which a reader cannot loop over")
+			}
+			if len(out.Scans) != 0 {
+				t.Errorf("scans = %+v, want none", out.Scans)
+			}
+		})
+	}
+}
+
+// TestListingScansWhenTheDatabaseIsDown: down is not the same as empty, and
+// the difference must reach the reader without naming the database.
+func TestListingScansWhenTheDatabaseIsDown(t *testing.T) {
+	quiet(t)
+	f := newFakeDB()
+	f.listErr = errors.New("dial tcp: " + secretHost + ":5432: connect: connection refused")
+	useStore(t, f, nil)
+	rec := askStored(http.MethodGet, "/api/stored?login=octocat&scans=1")
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status %d, want 503: %s", rec.Code, rec.Body.String())
+	}
+	for _, part := range []string{secret, secretHost, "hunter2", "neon.tech"} {
+		if strings.Contains(rec.Body.String(), part) {
+			t.Errorf("the answer carries %q: %s", part, rec.Body.String())
+		}
+	}
+}
+
+// TestListingScansRefusesANameThatCannotBeOne: the same check the rest of
+// the route makes, so a listing is not a way around it.
+func TestListingScansRefusesANameThatCannotBeOne(t *testing.T) {
+	quiet(t)
+	useStore(t, newFakeDB(), nil)
+	for _, bad := range []string{"not a login", "a--b", "-x", "x/y", "'; DROP TABLE scans; --"} {
+		rec := askStored(http.MethodGet, "/api/stored?login="+neturl.QueryEscape(bad)+"&scans=1")
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("login %q gave status %d, want 400", bad, rec.Code)
 		}
 	}
 }

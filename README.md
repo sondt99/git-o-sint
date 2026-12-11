@@ -237,6 +237,8 @@ The connection string is a credential and belongs only in the environment: on th
 
 A scan that could not be stored is still a scan. It comes back to the visitor with a note saying the copy was not kept, and nothing about the report itself changes. A deployment with no database behaves exactly as one that was never given storage.
 
+Reading what is kept: `/{login}` is the newest scan, `/{login}/{id}` a particular one, `GET /api/stored?login=<login>&scans=1` lists which scans of an account are kept, and `GET /api/stored` lists the published accounts. Ten scans of an account are kept and the page links between them, so two of them side by side are how a deployment shows change over time.
+
 `gosint publish <user>` pushes the newest scan held on your machine to that database and marks its page as published; `gosint publish --remove <user>` deletes the account and every scan of it. It reads `GOSINT_DATABASE_URL` from the environment and says so plainly when none is set. This is the only way in by default. A hosted scan runs a collector at a time and the page holds the report between steps, so a deployment cannot tell a report its collectors produced from one a visitor wrote, and `/{login}` is an address that reads as what this tool found. `GOSINT_HOSTED_WRITE=1` opens that path for a deployment whose owner accepts it.
 
 Removal, in words, for the page itself: an account that wants its page taken down asks the operator of that deployment, who runs `gosint publish --remove <user>` or sends the `DELETE` above. Both really delete the rows rather than hiding them.

@@ -11,7 +11,7 @@
 
 import { escapeHtml, num, when } from "./format";
 import { isUsername } from "./scan";
-import type { PublishedProfile, StoredScan } from "./types";
+import type { PublishedProfile, StoredScan, StoredScanInfo } from "./types";
 
 /** The address of a stored scan, as the path spells it. */
 export interface StoredAddress {
@@ -136,6 +136,52 @@ export function publishedList(profiles: readonly PublishedProfile[]): string {
     <p class="mt-1 text-sm leading-relaxed text-ink-soft">
       ${num(profiles.length)} ${profiles.length === 1 ? "account has" : "accounts have"} a scan kept here and
       published at an address of its own. Each one is a scan as it stood on its date, not the account as it is now.
+    </p>
+    <ul class="mt-2 border-t border-rule-soft">${rows}</ul>`;
+}
+
+/**
+ * The other scans of this account that are kept here.
+ *
+ * Without it a reader sees one photograph and has no sign that others exist:
+ * the store keeps several and they are addressable, but only by a number
+ * nothing on the page would tell them. The one being read is in the list and
+ * marked, rather than left out, so the list is the whole of what is kept and
+ * not a list of the others.
+ */
+export function earlierScans(login: string, current: number, scans: readonly StoredScanInfo[]): string {
+  const rows = (scans ?? [])
+    .filter((s) => s && Number.isFinite(s.id) && s.id > 0)
+    .map((s) => {
+      const date = when(s.finished_at || s.created_at) || "at an unrecorded time";
+      const here = s.id === current;
+      const gaps = typeof s.gaps === "number" && s.gaps > 0 ? `${num(s.gaps)} gap${s.gaps === 1 ? "" : "s"}` : "";
+      const marks = [gaps, s.anonymous ? "no token" : ""].filter(Boolean).join(", ");
+      const detail = marks ? `<span class="shrink-0 text-ink-soft">${escapeHtml(marks)}</span>` : "";
+      if (here) {
+        return `<li class="border-b border-rule-soft">
+          <span class="stored-run" aria-current="page">
+            <span class="min-w-0 truncate font-medium">${escapeHtml(date)}<span class="text-ink-soft">, the one shown</span></span>
+            ${detail}
+          </span>
+        </li>`;
+      }
+      const href = profileHref(login);
+      if (!href) return "";
+      return `<li class="border-b border-rule-soft">
+        <a class="stored-run" href="${escapeHtml(href)}/${s.id}">
+          <span class="min-w-0 truncate">${escapeHtml(date)}</span>
+          ${detail}
+        </a>
+      </li>`;
+    })
+    .join("");
+  // One scan is not a history, and a row saying so adds nothing.
+  if (!rows || scans.length < 2) return "";
+  return `<h2 id="earlier-title" class="text-sm font-medium">Scans kept of this account</h2>
+    <p class="mt-1 text-sm leading-relaxed text-ink-soft">
+      ${num(scans.length)} scans are kept here, newest first. Each is the account as it stood on its own
+      date, so reading two of them is how this deployment shows change over time.
     </p>
     <ul class="mt-2 border-t border-rule-soft">${rows}</ul>`;
 }

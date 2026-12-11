@@ -562,6 +562,34 @@ export interface StoredScan {
   report: Report;
 }
 
+/**
+ * One scan this deployment kept, without its report, as
+ * /api/stored?login=X&scans=1 lists them. The counts come from their own
+ * columns, which is why a listing never has to carry a report.
+ */
+export interface StoredScanInfo {
+  id: number;
+  login: string;
+  kind?: string;
+  started_at?: string;
+  finished_at?: string;
+  created_at?: string;
+  anonymous?: boolean;
+  collectors?: string[];
+  gaps?: number;
+  report_bytes?: number;
+  published?: boolean;
+  display_name?: string;
+  summary?: Record<string, unknown>;
+}
+
+/** The answer to a listing of one account's kept scans. */
+export interface StoredScanList {
+  mode: "stored";
+  login: string;
+  scans: StoredScanInfo[];
+}
+
 export type Mode = "local" | "hosted";
 
 export interface Meta {

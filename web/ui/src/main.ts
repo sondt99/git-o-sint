@@ -14,6 +14,7 @@ import {
   fetchRun,
   fetchRuns,
   fetchStored,
+  fetchStoredScans,
   loadToken,
   scanHosted,
   scanLocal,
@@ -25,7 +26,7 @@ import { clock, duration, escapeHtml, num, when } from "./format";
 import { renderMarkdown } from "./markdown";
 import { wireCharts } from "./charts";
 import { cleanRepoName, isRepoName, isUsername, scanInSteps } from "./scan";
-import { missingNote, publishedList, setRobots, storedAddress, storedNote } from "./stored";
+import { earlierScans, missingNote, publishedList, setRobots, storedAddress, storedNote } from "./stored";
 import { SECTIONS, gapCount, kindOf, renderRepoHistory, renderSection, sectionByKey } from "./views";
 import type { Layout } from "./views";
 import type { Changes, Meta, QuotaBucket, RepoHistory, Report, StoredScan } from "./types";
@@ -541,6 +542,7 @@ function mountDossier(report: Report): void {
             }.
           </p>
           ${state.stored ? storedNote(state.stored) : ""}
+          ${state.stored ? `<section id="earlier" class="mt-6 max-w-[36rem]" aria-labelledby="earlier-title" hidden></section>` : ""}
         </div>
         <div class="grid w-full grid-cols-2 gap-2 sm:flex sm:w-auto">
           <button id="dl-report" type="button" class="btn">Download report</button>
@@ -960,6 +962,9 @@ async function openStoredPage(login: string, id: number): Promise<void> {
     state.target = scan.report.target || login;
     state.section = "summary";
     mountDossier(scan.report);
+    // After the page is up: the list decorates a page that already works,
+    // so it must never hold it back or break it.
+    void showEarlierScans(login, scan.id);
   } catch (error) {
     state.stored = null;
     if (error instanceof StoredMissing) {
@@ -971,6 +976,21 @@ async function openStoredPage(login: string, id: number): Promise<void> {
     }
     mountCover();
   }
+}
+
+/**
+ * Lists the other scans of this account kept here, under the report.
+ *
+ * Without it a reader sees one photograph with no sign that others exist:
+ * they are addressable, but only by a number nothing would tell them.
+ */
+async function showEarlierScans(login: string, current: number): Promise<void> {
+  const scans = await fetchStoredScans(login);
+  const box = byId("earlier");
+  // The reader may have left for the cover while this was on its way.
+  if (!box || !state.stored) return;
+  box.innerHTML = earlierScans(login, current, scans);
+  box.hidden = box.innerHTML === "";
 }
 
 async function boot(): Promise<void> {
