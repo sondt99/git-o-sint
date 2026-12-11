@@ -142,6 +142,7 @@ type commonFlags struct {
 	fresh  bool
 
 	noRelations      bool
+	noExternal       bool
 	contributorRepos int
 	stargazerRepos   int
 	stargazerPages   int
@@ -172,6 +173,7 @@ func newCommonFlags(name string) *commonFlags {
 	c.fs.BoolVar(&c.resume, "resume", false, "continue the last scan of this account if it was cut short, instead of starting over")
 	c.fs.BoolVar(&c.fresh, "fresh", false, "discard any saved partial scan of this account before starting")
 	c.fs.BoolVar(&c.noRelations, "no-relations", false, "skip the relationship ranking collector")
+	c.fs.BoolVar(&c.noExternal, "no-external", false, "ask GitHub only: no package registry, Keybase, Wayback Machine or other outside service is told which account is being looked up")
 	c.fs.IntVar(&c.contributorRepos, "contributor-repos", 25, "repositories to read contributor lists from (the co-coding signal)")
 	c.fs.IntVar(&c.stargazerRepos, "stargazer-repos", 10, "owned repositories to read stargazers from (0 disables the star signal)")
 	c.fs.IntVar(&c.stargazerPages, "stargazer-pages", 3, "pages of 100 stargazers per repository")
@@ -194,6 +196,7 @@ func (c *commonFlags) scanOptions() scan.Options {
 	opt.Pivot = !c.noPivot
 	opt.Deep = c.deep
 	opt.Relations = !c.noRelations
+	opt.External = !c.noExternal
 	opt.ContributorRepos = c.contributorRepos
 	opt.StargazerRepos = c.stargazerRepos
 	opt.StargazerPages = c.stargazerPages
