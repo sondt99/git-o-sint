@@ -1,0 +1,115 @@
+name: Release
+
+# Builds the binaries for a version and, when a version tag is pushed,
+# publishes them as a release.
+#
+#   git tag v0.1.0 && git push origin v0.1.0     publishes a release
+#   Run workflow, from the Actions tab           builds and keeps the files
+#                                                with the run, and publishes
+#                                                nothing
+#
+# The second form is there so the build can be checked before a tag exists.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+# Nothing here may write to the repository except the one job that publishes.
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { goos: linux, goarch: amd64 }
+          - { goos: linux, goarch: arm64 }
+          - { goos: darwin, goarch: amd64 }
+          - { goos: darwin, goarch: arm64 }
+          - { goos: windows, goarch: amd64 }
+          - { goos: windows, goarch: arm64 }
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: true
+
+      # A release is built from code that passes its own tests.
+      - name: Test
+        if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
+        run: go test ./...
+
+      - name: Version
+        id: version
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            echo "value=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "value=0.0.0-dev+$(git rev-parse --short=12 HEAD)" >> "$GITHUB_OUTPUT"
+          fi
+
+      # No cgo: the SQLite driver is pure Go, so one machine builds every
+      # target and the binaries need nothing installed beside them.
+      - name: Build
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: "0"
+          VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          name="gosint_${VERSION}_${GOOS}_${GOARCH}"
+          bin="gosint"
+          [ "${GOOS}" = "windows" ] && bin="gosint.exe"
+          mkdir -p "dist/${name}"
+          go build -trimpath -ldflags "-s -w -X main.linkedVersion=${VERSION}" -o "dist/${name}/${bin}" ./cmd/gosint
+          cp README.md "dist/${name}/"
+          cd dist
+          if [ "${GOOS}" = "windows" ]; then
+            zip -qr "${name}.zip" "${name}"
+          else
+            tar -czf "${name}.tar.gz" "${name}"
+          fi
+          rm -rf "${name}"
+          ls -l
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gosint-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    # Only a pushed tag publishes. A run started by hand stops after build.
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum gosint_* > checksums.txt
+          cat checksums.txt
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes \
+            --verify-tag
