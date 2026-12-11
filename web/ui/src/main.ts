@@ -728,12 +728,14 @@ async function scanInSteps(target: string, token: string): Promise<Report> {
   cancelScan = () => abort.abort();
 
   let report: Report | null = null;
+  let limits: QuotaBucket[] | undefined;
   for (step = 0; step < names.length; step++) {
     const name = names[step] as string;
     const began = Date.now();
     try {
-      const result = await stepHosted(target, name, token, report, abort.signal);
+      const result = await stepHosted(target, name, token, report, limits, abort.signal);
       report = result.report;
+      limits = result.limits ?? limits;
       logProgress({
         collector: name,
         message: `${found(name, report, anonymous)}, ${((Date.now() - began) / 1000).toFixed(1)} s`,

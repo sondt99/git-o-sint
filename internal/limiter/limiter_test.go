@@ -926,3 +926,80 @@ func TestSleepThatReturnsAtOnceIsAskedOnlyOnce(t *testing.T) {
 		t.Fatalf("Acquire = %v after asking Sleep %d times, want nil after one", err, asked)
 	}
 }
+
+// ---- adopting an earlier view ----------------------------------------------
+
+// A hosted scan is many processes, and each starts believing every bucket is
+// full. Adopt is how the next one learns what the last one knew.
+func TestAdoptTakesOverALowerAllowance(t *testing.T) {
+	l := New()
+	l.SetAnonymous()
+	w := refuseToWait(l)
+	// The previous step used eight of the ten searches a minute.
+	l.Adopt([]Snapshot{{Bucket: Search, Limit: 10, Remaining: 2, ResetAt: time.Now().Add(40 * time.Second)}})
+
+	if got := view(t, l, Search).Remaining; got != 2 {
+		t.Fatalf("search remaining = %d, want the 2 that were handed over", got)
+	}
+	// The bucket was just used by the step before, so the first call here
+	// is paced like any other and does not go out at once.
+	if err := l.Acquire(context.Background(), Search); !errors.Is(err, errWouldWait) {
+		t.Fatalf("Acquire = %v, want the first call paced", err)
+	}
+	if got, gap := onlyWait(t, w), l.buckets[Search].minGap; got > gap || got < gap-slack {
+		t.Errorf("asked to wait %s, want about the %s pacing gap", got, gap)
+	}
+}
+
+func TestAdoptedEmptyBucketWaitsForItsReset(t *testing.T) {
+	l := New()
+	l.SetAnonymous()
+	w := refuseToWait(l)
+	l.Adopt([]Snapshot{{Bucket: Search, Limit: 10, Remaining: 0, ResetAt: time.Now().Add(30 * time.Second)}})
+
+	if err := l.Acquire(context.Background(), Search); !errors.Is(err, errWouldWait) {
+		t.Fatalf("Acquire = %v, want it to wait for the reset", err)
+	}
+	assertJustUnder(t, onlyWait(t, w), 30*time.Second)
+}
+
+// The view comes back from a client. It may only ever make the limiter more
+// careful, and only to a state that could be true.
+func TestAdoptNeverGrantsAnything(t *testing.T) {
+	soon := func() time.Time { return time.Now().Add(30 * time.Second) }
+	cases := map[string]Snapshot{
+		"more than is there":           {Bucket: Search, Remaining: 10_000, ResetAt: soon()},
+		"more than the limit, exactly": {Bucket: Search, Remaining: 11, ResetAt: soon()},
+		"a negative allowance":         {Bucket: Search, Remaining: -5, ResetAt: soon()},
+		"a reset in the past":          {Bucket: Search, Remaining: 0, ResetAt: time.Now().Add(-time.Minute)},
+		"a reset with no time":         {Bucket: Search, Remaining: 0},
+		"a reset beyond the window":    {Bucket: Search, Remaining: 0, ResetAt: time.Now().Add(24 * time.Hour)},
+		"a bucket that does not exist": {Bucket: "made-up", Remaining: 0, ResetAt: soon()},
+	}
+	for name, snap := range cases {
+		t.Run(name, func(t *testing.T) {
+			l := New()
+			l.SetAnonymous()
+			refuseToWait(l)
+			before := view(t, l, Search)
+			l.Adopt([]Snapshot{snap})
+			if after := view(t, l, Search); after.Remaining != before.Remaining || !after.ResetAt.Equal(before.ResetAt) {
+				t.Errorf("the view changed from %+v to %+v", before, after)
+			}
+			// And the bucket still works: nothing was closed for an hour.
+			mustAcquire(t, l, Search)
+		})
+	}
+	// An allowance this process has already spent further is not raised.
+	l := New()
+	l.SetAnonymous()
+	elapseWaits(l)
+	for i := 0; i < 9; i++ {
+		mustAcquire(t, l, Search)
+	}
+	l.Adopt([]Snapshot{{Bucket: Search, Remaining: 5, ResetAt: soon()}})
+	if got := view(t, l, Search).Remaining; got != 1 {
+		t.Errorf("remaining = %d after adopting a larger figure, want it left at 1", got)
+	}
+	l.Adopt(nil) // nothing to adopt is not an error
+}

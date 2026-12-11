@@ -286,6 +286,42 @@ type Snapshot struct {
 	ResetAt   time.Time `json:"reset_at"`
 }
 
+// Adopt takes over what an earlier process learned about the buckets.
+//
+// A hosted scan runs one collector per invocation, and each invocation
+// starts with a limiter that believes every bucket is full. One scan with no
+// token makes about ten searches against an allowance of ten a minute, spread
+// over five invocations that each thought they had all ten: the pacing that
+// keeps a single process inside the allowance did nothing, and the scan found
+// the limit by running into it. The page carries the view from one step to
+// the next, and this is where the next step takes it up.
+//
+// The view comes back from the client, so it is not trusted to grant
+// anything. It can only lower an allowance, to a state that is possible: a
+// remaining count within the limit, a reset that is ahead and no further
+// than one window. Whoever sends a false one slows their own scan and
+// nobody else's. A bucket it lowers is also treated as just used, so the
+// first call of the step is paced like any other.
+func (l *Limiter) Adopt(view []Snapshot) {
+	now := l.now()
+	for _, s := range view {
+		b, ok := l.buckets[s.Bucket]
+		if !ok {
+			continue
+		}
+		b.mu.Lock()
+		b.refillLocked(now)
+		plausible := s.Remaining >= 0 && s.Remaining < b.remaining &&
+			s.ResetAt.After(now) && !s.ResetAt.After(now.Add(b.window))
+		if plausible {
+			b.remaining = s.Remaining
+			b.resetAt = s.ResetAt
+			b.lastAt = now
+		}
+		b.mu.Unlock()
+	}
+}
+
 // Snapshot returns the current view of every bucket.
 func (l *Limiter) Snapshot() []Snapshot {
 	order := []Bucket{Core, GraphQL, Search, CodeSearch, HTML}

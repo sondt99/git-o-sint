@@ -187,6 +187,8 @@ export interface StepResult {
   next: string;
   took_ms: number;
   report: Report;
+  /** What the step learned about the rate limits, to hand to the next one. */
+  limits?: QuotaBucket[];
 }
 
 /** A step that failed, with the status so the caller can tell a refusal from a hiccup. */
@@ -286,10 +288,13 @@ export async function stepHosted(
   collector: string,
   token: string,
   report: Report | null,
+  limits: QuotaBucket[] | undefined,
   signal: AbortSignal,
 ): Promise<StepResult> {
   const packed: PackedBody = report
-    ? await packJson({ report })
+    ? // The limits travel with the report: each step runs in a fresh
+      // process that would otherwise believe every allowance is full.
+      await packJson({ report, limits })
     : { body: "", headers: { "Content-Type": "application/json" } };
   const headers = { ...packed.headers };
   if (token) headers["X-GitHub-Token"] = token;

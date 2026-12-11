@@ -284,6 +284,9 @@ type StepResult struct {
 	Next   string       `json:"next"`
 	TookMS int64        `json:"took_ms"`
 	Report model.Report `json:"report"`
+	// Limits is what this step learned about the rate limits. The page
+	// sends it back with the next step, which has no other way to know.
+	Limits []limiter.Snapshot `json:"limits,omitempty"`
 }
 
 // Step serves POST /api/step: one collector, continuing from the report the
@@ -327,7 +330,8 @@ func Step(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var body struct {
-		Report *model.Report `json:"report"`
+		Report *model.Report      `json:"report"`
+		Limits []limiter.Snapshot `json:"limits"`
 	}
 	posted, err := reqbody.Open(w, r, maxStepWire, maxStepReport)
 	if err != nil {
@@ -349,6 +353,8 @@ func Step(w http.ResponseWriter, r *http.Request) {
 	}
 
 	client, opts, anonymous := session(r)
+	// Advisory, and only ever towards caution: see limiter.Adopt.
+	client.Lim.Adopt(body.Limits)
 	opts.Only = []string{name}
 	opts.Step = true
 	if body.Report != nil {
@@ -388,6 +394,7 @@ func Step(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, StepResult{
 		Mode: "hosted", Collector: name, Next: next,
 		TookMS: time.Since(started).Milliseconds(), Report: report,
+		Limits: client.RateSnapshot(),
 	})
 }
 
