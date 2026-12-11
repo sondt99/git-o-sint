@@ -978,10 +978,14 @@ func TestRelationsCoAuthorPlaceholdersAreNotCredited(t *testing.T) {
 		t.Fatalf("ranking = %v, want %v", got, want)
 	}
 	relWant(t, report, "a-friend", model.Inferred, "co_author=1")
-	// Six of the eight are unresolved. The target's own address is not a
-	// missing collaborator, so it is not among them.
-	if !hasGap(report, "relations", "6 co-authored commit(s) name a co-author by an address that could not be tied to an account") {
+	// Five of the eight are unresolved. The target's own address is not a
+	// missing collaborator, so it is not among them, and the app is not
+	// unresolved at all: GitHub says what it is, and it is counted as a tool.
+	if !hasGap(report, "relations", "5 co-authored commit(s) name a co-author by an address that could not be tied to an account") {
 		t.Errorf("the unresolved co-authors are not counted: %v", gapsOf(report, "relations"))
+	}
+	if s, ok := statOf(report, "Commits co-signed by a tool"); !ok || s.Text != "release-bot[bot]" || s.Value != 1 {
+		t.Errorf("the app that co-signed a commit is not counted as a tool: %+v (found %v)", s, ok)
 	}
 }
 
@@ -2143,5 +2147,85 @@ func TestRelationsTurnedOffSaysSo(t *testing.T) {
 	}
 	if _, ok := statOf(report, "Related accounts ranked"); ok || len(report.Relations) != 0 {
 		t.Error("a ranking that was never built published a count")
+	}
+}
+
+// TestRelationsToolsAreNotCollaborators pins what a real scan showed: the
+// account ranked first of 451, above every person, was a coding assistant,
+// because it signs the commits it helps write. A tool is counted as a tool
+// the account uses and is not ranked among people.
+func TestRelationsToolsAreNotCollaborators(t *testing.T) {
+	gh := newFakeGitHub(t)
+	// An address nobody listed, which the lookup resolves to a known tool.
+	gh.rest(relAuthorPath).whereContains("q", "author-email:other-domain@example.com ").reply(http.StatusOK, relAttributed(t, "cursoragent"))
+	relQuiet(gh)
+
+	var commits []model.Commit
+	for i := 0; i < 40; i++ {
+		commits = append(commits, relCoAuthored("target/app", "Claude <noreply@anthropic.com>"))
+	}
+	commits = append(commits,
+		relCoAuthored("target/app", "Cursor Agent <cursoragent@cursor.com>"),
+		relCoAuthored("target/app", "Cursor <other-domain@example.com>"),
+		relCoAuthored("target/app", "an app <123+deploy-helper[bot]@users.noreply.github.com>"),
+		relCoAuthored("target/app", "A Friend <1+a-friend@users.noreply.github.com>"),
+	)
+	task := NewTask(tokenClient(t, gh), "target", DefaultOptions())
+	task.SetCommits(commits)
+	report := relScan(t, task)
+
+	if got, want := relOrder(report), []string{"a-friend"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("ranking = %v, want only the person", got)
+	}
+	tools := map[string]int{}
+	for _, s := range report.Stats {
+		if s.Label == "Commits co-signed by a tool" {
+			tools[s.Text] = s.Value
+		}
+	}
+	want := map[string]int{"Claude": 40, "Cursor Agent": 2, "deploy-helper[bot]": 1}
+	if !reflect.DeepEqual(tools, want) {
+		t.Errorf("tools = %v, want %v", tools, want)
+	}
+	if !hasNote(report, "relations", "43 commit(s) name a tool as co-author (Claude, Cursor Agent, deploy-helper[bot])") {
+		t.Errorf("the report does not say tools were counted apart: %v", report.Warnings)
+	}
+	// The two addresses a known tool commits under cost no lookup. Only the
+	// address nobody listed was asked about.
+	if n := len(gh.requestsTo(relAuthorPath)); n != 1 {
+		t.Errorf("%d lookups, want 1: a known tool address needs none", n)
+	}
+	// Nothing about tools is a gap: nobody is missing from the ranking.
+	if relGapMentions(report, "tool", "co-author") {
+		t.Errorf("counting tools apart is recorded as a gap: %v", gapsOf(report, "relations"))
+	}
+}
+
+// TestToolAccountsAreRecognisedExactly: a tool is an entry in a measured
+// list or an account GitHub marks as an app, and nothing that merely looks
+// like one.
+func TestToolAccountsAreRecognisedExactly(t *testing.T) {
+	for login, want := range map[string]string{
+		"claude": "Claude", "Claude": "Claude", "CURSORAGENT": "Cursor Agent",
+		"dependabot[bot]": "dependabot[bot]",
+	} {
+		if got, ok := toolName(login); !ok || got != want {
+			t.Errorf("toolName(%q) = %q, %v, want %q", login, got, ok, want)
+		}
+	}
+	for _, person := range []string{"claude-dev", "claudette", "myclaude", "cursor", "bot", "robot", "a-bot", "claude[bot", ""} {
+		if name, ok := toolName(person); ok {
+			t.Errorf("%q is taken for the tool %q", person, name)
+		}
+	}
+	// Every entry carries the address that was measured for it, and no two
+	// share one.
+	if len(toolByAddress) != len(toolAccounts) {
+		t.Errorf("%d addresses for %d tool accounts", len(toolByAddress), len(toolAccounts))
+	}
+	for login, tool := range toolAccounts {
+		if login != strings.ToLower(login) || !strings.Contains(tool.address, "@") || tool.name == "" {
+			t.Errorf("entry %q is malformed: %+v", login, tool)
+		}
 	}
 }

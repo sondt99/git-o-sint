@@ -337,6 +337,8 @@ func (r Relations) Collect(ctx context.Context, t *Task) error {
 	// the repositories they were seen in. Those need a lookup to resolve.
 	pending := make(map[string][]string)
 	unreadable := 0
+	// tools counts commits a tool co-signed, by the tool's name.
+	tools := make(map[string]int)
 	for _, c := range t.SnapshotCommits() {
 		// A person is credited once for a commit, however many trailers
 		// name them. Two spellings of one privacy address on one commit
@@ -344,6 +346,16 @@ func (r Relations) Collect(ctx context.Context, t *Task) error {
 		// there is.
 		credited := make(map[string]struct{})
 		for _, trailer := range c.CoAuthors {
+			// An app first. Its login has brackets in it, so it is not a
+			// login a person could have and the next check would turn it
+			// away as an address nobody can be found behind.
+			if app, ok := relAppFromTrailer(trailer); ok {
+				if _, dup := credited[strings.ToLower(app)]; !dup {
+					credited[strings.ToLower(app)] = struct{}{}
+					tools[app]++
+				}
+				continue
+			}
 			if login, ok := relLoginFromTrailer(trailer); ok {
 				key := strings.ToLower(login)
 				_, placeholder := placeholderLogins[key]
@@ -351,10 +363,14 @@ func (r Relations) Collect(ctx context.Context, t *Task) error {
 				// The accounts GitHub signs for when it cannot name a
 				// person are not collaborators, on this path as on the
 				// lookup path.
-				if dup || placeholder || strings.HasSuffix(key, "[bot]") || strings.EqualFold(login, t.Target) {
+				if dup || placeholder || strings.EqualFold(login, t.Target) {
 					continue
 				}
 				credited[key] = struct{}{}
+				if name, isTool := toolName(login); isTool {
+					tools[name]++
+					continue
+				}
 				b.add(login, sigCoAuthor, 1, c.Repo)
 				continue
 			}
@@ -369,10 +385,37 @@ func (r Relations) Collect(ctx context.Context, t *Task) error {
 				continue
 			}
 			credited["@"+addr] = struct{}{}
+			if login, known := toolByAddress[addr]; known {
+				// The address a known tool commits under. No lookup is
+				// spent on it.
+				name, _ := toolName(login)
+				tools[name]++
+				continue
+			}
 			pending[addr] = append(pending[addr], c.Repo)
 		}
 	}
-	relResolveCoAuthors(ctx, t, b, pending, unreadable)
+	relResolveCoAuthors(ctx, t, b, pending, unreadable, tools)
+	if len(tools) > 0 {
+		names := make([]string, 0, len(tools))
+		total := 0
+		for name, n := range tools {
+			names = append(names, name)
+			total += n
+		}
+		// Most used first, the name settling a tie.
+		sort.Slice(names, func(i, j int) bool {
+			if tools[names[i]] != tools[names[j]] {
+				return tools[names[i]] > tools[names[j]]
+			}
+			return names[i] < names[j]
+		})
+		for _, name := range names {
+			t.AddStats(model.Stat{Label: "Commits co-signed by a tool", Text: name, Value: tools[name],
+				Note: "commits whose co-author trailer names " + name + ", which is a tool and not a person. Counted here, and not as a collaborator"})
+		}
+		t.Note(r.Name(), "%d commit(s) name a tool as co-author (%s). A tool that writes or helps write a commit signs it this way. They are counted as tools the account uses, and are left out of the ranking of people", total, strings.Join(names, ", "))
+	}
 
 	// 5. Pull requests the target opened into an account's own repository.
 	orgNames := make(map[string]struct{})

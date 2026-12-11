@@ -32,6 +32,67 @@ func relAddressFromTrailer(trailer string) string {
 	return strings.ToLower(addr)
 }
 
+// A tool that writes or helps write commits signs them with a Co-authored-by
+// trailer naming an account of its own. That account is not a person the
+// target works with, and ranked as one it came out on top: on a real scan the
+// closest collaborator of 451 was a coding assistant.
+//
+// GitHub has no field that says an account is a tool, so the list is short
+// and every entry in it was measured, on 2026-12-11, the same way: the vendor
+// commits under an address at its own domain, and GitHub attributes commits
+// from that address to the account. GitHub only does that for an address the
+// account has verified, so the attribution is proof the vendor controls it.
+// A name or a company on a profile would not be: those are whatever the
+// owner typed.
+//
+// An entry is added by repeating that measurement, not by recognising a name.
+var toolAccounts = map[string]struct {
+	name    string
+	address string
+}{
+	// 32,357,172 public commits attributed.
+	"claude": {"Claude", "noreply@anthropic.com"},
+	// 3,058,823 public commits attributed.
+	"cursoragent": {"Cursor Agent", "cursoragent@cursor.com"},
+}
+
+// toolByAddress is toolAccounts by the address the tool commits under, so a
+// trailer written with it is recognised without spending a search on it.
+var toolByAddress = func() map[string]string {
+	out := make(map[string]string, len(toolAccounts))
+	for login, t := range toolAccounts {
+		out[t.address] = login
+	}
+	return out
+}()
+
+// toolName says whether a login belongs to a tool, and what to call it. An
+// account GitHub itself marks as an app, by the "[bot]" on its login, is one
+// by GitHub's own word.
+func toolName(login string) (string, bool) {
+	key := strings.ToLower(login)
+	if t, ok := toolAccounts[key]; ok {
+		return t.name, true
+	}
+	if strings.HasSuffix(key, "[bot]") {
+		return login, true
+	}
+	return "", false
+}
+
+// appTrailer matches the privacy address of a GitHub App, which carries the
+// "[bot]" that no person's login can.
+var appTrailer = regexp.MustCompile(`(?i)<\s*(?:\d+\+)?([a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?\[bot\])@users\.noreply\.github\.com\s*>\s*$`)
+
+// relAppFromTrailer returns the app a Co-authored-by trailer names, when it
+// names one by its privacy address.
+func relAppFromTrailer(trailer string) (string, bool) {
+	if m := appTrailer.FindStringSubmatch(strings.TrimSpace(trailer)); len(m) == 2 {
+		return m[1], true
+	}
+	return "", false
+}
+
 // placeholderLogins are accounts GitHub attributes commits to when it cannot
 // attribute them to a person. They are not collaborators.
 var placeholderLogins = map[string]struct{}{
@@ -59,7 +120,7 @@ var placeholderLogins = map[string]struct{}{
 // unreadable counts trailers whose address is not one a lookup can be made
 // for. They are co-authors the ranking does not have, and are reported with
 // the rest.
-func relResolveCoAuthors(ctx context.Context, t *Task, b *relBuilder, pending map[string][]string, unreadable int) {
+func relResolveCoAuthors(ctx context.Context, t *Task, b *relBuilder, pending map[string][]string, unreadable int, tools map[string]int) {
 	if len(pending) == 0 && unreadable == 0 {
 		return
 	}
@@ -109,8 +170,13 @@ func relResolveCoAuthors(ctx context.Context, t *Task, b *relBuilder, pending ma
 		if len(res.Items) > 0 && res.Items[0].Author != nil {
 			login = res.Items[0].Author.Login
 		}
+		if name, isTool := toolName(login); isTool {
+			// Resolved to a tool's account: counted as a tool used.
+			tools[name] += len(pending[addr])
+			continue
+		}
 		_, placeholder := placeholderLogins[strings.ToLower(login)]
-		if login == "" || placeholder || strings.HasSuffix(login, "[bot]") || !validGitHubLogin(login) || !plainLogin(login) {
+		if login == "" || placeholder || !validGitHubLogin(login) || !plainLogin(login) {
 			left += len(pending[addr])
 			continue
 		}
