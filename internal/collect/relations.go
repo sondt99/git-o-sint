@@ -70,6 +70,10 @@ const (
 	relContributorPages = 2
 )
 
+// relTrailerOnly opens the note of a relationship that rests on co-author
+// trailers alone.
+const relTrailerOnly = "named only in commit trailers: no follow, shared repository, review or thread connects the two accounts, which is how a tool that signs the commits it helped write appears"
+
 // relNamedCap bounds how many threads by one person count towards the
 // ranking. A maintainer whose weekly announcement thanks the same people
 // would otherwise outrank someone the target writes code with.
@@ -472,6 +476,15 @@ func (r Relations) Collect(ctx context.Context, t *Task) error {
 	}
 	relNames(ctx, t, relations)
 	t.SetRelations(relations)
+	trailerOnly := 0
+	for _, rel := range relations {
+		if strings.HasPrefix(rel.Prov.Note, relTrailerOnly) {
+			trailerOnly++
+		}
+	}
+	if trailerOnly > 0 {
+		t.Note(r.Name(), "%d ranked account(s) are named only in commit trailers, with nothing else connecting them to this account. They are marked as inferred: a coding assistant or another tool that signs the commits it helped write looks exactly like this, and the data has no field to tell it from a person", trailerOnly)
+	}
 
 	mutual, coAuthors := 0, 0
 	for _, rel := range relations {
@@ -636,8 +649,19 @@ func (b *relBuilder) rankAll(top int) ([]model.Relation, int) {
 			a.counts[sigReviewed] > 0 || a.counts[sigCommented] > 0 || rel.Mutual {
 			conf = model.Verified
 		}
-		rel.Prov = Prov("relations", conf,
-			"score is a weighted sum of the signals listed on this record, not a measurement of a real world relationship")
+		note := "score is a weighted sum of the signals listed on this record, not a measurement of a real world relationship"
+		// Named in commit trailers and connected in no other way at all.
+		// A person one writes commits with nearly always shows up somewhere
+		// else too: as a contributor to the same repository, a follow, a
+		// review, a thread. An account that never does is very often a tool
+		// that signs the commits it helped write. There is no field that
+		// says so, and none is guessed: the record says what was and was not
+		// seen, and is not presented as an observed collaboration.
+		if len(rel.Signals) == 1 && a.counts[sigCoAuthor] > 0 {
+			conf = model.Inferred
+			note = relTrailerOnly + ". " + note
+		}
+		rel.Prov = Prov("relations", conf, note)
 		out = append(out, rel)
 	}
 

@@ -1,6 +1,7 @@
 package collect
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/sondt99/gosint/internal/model"
@@ -204,5 +205,38 @@ func TestZoneName(t *testing.T) {
 		if got := zoneName(offset); got != want {
 			t.Errorf("zoneName(%d) = %q, want %q", offset, got, want)
 		}
+	}
+}
+
+// TestTrailerOnlyRelationshipIsALead pins what a real scan showed: the
+// account ranked first, above every person, was a coding assistant that
+// signs the commits it helped write. Nothing in GitHub's data says an
+// account is a tool, so nothing is guessed. But an account named in commit
+// trailers and connected in no other way is not presented as an observed
+// collaboration either.
+func TestTrailerOnlyRelationshipIsALead(t *testing.T) {
+	b := newRelBuilder("target")
+	for i := 0; i < 40; i++ {
+		b.add("an-assistant", sigCoAuthor, 1, "target/app")
+	}
+	// A person: co-authored once, and also committed to the same repository.
+	b.add("a-friend", sigCoAuthor, 1, "target/app")
+	b.add("a-friend", sigCoContributor, 1, "target/app")
+
+	by := make(map[string]model.Relation)
+	for _, rel := range b.rank(0) {
+		by[rel.Login] = rel
+	}
+	tool, person := by["an-assistant"], by["a-friend"]
+	if tool.Prov.Confidence != model.Inferred || !strings.HasPrefix(tool.Prov.Note, relTrailerOnly) {
+		t.Errorf("an account named only in trailers is recorded as %q: %q", tool.Prov.Confidence, tool.Prov.Note)
+	}
+	if person.Prov.Confidence != model.Verified || strings.Contains(person.Prov.Note, "named only in commit trailers") {
+		t.Errorf("a co-author who also shares a repository is recorded as %q: %q", person.Prov.Confidence, person.Prov.Note)
+	}
+	// The score is what was counted and is not changed: 40 commits are 40
+	// commits. What changes is how sure the record claims to be.
+	if tool.Score != 40*wCoAuthor {
+		t.Errorf("score = %v, want the trailers counted as they are", tool.Score)
 	}
 }

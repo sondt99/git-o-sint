@@ -205,7 +205,11 @@ func relCheckRecords(t *testing.T, target string, report model.Report) {
 			t.Errorf("%s: mutual=%v with follows=%v and followed_by=%v", rel.Login, rel.Mutual, rel.Follows, rel.FollowedBy)
 		}
 		want := model.Inferred
-		if direct {
+		// Named in commit trailers and connected in no other way is a lead:
+		// that is how a tool that signs commits appears, and the data cannot
+		// tell it from a person.
+		trailersOnly := len(rel.Signals) == 1 && rel.Signals[0].Kind == "co_author"
+		if direct && !trailersOnly {
 			want = model.Verified
 		}
 		if rel.Prov.Confidence != want || rel.Prov.Source != "relations" {
@@ -852,7 +856,7 @@ func TestRelationsCoAuthorPrivacyAddressNeedsNoRequest(t *testing.T) {
 	if got, want := relOrder(report), []string{"a-friend"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("ranking = %v, want %v: one account however its address is cased, and not the target", got, want)
 	}
-	friend := relWant(t, report, "a-friend", model.Verified, "co_author=3")
+	friend := relWant(t, report, "a-friend", model.Inferred, "co_author=3")
 	if friend.Score != 36 || friend.Band != "moderate" || !reflect.DeepEqual(friend.SharedRepos, []string{"acme-corp/platform", "target/app"}) {
 		t.Errorf("co-author = %+v", friend)
 	}
@@ -880,7 +884,7 @@ func TestRelationsCoAuthorAddressIsLookedUp(t *testing.T) {
 	})
 	report := relScan(t, task)
 
-	colleague := relWant(t, report, "b-colleague", model.Verified, "co_author=3")
+	colleague := relWant(t, report, "b-colleague", model.Inferred, "co_author=3")
 	if !reflect.DeepEqual(colleague.SharedRepos, []string{"acme-corp/platform", "target/app"}) {
 		t.Errorf("shared repositories = %v", colleague.SharedRepos)
 	}
@@ -931,7 +935,7 @@ func TestRelationsCoAuthorLookupCap(t *testing.T) {
 	task.SetCommits(commits)
 	report := relScan(t, task)
 
-	relWant(t, report, "b-colleague", model.Verified, "co_author=3")
+	relWant(t, report, "b-colleague", model.Inferred, "co_author=3")
 	reqs := gh.requestsTo(relAuthorPath)
 	if len(reqs) != 2 || !strings.Contains(reqs[0].param("q"), "first@") || !strings.Contains(reqs[1].param("q"), "second@") {
 		t.Fatalf("%d lookups, want the two most frequent addresses in order", len(reqs))
@@ -973,7 +977,7 @@ func TestRelationsCoAuthorPlaceholdersAreNotCredited(t *testing.T) {
 	if got, want := relOrder(report), []string{"a-friend"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("ranking = %v, want %v", got, want)
 	}
-	relWant(t, report, "a-friend", model.Verified, "co_author=1")
+	relWant(t, report, "a-friend", model.Inferred, "co_author=1")
 	// Six of the eight are unresolved. The target's own address is not a
 	// missing collaborator, so it is not among them.
 	if !hasGap(report, "relations", "6 co-authored commit(s) name a co-author by an address that could not be tied to an account") {
@@ -1034,7 +1038,7 @@ func TestRelationsCoAuthorCountsCommitsNotTrailers(t *testing.T) {
 	)})
 	report := relScan(t, task)
 
-	relWant(t, report, "a-friend", model.Verified, "co_author=1")
+	relWant(t, report, "a-friend", model.Inferred, "co_author=1")
 }
 
 // TestRelationsCoAuthorFailedLookupIsCounted: a lookup that errors leaves its
@@ -1054,7 +1058,7 @@ func TestRelationsCoAuthorFailedLookupIsCounted(t *testing.T) {
 	})
 	report := relScan(t, task)
 
-	relWant(t, report, "b-colleague", model.Verified, "co_author=1")
+	relWant(t, report, "b-colleague", model.Inferred, "co_author=1")
 	// A lookup that failed is said to have failed. It used to be folded
 	// into "could not be tied to an account", which is a different finding.
 	if !hasGap(report, "relations", "the lookup of a co-author's account failed for 2 co-authored commit(s)") {
