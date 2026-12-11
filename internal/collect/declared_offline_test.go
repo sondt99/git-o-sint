@@ -27,6 +27,11 @@ type declaredAnswers struct {
 	funding    string
 	readme     string
 	noReadme   bool
+	// sponsorPage is the sponsoring tab, which is read before GraphQL is.
+	// By default it fails, so a test that says nothing about it exercises
+	// the GraphQL path it was written for.
+	sponsorPage       string
+	sponsorPageStatus int
 }
 
 // The three GraphQL questions are told apart by a field only one of them asks.
@@ -48,6 +53,10 @@ func declaredFake(t *testing.T, a declaredAnswers) *fakeGitHub {
 	if a.funding == "" {
 		a.funding = declaredFunding(t, 0, false, "")
 	}
+	if a.sponsorPageStatus == 0 {
+		a.sponsorPageStatus = http.StatusNotFound
+	}
+	sponsorTab(gh, "target", a.sponsorPageStatus, a.sponsorPage)
 	gh.graphql(declaredOwnerMark).reply(http.StatusOK, a.owner)
 	gh.graphql(declaredSponsoringMark).reply(http.StatusOK, a.sponsoring)
 	gh.graphql(declaredFundingMark).reply(http.StatusOK, a.funding)
@@ -58,6 +67,12 @@ func declaredFake(t *testing.T, a declaredAnswers) *fakeGitHub {
 		gh.rest(declaredReadmePath).reply(http.StatusOK, readmeRecord(t, a.readme))
 	}
 	return gh
+}
+
+// sponsorTab routes the sponsoring tab, which the collector reads before it
+// asks GraphQL. A test that is not about sponsorships gives it a 404.
+func sponsorTab(gh *fakeGitHub, login string, status int, body string) {
+	gh.web("/"+login).whereContains("tab", "sponsoring").reply(status, body)
 }
 
 // readmeRecord is the README as the contents API returns it: base64, broken
@@ -342,8 +357,8 @@ func TestDeclaredSponsorshipsWithoutTheScopeAreLeftOut(t *testing.T) {
 	if report.Extras.Sponsoring != nil || report.Extras.SponsoringTotal != 0 {
 		t.Errorf("sponsorships were listed unchecked: %+v", report.Extras)
 	}
-	if gaps := gapsOf(report, "declared"); len(gaps) != 1 || !strings.Contains(gaps[0], "read:user scope") {
-		t.Errorf("gaps = %v, want the one that names the missing scope", gaps)
+	if gaps := gapsOf(report, "declared"); len(gaps) != 1 || !strings.Contains(gaps[0], "could not be read") {
+		t.Errorf("gaps = %v, want the one saying they were not read", gaps)
 	}
 }
 
@@ -434,6 +449,7 @@ func TestDeclaredFundingIsReadInPages(t *testing.T) {
 	gh.graphql(declaredOwnerMark).reply(http.StatusOK, declaredOwner(t, nil))
 	gh.graphql(declaredSponsoringMark).reply(http.StatusOK, declaredSponsorships(t, false))
 	gh.rest(declaredRepoPath).reply(http.StatusNotFound, `{"message":"Not Found"}`)
+	sponsorTab(gh, "target", http.StatusOK, "")
 	var cursors []any
 	gh.graphql(declaredFundingMark).replyFunc(func(r fakeRequest) fakeReply {
 		cursors = append(cursors, r.Variables["after"])
@@ -560,6 +576,7 @@ func TestDeclaredOrganizationIsReadAsOne(t *testing.T) {
 			map[string]any{"__typename": "Repository", "nameWithOwner": "acme-corp/platform", "isPrivate": false},
 		}},
 	}}})})
+	sponsorTab(gh, "acme-corp", http.StatusOK, "")
 	task := NewTask(tokenClient(t, gh), "acme-corp", DefaultOptions())
 	// The README lives in a repository named after the account.
 	gh.rest("/repos/acme-corp/acme-corp").reply(http.StatusNotFound, `{"message":"Not Found"}`)
@@ -583,6 +600,7 @@ func TestDeclaredOrganizationIsReadAsOne(t *testing.T) {
 // caller with no token. The README and the profile's own links are not.
 func TestDeclaredWithoutATokenSaysWhatIsOutOfReach(t *testing.T) {
 	gh := newFakeGitHub(t)
+	sponsorTab(gh, "target", http.StatusOK, "")
 	gh.rest(declaredReadmePath).reply(http.StatusOK, readmeRecord(t, "Find me on [Mastodon](https://mastodon.social/@target)."))
 
 	task := NewTask(anonymousClient(t, gh), "target", DefaultOptions().Anonymous())
@@ -601,8 +619,8 @@ func TestDeclaredWithoutATokenSaysWhatIsOutOfReach(t *testing.T) {
 		t.Errorf("rows = %v", keys)
 	}
 	// One request, for the README: sixty an hour is all such a caller has.
-	if n := len(gh.requests()); n != 1 {
-		t.Errorf("%d requests were made, want the README alone", n)
+	if n := len(gh.requests()); n != 2 {
+		t.Errorf("%d requests were made, want the README and the sponsoring tab", n)
 	}
 	for _, r := range gh.requests() {
 		if r.URL.Path == "/graphql" || r.Header.Get("Authorization") != "" {
@@ -730,6 +748,9 @@ func TestDeclaredReadmeLinks(t *testing.T) {
 	}
 	for _, r := range gh.requests() {
 		switch {
+		// The sponsoring tab is on the web host, and is the only page
+		// this collector asks for.
+		case r.URL.Host == fakeWebHost && r.URL.Path == "/target":
 		case r.URL.Host != fakeAPIHost:
 			t.Errorf("a request was made to %s", r.URL)
 		case r.URL.Path != "/graphql" && r.URL.Path != declaredRepoPath && r.URL.Path != declaredReadmePath:
@@ -921,6 +942,7 @@ func TestDeclaredPrivateProfileRepositoryIsNotRead(t *testing.T) {
 	gh.graphql(declaredSponsoringMark).reply(http.StatusOK, declaredSponsorships(t, false))
 	gh.graphql(declaredFundingMark).reply(http.StatusOK, declaredFunding(t, 0, false, ""))
 	gh.rest(declaredRepoPath).reply(http.StatusOK, `{"full_name":"target/target","private":true}`)
+	sponsorTab(gh, "target", http.StatusOK, "")
 	// No route for the README: asking for it fails the test.
 
 	task := NewTask(tokenClient(t, gh), "target", DefaultOptions())
@@ -939,6 +961,7 @@ func TestDeclaredPrivateProfileRepositoryIsNotRead(t *testing.T) {
 func TestDeclaredProfileRepositoryChecks(t *testing.T) {
 	t.Run("already in the report as public: no second look", func(t *testing.T) {
 		gh := newFakeGitHub(t)
+		sponsorTab(gh, "target", http.StatusOK, "")
 		gh.graphql(declaredOwnerMark).reply(http.StatusOK, declaredOwner(t, nil))
 		gh.graphql(declaredSponsoringMark).reply(http.StatusOK, declaredSponsorships(t, false))
 		gh.graphql(declaredFundingMark).reply(http.StatusOK, declaredFunding(t, 0, false, ""))
@@ -954,6 +977,7 @@ func TestDeclaredProfileRepositoryChecks(t *testing.T) {
 	})
 	t.Run("no such repository: no README, and no gap", func(t *testing.T) {
 		gh := newFakeGitHub(t)
+		sponsorTab(gh, "target", http.StatusOK, "")
 		gh.graphql(declaredOwnerMark).reply(http.StatusOK, declaredOwner(t, nil))
 		gh.graphql(declaredSponsoringMark).reply(http.StatusOK, declaredSponsorships(t, false))
 		gh.graphql(declaredFundingMark).reply(http.StatusOK, declaredFunding(t, 0, false, ""))
@@ -972,6 +996,7 @@ func TestDeclaredProfileRepositoryChecks(t *testing.T) {
 			"no flag":      {Status: http.StatusOK, Body: `{"full_name":"target/target"}`},
 		} {
 			gh := newFakeGitHub(t)
+			sponsorTab(gh, "target", http.StatusOK, "")
 			gh.graphql(declaredOwnerMark).reply(http.StatusOK, declaredOwner(t, nil))
 			gh.graphql(declaredSponsoringMark).reply(http.StatusOK, declaredSponsorships(t, false))
 			gh.graphql(declaredFundingMark).reply(http.StatusOK, declaredFunding(t, 0, false, ""))
@@ -1000,6 +1025,7 @@ func TestDeclaredReadmeFailuresAreGaps(t *testing.T) {
 	for name, reply := range cases {
 		t.Run(name, func(t *testing.T) {
 			gh := newFakeGitHub(t)
+			sponsorTab(gh, "target", http.StatusOK, "")
 			gh.rest(declaredReadmePath).replyFunc(func(fakeRequest) fakeReply { return reply })
 			task := NewTask(anonymousClient(t, gh), "target", DefaultOptions().Anonymous())
 			if err := runCollector(task, Declared{}); err != nil {
@@ -1012,6 +1038,7 @@ func TestDeclaredReadmeFailuresAreGaps(t *testing.T) {
 	}
 	t.Run("no README is an answer", func(t *testing.T) {
 		gh := newFakeGitHub(t)
+		sponsorTab(gh, "target", http.StatusOK, "")
 		gh.rest(declaredReadmePath).reply(http.StatusNotFound, `{"message":"Not Found"}`)
 		task := NewTask(anonymousClient(t, gh), "target", DefaultOptions().Anonymous())
 		if err := runCollector(task, Declared{}); err != nil {
@@ -1032,6 +1059,7 @@ func TestDeclaredReadmeFailuresAreGaps(t *testing.T) {
 // same section, without a request.
 func TestDeclaredRestatesWhatTheReportHolds(t *testing.T) {
 	gh := newFakeGitHub(t)
+	sponsorTab(gh, "target", http.StatusOK, "")
 	gh.rest(declaredReadmePath).reply(http.StatusOK, readmeRecord(t, "Docs at https://docs.example.com/guide and [twitter](https://twitter.com/target)"))
 
 	task := NewTask(anonymousClient(t, gh), "target", DefaultOptions().Anonymous())
@@ -1100,13 +1128,14 @@ func TestDeclaredRestatesWhatTheReportHolds(t *testing.T) {
 			t.Errorf("the counter's note %q does not say %q", s.Note, part)
 		}
 	}
-	if n := len(gh.requests()); n != 1 {
-		t.Errorf("%d requests were made to restate what the report already held, want the README alone", n)
+	if n := len(gh.requests()); n != 2 {
+		t.Errorf("%d requests were made to restate what the report already held, want the README and the sponsoring tab", n)
 	}
 }
 
 func TestDeclaredHomepageCapIsAGap(t *testing.T) {
 	gh := newFakeGitHub(t)
+	sponsorTab(gh, "target", http.StatusOK, "")
 	gh.rest(declaredReadmePath).reply(http.StatusNotFound, `{"message":"Not Found"}`)
 	task := NewTask(anonymousClient(t, gh), "target", DefaultOptions().Anonymous())
 	var repos []model.Repo
@@ -1132,6 +1161,7 @@ func TestDeclaredHomepageCapIsAGap(t *testing.T) {
 // is published for a read that did not finish.
 func TestDeclaredCancelledKeepsWhatItHad(t *testing.T) {
 	gh := newFakeGitHub(t)
+	sponsorTab(gh, "target", http.StatusOK, "")
 	task := NewTask(tokenClient(t, gh), "target", DefaultOptions())
 	task.SetProfile(model.Profile{Login: "target", Twitter: "target"})
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1170,5 +1200,138 @@ func TestDeclaredStatus(t *testing.T) {
 		if got := declaredStatus(c.message, c.code, c.emojiHTML); got != c.want {
 			t.Errorf("declaredStatus(%q, %q, %q) = %q, want %q", c.message, c.code, c.emojiHTML, got, c.want)
 		}
+	}
+}
+
+// sponsorRows builds the sponsoring tab as GitHub serves it, measured on
+// live pages: a table whose every row carries the date the sponsorship
+// began, and a sidebar of unrelated accounts around it.
+func sponsorRows(stated int, who ...[2]string) string {
+	var b strings.Builder
+	b.WriteString(`<html><body>`)
+	// The sidebar: accounts that are not sponsorships, in the same markup
+	// a row uses, minus the date. A reader that scans the page for links
+	// instead of for rows picks these up.
+	b.WriteString(`<div class="d-table table-fixed col-12"><a data-hovercard-url="/users/a-bystander/hovercard" href="/a-bystander">a-bystander</a></div>`)
+	fmt.Fprintf(&b, `<p><span>target</span> is sponsoring <strong>%d</strong> organizations and maintainers and has sponsored <strong>7</strong> in the past</p>`, stated)
+	for _, w := range who {
+		fmt.Fprintf(&b, `<div class="d-table table-fixed col-12 width-full">`+
+			`<a data-hovercard-url="/%s/%s/hovercard" href="/%s"><span class="f4 Link--primary">A Name</span></a>`+
+			`<div><span class="color-fg-muted text-small"> Sponsoring since May 9, 2024 </span></div></div>`, w[0], w[1], w[1])
+	}
+	b.WriteString(`</body></html>`)
+	return b.String()
+}
+
+// TestDeclaredSponsorshipsComeFromThePublicPage: the page is public by
+// construction, so it carries no private sponsorship and needs no scope and
+// no token. It is read before GraphQL, which needs read:user for the same
+// answer.
+func TestDeclaredSponsorshipsComeFromThePublicPage(t *testing.T) {
+	gh := declaredFake(t, declaredAnswers{
+		sponsorPageStatus: http.StatusOK,
+		sponsorPage:       sponsorRows(3, [2]string{"users", "a-friend"}, [2]string{"orgs", "acme-corp"}, [2]string{"users", "a-friend"}),
+	})
+	task := NewTask(tokenClient(t, gh), "target", DefaultOptions())
+	if err := runCollector(task, Declared{}); err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	report := task.Report()
+	if report.Extras == nil {
+		t.Fatal("no extras were recorded")
+	}
+	// The duplicate is one account; the sidebar is not a sponsorship.
+	if got, want := report.Extras.Sponsoring, []string{"a-friend", "acme-corp"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("sponsoring = %v, want %v", got, want)
+	}
+	if report.Extras.SponsoringTotal != 2 {
+		t.Errorf("total = %d, want 2", report.Extras.SponsoringTotal)
+	}
+	// The page answered, so GraphQL was never asked the same question.
+	for _, r := range gh.requests() {
+		if strings.Contains(r.GraphQL, declaredSponsoringMark) {
+			t.Errorf("the sponsorship query was sent although the page had answered")
+		}
+	}
+}
+
+// TestDeclaredSponsorshipPageCountIsChecked: the page states the number
+// above the list. If the rows read do not come to it, the page has changed
+// shape and the list must not pass for the whole of it.
+func TestDeclaredSponsorshipPageCountIsChecked(t *testing.T) {
+	gh := declaredFake(t, declaredAnswers{
+		sponsorPageStatus: http.StatusOK,
+		sponsorPage:       sponsorRows(9, [2]string{"users", "a-friend"}),
+	})
+	task := NewTask(tokenClient(t, gh), "target", DefaultOptions())
+	if err := runCollector(task, Declared{}); err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	if !hasGap(task.Report(), "declared", "the page says this account sponsors 9, and 1 could be read") {
+		t.Errorf("a list shorter than the page's own count is not reported: %v", gapsOf(task.Report(), "declared"))
+	}
+}
+
+// TestDeclaredSponsorshipPageWithNobody: an account that sponsors nobody is
+// served the same page without rows. That is an answer, not a failure, and
+// GraphQL must not be asked to confirm it.
+func TestDeclaredSponsorshipPageWithNobody(t *testing.T) {
+	gh := declaredFake(t, declaredAnswers{
+		sponsorPageStatus: http.StatusOK,
+		sponsorPage:       `<html><body><p>target has no sponsorships</p></body></html>`,
+	})
+	task := NewTask(tokenClient(t, gh), "target", DefaultOptions())
+	if err := runCollector(task, Declared{}); err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	report := task.Report()
+	if report.Extras != nil && len(report.Extras.Sponsoring) != 0 {
+		t.Errorf("sponsoring = %v, want none", report.Extras.Sponsoring)
+	}
+	for _, w := range report.Warnings {
+		if strings.Contains(w.Message, "sponsors") && w.Kind == model.KindGap {
+			t.Errorf("an empty page is recorded as a gap: %s", w.Message)
+		}
+	}
+	for _, r := range gh.requests() {
+		if strings.Contains(r.GraphQL, declaredSponsoringMark) {
+			t.Errorf("GraphQL was asked to confirm an answer the page had given")
+		}
+	}
+}
+
+// TestDeclaredSponsorshipPageWithNoToken: the whole point of reading the
+// page is that a scan with no credential can read it.
+func TestDeclaredSponsorshipPageWithNoToken(t *testing.T) {
+	gh := declaredFake(t, declaredAnswers{
+		sponsorPageStatus: http.StatusOK,
+		sponsorPage:       sponsorRows(1, [2]string{"users", "a-friend"}),
+	})
+	task := NewTask(anonymousClient(t, gh), "target", DefaultOptions().Anonymous())
+	if err := runCollector(task, Declared{}); err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	report := task.Report()
+	if report.Extras == nil || !reflect.DeepEqual(report.Extras.Sponsoring, []string{"a-friend"}) {
+		t.Fatalf("sponsoring with no token = %+v", report.Extras)
+	}
+}
+
+// TestDeclaredSponsorshipPageRefusesARowThatIsNotOne: a login GitHub could
+// not have issued is not taken off the page, whatever the markup says.
+func TestDeclaredSponsorshipPageRefusesARowThatIsNotOne(t *testing.T) {
+	page := `<html><body><p>is sponsoring <strong>0</strong> organizations</p>` +
+		`<div class="d-table table-fixed"><a data-hovercard-url="/users/../../etc/hovercard"></a><span>Sponsoring since May 9, 2024</span></div>` +
+		`<div class="d-table table-fixed"><a data-hovercard-url="/users/-bad-/hovercard"></a><span>Sponsoring since May 9, 2024</span></div>` +
+		`<div class="d-table table-fixed"><a data-hovercard-url="/users/a b/hovercard"></a><span>Sponsoring since May 9, 2024</span></div>` +
+		`<div class="d-table table-fixed"><span>Sponsoring since May 9, 2024</span></div>` +
+		`</body></html>`
+	gh := declaredFake(t, declaredAnswers{sponsorPageStatus: http.StatusOK, sponsorPage: page})
+	task := NewTask(tokenClient(t, gh), "target", DefaultOptions())
+	if err := runCollector(task, Declared{}); err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	if r := task.Report(); r.Extras != nil && len(r.Extras.Sponsoring) != 0 {
+		t.Errorf("sponsoring = %v, want none of it", r.Extras.Sponsoring)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -34,7 +35,7 @@ func (Declared) Name() string { return "declared" }
 
 const (
 	declaredOwnerSource   = "graphql:repositoryOwner"
-	declaredSponsorSource = "graphql:repositoryOwner.sponsorshipsAsSponsor"
+	declaredSponsorSource = "GET /{login}?tab=sponsoring, or graphql:repositoryOwner.sponsorshipsAsSponsor"
 	declaredFundingSource = "graphql:repository.fundingLinks"
 
 	// declaredFundingPage is how many repositories one request reads funding
@@ -221,12 +222,14 @@ func (d Declared) Collect(ctx context.Context, t *Task) error {
 	d.fromProfile(t, links)
 	if t.Anonymous() {
 		// Not merely rate limited: GitHub gives a caller with no token a
-		// GraphQL limit of 0, so asking would only produce three refusals.
-		t.Warn(d.Name(), "pronouns, status, programme flags, pinned items, sponsorships and funding links were not read: "+
+		// GraphQL limit of 0, so asking would only produce refusals. The
+		// sponsoring tab is not GraphQL, and is read below.
+		t.Warn(d.Name(), "pronouns, status, programme flags, pinned items and funding links were not read: "+
 			"they are GraphQL only and GitHub gives a caller with no token no GraphQL at all. "+
-			"The profile README and what the profile itself links to were still read")
-	} else {
-		d.extras(ctx, t)
+			"The profile README, the accounts this one sponsors and what the profile itself links to were still read")
+	}
+	d.extras(ctx, t)
+	if !t.Anonymous() {
 		d.funding(ctx, t, links)
 	}
 	d.readme(ctx, t, links)
@@ -253,9 +256,21 @@ func (d Declared) extras(ctx context.Context, t *Task) {
 		return
 	}
 	t.Say(d.Name(), "reading what the profile says beyond the user record")
-	extras, read := d.owner(ctx, t)
-	sponsoring, total, sponsorsRead := d.sponsoring(ctx, t)
-	if !read && !sponsorsRead {
+	var (
+		extras model.Extras
+		read   bool
+	)
+	// Every profile field but the sponsorships is GraphQL only, which a
+	// caller with no token does not have.
+	if !t.Anonymous() {
+		extras, read = d.owner(ctx, t)
+	}
+	sponsoring, total, _ := d.sponsoring(ctx, t)
+	// A record with every field empty says nothing and would show as an
+	// empty section. The sponsoring page answering with no rows is a
+	// measured zero, but on its own it is not a record worth writing: with
+	// no token nothing else here can be read at all.
+	if !read && len(sponsoring) == 0 {
 		return
 	}
 	if !read {
@@ -360,7 +375,56 @@ func (d Declared) owner(ctx context.Context, t *Task) (extras model.Extras, read
 //
 // The total is counted from the rows kept and never taken from totalCount,
 // which would count the private ones in.
-func (d Declared) sponsoring(ctx context.Context, t *Task) (logins []string, total int, read bool) {
+// sponsoringPage reads the account's sponsoring tab, which GitHub serves to
+// anyone, signed in or not. Everything on it is public by construction, so
+// there is no private sponsorship to tell apart and no scope to hold: the
+// GraphQL path needs read:user for exactly that, and a scan with no token
+// has no GraphQL at all.
+//
+// Measured on live accounts: the page answers 200 whether or not the account
+// sponsors anybody, one row per sponsorship, each with the sponsored account
+// and the date it began. An account sponsoring nobody has no rows, which is
+// an answer and not a failure. The sidebar of the same page carries
+// unrelated accounts, so rows are found by the sponsorship date they carry
+// and not by scanning the page for links.
+func (d Declared) sponsoringPage(ctx context.Context, t *Task) (logins []string, read bool, err error) {
+	body, err := t.Client.GetHTML(ctx, "/"+t.Target, url.Values{"tab": []string{"sponsoring"}})
+	if err != nil {
+		// Said nothing about here: GraphQL may still answer, and a gap is
+		// only a gap once nothing has.
+		return nil, false, err
+	}
+	seen := make(map[string]bool)
+	for _, row := range declaredSponsorRow.Split(string(body), -1) {
+		// The date is what makes a block a sponsorship row.
+		if !declaredSponsorSince.MatchString(row) {
+			continue
+		}
+		// Both checks: validGitHubLogin alone accepts a name with a space
+		// in it, which no account has and a page could still print.
+		m := declaredSponsorWho.FindStringSubmatch(row)
+		if m == nil || !validGitHubLogin(m[2]) || !plainLogin(m[2]) {
+			continue
+		}
+		key := strings.ToLower(m[2])
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		logins = append(logins, m[2])
+	}
+	if n := declaredSponsorCount.FindStringSubmatch(declaredSpace.ReplaceAllString(string(body), " ")); n != nil {
+		// The page states the number itself, above the list. If the two
+		// disagree, the page changed shape and the list is not to be
+		// trusted as complete.
+		if stated, err := strconv.Atoi(n[1]); err == nil && stated != len(logins) {
+			t.Warn(d.Name(), "the page says this account sponsors %d, and %d could be read from it, so the list is incomplete or the page has changed shape", stated, len(logins))
+		}
+	}
+	return logins, true, nil
+}
+
+func (d Declared) sponsoringGraph(ctx context.Context, t *Task) (logins []string, total int, read bool) {
 	if ctx.Err() != nil {
 		return nil, 0, false
 	}
@@ -371,14 +435,11 @@ func (d Declared) sponsoring(ctx context.Context, t *Task) (logins []string, tot
 	case err != nil && ctx.Err() != nil:
 		return nil, 0, false
 	case err != nil && strings.Contains(err.Error(), "read:user"):
-		t.Warn(d.Name(), "the accounts this one sponsors were not read: telling a public sponsorship from a private one takes the read:user scope, "+
-			"which the token running this scan does not have. They are left out, not listed unchecked")
+		// Not a gap: the page below says the same thing without a scope.
 		return nil, 0, false
 	case err != nil:
-		t.Warn(d.Name(), "the accounts this one sponsors could not be read (%v), so their absence here means nothing", err)
 		return nil, 0, false
 	case res.Owner == nil || res.Owner.Sponsorships == nil:
-		t.Warn(d.Name(), "the accounts this one sponsors were not read: GitHub's GraphQL API answered without them")
 		return nil, 0, false
 	}
 
@@ -406,6 +467,43 @@ func (d Declared) sponsoring(ctx context.Context, t *Task) (logins []string, tot
 	}
 	return logins, len(logins), true
 }
+
+// sponsoring reads who the account sponsors publicly. The page is tried
+// first: it needs no token and no scope, and carries only public
+// sponsorships. GraphQL is the fallback, for the case where the page has
+// changed shape under us.
+func (d Declared) sponsoring(ctx context.Context, t *Task) (logins []string, total int, read bool) {
+	if ctx.Err() != nil {
+		return nil, 0, false
+	}
+	logins, ok, err := d.sponsoringPage(ctx, t)
+	if ok {
+		return logins, len(logins), true
+	}
+	if ctx.Err() != nil {
+		return nil, 0, false
+	}
+	if !t.Anonymous() {
+		if logins, total, ok := d.sponsoringGraph(ctx, t); ok {
+			return logins, total, true
+		}
+	}
+	// Neither way answered: now it is a gap.
+	t.Warn(d.Name(), "the accounts this one sponsors could not be read (%v), so their absence here means nothing", err)
+	return nil, 0, false
+}
+
+// The sponsoring tab's shape, measured on live pages. A row is a block of
+// the page's table that carries a sponsorship date; the account it names is
+// taken from the hovercard address, which GitHub writes on both a user and
+// an organization.
+var (
+	declaredSpace        = regexp.MustCompile(`\s+`)
+	declaredSponsorRow   = regexp.MustCompile(`<div class="d-table table-fixed`)
+	declaredSponsorSince = regexp.MustCompile(`(?i)Sponsoring\s+since`)
+	declaredSponsorWho   = regexp.MustCompile(`data-hovercard-url="/(users|orgs)/([^/"]+)/hovercard`)
+	declaredSponsorCount = regexp.MustCompile(`is sponsoring <strong>(\d+)</strong>`)
+)
 
 // declaredTag matches an HTML tag, to take the markup off emojiHTML.
 var declaredTag = regexp.MustCompile(`<[^>]*>`)
