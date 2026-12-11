@@ -310,6 +310,29 @@ type Activity struct {
 	Prov   Provenance `json:"_prov"`
 }
 
+// Mention is a public thread in which the account is named by somebody else:
+// an issue, a pull request or a discussion that the account did not open.
+//
+// It is the thread that is recorded, not the sentence. A search result says
+// that a thread mentions the account and does not say where in it or by
+// whom, so Author is who opened the thread and may not be who wrote the
+// mention. Excerpt, when the source gave one, is the passage that matched.
+type Mention struct {
+	// Kind is "issue", "pull_request" or "discussion".
+	Kind      string     `json:"kind"`
+	Repo      string     `json:"repo"`
+	Number    int        `json:"number"`
+	Title     string     `json:"title,omitempty"`
+	Author    string     `json:"author,omitempty"`
+	State     string     `json:"state,omitempty"`
+	Comments  int        `json:"comments,omitempty"`
+	Excerpt   string     `json:"excerpt,omitempty"`
+	CreatedAt time.Time  `json:"created_at"`
+	UpdatedAt time.Time  `json:"updated_at"`
+	URL       string     `json:"url"`
+	Prov      Provenance `json:"_prov"`
+}
+
 // RelationSignal is one measurable interaction channel between the target and
 // another account. Every signal keeps its raw Count so a reader can audit the
 // score instead of trusting it.
@@ -494,6 +517,7 @@ type Report struct {
 	Relations    []Relation         `json:"relations,omitempty"`
 	Starred      []Star             `json:"starred,omitempty"`
 	Activity     []Activity         `json:"recent_activity,omitempty"`
+	Mentions     []Mention          `json:"mentions,omitempty"`
 	Gists        []Gist             `json:"gists,omitempty"`
 	Stats        []Stat             `json:"stats,omitempty"`
 	Warnings     []Warning          `json:"warnings,omitempty"`

@@ -77,6 +77,10 @@ type Options struct {
 	// ReviewYears is how many of the most recent years are read for pull
 	// request reviews the account gave, one GraphQL call each.
 	ReviewYears int `json:"review_years"`
+	// MentionPages caps pages of 100 issues and pull requests read from the
+	// search for threads that mention the account. 0 turns the mentions
+	// collector off.
+	MentionPages int `json:"mention_pages"`
 	// CommentPages caps pages of 100 threads the account commented on.
 	CommentPages int `json:"comment_pages"`
 	// CoAuthorLookups caps how many co-author addresses are resolved to
@@ -117,6 +121,7 @@ func (o Options) Anonymous() Options {
 	clamp(&o.PRSearchPages, 1)
 	clamp(&o.StarPages, 1)
 	clamp(&o.ActivityPages, 1)
+	clamp(&o.MentionPages, 1)
 	clamp(&o.CommentPages, 1)
 	clamp(&o.CoAuthorLookups, 2)
 	// Reviews are GraphQL only, which an anonymous caller does not have.
@@ -147,6 +152,7 @@ func DefaultOptions() Options {
 
 		StarPages:       5,
 		ActivityPages:   3,
+		MentionPages:    2,
 		ReviewYears:     3,
 		CommentPages:    2,
 		CoAuthorLookups: 8,
@@ -497,6 +503,12 @@ func (t *Task) SetActivity(v []model.Activity) {
 	t.report.Activity = v
 }
 
+func (t *Task) SetMentions(v []model.Mention) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.report.Mentions = v
+}
+
 func (t *Task) SetRelations(v []model.Relation) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -613,6 +625,7 @@ func Pipeline() []Collector {
 		Emails{},
 		Stars{},
 		Activity{},
+		Mentions{},
 		Relations{},
 	}
 }

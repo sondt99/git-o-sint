@@ -385,6 +385,33 @@ function build(pen: Pen): Report {
       { kind: "star", repo: "acme-corp/platform", at: pen.time("2024-05-29T08:00:00Z"), _prov: prov("GET /users/{login}/events/public") },
       { kind: "issue", repo: "", at: pen.time("2024-05-28T08:00:00Z"), _prov: prov("GET /users/{login}/events/public") },
     ],
+    mentions: [
+      {
+        // Every part of this record is somebody else's text: the thread's
+        // title, the repository, the person who opened it, and the passage
+        // quoted from it.
+        kind: t("mention.kind", "discussion") as "discussion",
+        repo: t("mention.repo", "acme-corp/platform"),
+        number: 12,
+        title: t("mention.title", "Release notes"),
+        author: t("mention.author", "a-friend"),
+        excerpt: t("mention.excerpt", "Thanks @target for the report"),
+        comments: 4,
+        created_at: pen.time("2024-05-01T08:00:00Z"),
+        updated_at: pen.time("2024-05-02T08:00:00Z"),
+        url: pen.url("mention.url", "https://github.com/acme-corp/platform/discussions/12"),
+        _prov: prov("github.com/search?type=discussions", "inferred"),
+      },
+      {
+        kind: "issue",
+        repo: "acme-corp/platform",
+        number: 7,
+        created_at: pen.time("2024-04-01T08:00:00Z"),
+        updated_at: pen.time("2024-04-02T08:00:00Z"),
+        url: "https://github.com/acme-corp/platform/issues/7",
+        _prov: prov("GET /search/issues"),
+      },
+    ],
     gists: [
       {
         id: t("gist.id", "aa11bb22"),
@@ -421,6 +448,7 @@ const EMPTY: Report = {
 const FULL_COUNTS: Record<string, number> = {
   summary: 0,
   advisories: 2,
+  mentions: 2,
   relations: 3,
   orgs: 2,
   repos: 5,
@@ -501,6 +529,7 @@ describe("the section list", () => {
     expect(SECTIONS.map((s) => s.title)).toEqual([
       "Summary",
       "Advisories",
+      "Named by others",
       "Relationships",
       "Organizations",
       "Repositories",

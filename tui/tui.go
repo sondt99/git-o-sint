@@ -64,6 +64,7 @@ var panes = []pane{
 	{"relations", "Relations"},
 	{"starred", "Starred"},
 	{"activity", "Activity"},
+	{"mentions", "Mentions"},
 	{"identities", "Identities"},
 	{"keys", "Keys"},
 	{"warnings", "Gaps"},
@@ -509,6 +510,8 @@ func (m *uiModel) paneCount(key string) int {
 		return len(r.Starred)
 	case "activity":
 		return len(r.Activity)
+	case "mentions":
+		return len(r.Mentions)
 	case "identities":
 		return len(r.Identities)
 	case "keys":
@@ -732,6 +735,24 @@ func (m *uiModel) paneLines(key string) []string {
 				what += ": " + a.Detail
 			}
 			add("  %-11s %-34s %s", dayOf(a.At), what, a.Repo)
+		}
+
+	case "mentions":
+		if len(r.Mentions) > 0 {
+			add("%s", sMuted.Render("  public threads, opened by someone else, in which this account is named"))
+			add("")
+		}
+		add("%s", sHead.Render(fmt.Sprintf("  %-11s %-12s %-36s %-18s %s", "UPDATED", "KIND", "THREAD", "OPENED BY", "TITLE")))
+		for _, m := range r.Mentions {
+			kind := strings.ReplaceAll(m.Kind, "_", " ")
+			if m.Prov.Confidence == model.Inferred {
+				kind = sInferred.Render(fmt.Sprintf("%-12s", kind))
+			}
+			add("  %-11s %-12s %-36s %-18s %s", dayOf(m.UpdatedAt), kind,
+				fmt.Sprintf("%s#%d", m.Repo, m.Number), m.Author, oneLine(m.Title))
+			if m.Excerpt != "" {
+				add("%s", sMuted.Render("              "+oneLine(m.Excerpt)))
+			}
 		}
 
 	case "identities":

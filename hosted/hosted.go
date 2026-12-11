@@ -93,6 +93,7 @@ func Options() scan.Options {
 	c.RelationTop = 100
 	c.StarPages = 2
 	c.ActivityPages = 1
+	c.MentionPages = 1
 	c.ReviewYears = 2
 	c.CommentPages = 1
 	c.CoAuthorLookups = 4
@@ -432,6 +433,7 @@ func Clean(rep *model.Report) int {
 	rep.PRs = keep(rep.PRs, &dropped, func(v model.PullRequest) bool { return validRepo(v.Repo) })
 	rep.Releases = keep(rep.Releases, &dropped, func(v model.Release) bool { return validRepo(v.Repo) })
 	rep.Starred = keep(rep.Starred, &dropped, func(v model.Star) bool { return validRepo(v.Repo) && ValidTarget(v.Owner) })
+	rep.Mentions = keep(rep.Mentions, &dropped, func(v model.Mention) bool { return validRepo(v.Repo) })
 	if rep.Plan != nil {
 		// The plan is rewritten by every step from the server's own options.
 		// The one part carried over is the list of collectors, and only real

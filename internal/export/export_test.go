@@ -169,6 +169,7 @@ func TestEverySectionWritesItsHeaderAndRows(t *testing.T) {
 		Starred:    []model.Star{{Repo: "acme-corp/app"}},
 		Activity:   []model.Activity{{Kind: "PushEvent", At: when}},
 		Releases:   []model.Release{{Repo: "octocat/one", TagName: "v1.0.0", PublishedAt: when}},
+		Mentions:   []model.Mention{{Kind: "discussion", Repo: "acme-corp/app", Number: 12, Author: "a-friend", UpdatedAt: when}},
 		Identities: []model.Identity{{Login: "octocat-alt", Pivot: "email", UserID: 42}},
 		Keys:       []model.Key{{Kind: "ssh", Fingerprint: "SHA256:abc", CreatedAt: &when}},
 		Warnings:   []model.Warning{{Collector: "repos", Message: "capped", At: when}},

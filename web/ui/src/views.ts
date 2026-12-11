@@ -30,6 +30,7 @@ export interface Section {
 export const SECTIONS: Section[] = [
   { key: "summary", title: "Summary", count: () => 0 },
   { key: "advisories", title: "Advisories", count: (r) => r.advisories?.length ?? 0, csv: "advisories" },
+  { key: "mentions", title: "Named by others", count: (r) => r.mentions?.length ?? 0, csv: "mentions" },
   { key: "relations", title: "Relationships", count: (r) => r.relations?.length ?? 0, csv: "relations" },
   { key: "orgs", title: "Organizations", count: (r) => r.orgs?.length ?? 0, csv: "orgs" },
   { key: "repos", title: "Repositories", count: (r) => r.repos?.length ?? 0, csv: "repos" },
@@ -303,6 +304,8 @@ export function renderSection(key: string, report: Report, layout: Layout): stri
       return commits(report, layout);
     case "prs":
       return pullRequests(report, layout);
+    case "mentions":
+      return mentions(report, layout);
     case "releases":
       return releases(report, layout);
     case "starred":
@@ -768,6 +771,56 @@ function activity(r: Report, layout: Layout): string {
           layout,
         )
       : nothing("No recent public events. The account has been quiet in public lately, or this scan did not read the feed."))
+  );
+}
+
+const MENTION_KINDS: Record<string, string> = {
+  issue: "Issue",
+  pull_request: "Pull request",
+  discussion: "Discussion",
+};
+
+function mentions(r: Report, layout: Layout): string {
+  const rows: Row[] = (r.mentions ?? []).map((m) => ({
+    prov: m._prov,
+    cells: [
+      raw(
+        `${link(m.url, `${m.repo}#${m.number}`, "data")}${
+          m.title ? `<div class="mt-0.5 font-normal">${escapeHtml(m.title)}</div>` : ""
+        }${
+          // Somebody else's words, quoted only as far as it takes to show
+          // the account being named.
+          m.excerpt
+            ? `<blockquote class="mt-1.5 border-l-2 border-rule pl-2.5 text-sm font-normal leading-relaxed text-ink-soft">${escapeHtml(m.excerpt)}</blockquote>`
+            : ""
+        }`,
+      ),
+      text(MENTION_KINDS[m.kind] ?? sentence(m.kind)),
+      raw(m.author ? github(m.author, m.author) : "", !m.author),
+      code(day(m.updated_at)),
+    ],
+  }));
+  return (
+    heading(
+      "Named by others",
+      "Public threads, opened by someone else, in which this account is named: a maintainer's thanks, a credit for a finding, a request for a review.",
+      {
+        label: "How to read this",
+        body: "The thread is what is listed. A search result does not say where in a thread the account is named or by whom, so the person shown opened the thread and is not always the one who wrote the mention. Issues and pull requests come from GitHub's own index of mentions. Discussions have no such index: they are found by their text, and are marked as inferred unless the passage that matched addresses the account by name.",
+      },
+    ) +
+    (rows.length
+      ? ledger(
+          [
+            { label: "Thread", role: "title" },
+            { label: "Kind", role: "aside", width: "7.5rem" },
+            { label: "Opened by", role: "fact", short: "by", width: "10rem" },
+            { label: "Last activity", role: "plain", width: "7.5rem" },
+          ],
+          rows,
+          layout,
+        )
+      : nothing("No public thread opened by someone else names this account, as far as this scan read."))
   );
 }
 

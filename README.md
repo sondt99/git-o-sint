@@ -56,7 +56,7 @@ Only gaps are counted in the summary. `gosint scan --format csv --section warnin
 |---|---|
 | `profile` | Identity, social links, SSH and GPG keys with their bound addresses, gists |
 | `orgs` | Public organizations and their public repositories, plus organizations **inferred** from the commit trail |
-| `repos` | Every owned public repository including forks and archived, with full metadata |
+| `repos` | Every owned public repository including forks and archived, with full metadata. Repositories the account was only added to are listed apart, as a collaborator, and are not counted as its own |
 | `contribs` | Yearly commit, pull request, review and issue volume, including repositories the account does not own |
 | `releases` | Tags and releases the account personally cut |
 | `commits` | Commit detail across repositories, counted once per hash |
@@ -65,6 +65,7 @@ Only gaps are counted in the summary. `gosint scan --format csv --section warnin
 | `emails` | Addresses read from commits, GPG keys and the profile, plus leads to possible other accounts |
 | `stars` | What the account starred, each with the date it was starred |
 | `activity` | Recent public events: a window of days or weeks, never a history |
+| `mentions` | Public threads, opened by someone else, that **name the account**: a maintainer's thanks, a credit for a finding, a request for a review. Issues and pull requests come from GitHub's index of mentions. Discussions have no such index and are found by their text, with the passage that matched. Works with no token |
 | `relations` | Ranked interaction strength with every other account the scan touched |
 
 The web report also draws four charts from that data: when the account commits by weekday and hour, public and private activity by year, the languages it writes in, and stars given month by month.

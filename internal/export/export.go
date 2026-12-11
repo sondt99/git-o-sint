@@ -120,6 +120,7 @@ const (
 	SectionIdentities CSVSection = "identities"
 	SectionKeys       CSVSection = "keys"
 	SectionWarnings   CSVSection = "warnings"
+	SectionMentions   CSVSection = "mentions"
 )
 
 // csvTable is one section laid out as a table: its column names, and the
@@ -267,6 +268,16 @@ var csvTables = []csvTable{
 					bits = itoa(v.BitLength)
 				}
 				out = append(out, []string{v.Kind, id, v.Algorithm, bits, v.Fingerprint, strings.Join(v.Emails, "|"), dp(v.CreatedAt)})
+			}
+			return out
+		}},
+	{SectionMentions,
+		// "opened_by" is who opened the thread, which is not always who
+		// wrote the mention: a search result does not say.
+		[]string{"kind", "repo", "number", "title", "opened_by", "state", "comments", "created_at", "updated_at", "confidence", "excerpt", "url"},
+		func(r *model.Report) (out [][]string) {
+			for _, v := range r.Mentions {
+				out = append(out, []string{v.Kind, v.Repo, itoa(v.Number), v.Title, v.Author, v.State, itoa(v.Comments), d(v.CreatedAt), d(v.UpdatedAt), string(v.Prov.Confidence), v.Excerpt, v.URL})
 			}
 			return out
 		}},
@@ -497,6 +508,30 @@ func Markdown(w io.Writer, r *model.Report) error {
 				v.Rank, account, v.Score, v.Strength(), sig["co_author"], sig["co_contributor"],
 				sig["pr_into_their_repo"], sig["reviewed_their_pr"], sig["commented_on_their_thread"],
 				sig["shared_org"], sig["starred_their_repos"], sig["target_starred_their_repos"], follow)
+		}
+		p("")
+	}
+
+	if len(r.Mentions) > 0 {
+		p("## Named by others (%d threads)", len(r.Mentions))
+		p("")
+		p("Public threads, opened by someone else, in which this account is named. The thread is what is listed: a search result does not say where in it the account is named or by whom, so \"opened by\" is not always who wrote the mention. A discussion is found by its text, and is marked inferred unless the passage that matched addresses the account by name.")
+		p("")
+		const shown = 40
+		for i, m := range r.Mentions {
+			if i == shown {
+				p("- and %d more, all of them in the JSON and CSV output", len(r.Mentions)-shown)
+				break
+			}
+			kind := strings.ReplaceAll(m.Kind, "_", " ")
+			line := fmt.Sprintf("- %s %s#%d, opened by %s, %s: %s", kind, escape(m.Repo), m.Number, escape(m.Author), d(m.UpdatedAt), escape(m.Title))
+			if m.Prov.Confidence == model.Inferred {
+				line += " _(inferred: a text match)_"
+			}
+			p("%s", line)
+			if m.Excerpt != "" {
+				p("  - \"%s\"", escape(m.Excerpt))
+			}
 		}
 		p("")
 	}

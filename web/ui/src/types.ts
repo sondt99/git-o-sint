@@ -201,6 +201,27 @@ export interface Activity {
   _prov: Provenance;
 }
 
+/**
+ * A public thread, opened by someone else, in which the account is named.
+ * The thread is what is recorded: `author` opened it and may not be who wrote
+ * the mention.
+ */
+export interface Mention {
+  kind: "issue" | "pull_request" | "discussion";
+  repo: string;
+  number: number;
+  title?: string;
+  author?: string;
+  state?: string;
+  comments?: number;
+  /** The passage that matched, when the source gave one. */
+  excerpt?: string;
+  created_at: string;
+  updated_at: string;
+  url: string;
+  _prov: Provenance;
+}
+
 export interface Stat {
   label: string;
   value: number;
@@ -300,6 +321,7 @@ export interface Report {
   relations?: Relation[];
   starred?: Star[];
   recent_activity?: Activity[];
+  mentions?: Mention[];
   gists?: Gist[];
   stats?: Stat[];
   warnings?: Warning[];
