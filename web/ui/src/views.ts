@@ -8,6 +8,7 @@ import {
   subject,
   uniq,
 } from "./format";
+import { languages, rhythm, starTimeline, yearly } from "./charts";
 import type { Provenance, Relation, Report } from "./types";
 
 /**
@@ -36,6 +37,8 @@ export const SECTIONS: Section[] = [
   { key: "commits", title: "Commits", count: (r) => r.commits?.length ?? 0, csv: "commits" },
   { key: "prs", title: "Pull requests", count: (r) => r.pull_requests?.length ?? 0, csv: "prs" },
   { key: "releases", title: "Releases", count: (r) => r.releases?.length ?? 0 },
+  { key: "starred", title: "Starred", count: (r) => r.starred?.length ?? 0 },
+  { key: "activity", title: "Recent activity", count: (r) => r.recent_activity?.length ?? 0 },
   { key: "emails", title: "Email addresses", count: (r) => r.emails?.length ?? 0, csv: "emails" },
   { key: "identities", title: "Other accounts", count: (r) => r.identities?.length ?? 0 },
   { key: "keys", title: "Published keys", count: (r) => r.keys?.length ?? 0 },
@@ -288,6 +291,10 @@ export function renderSection(key: string, report: Report, layout: Layout): stri
       return pullRequests(report, layout);
     case "releases":
       return releases(report, layout);
+    case "starred":
+      return starred(report, layout);
+    case "activity":
+      return activity(report, layout);
     case "emails":
       return emails(report, layout);
     case "identities":
@@ -322,7 +329,14 @@ function summary(r: Report, layout: Layout): string {
   }
 
   const statRows: Row[] = (r.stats ?? []).map((s) => ({
-    cells: [text(sentence(s.label)), count(s.value), text(sentence(s.note ?? ""))],
+    cells: [
+      // A counter may carry a word as well as a number: "Top language Python".
+      s.text
+        ? raw(`${escapeHtml(sentence(s.label))} <span class="font-medium">${escapeHtml(s.text)}</span>`)
+        : text(sentence(s.label)),
+      count(s.value),
+      text(sentence(s.note ?? "")),
+    ],
   }));
   // A zero is a finding here, so counts are never treated as blank.
   for (const row of statRows) {
@@ -345,6 +359,7 @@ function summary(r: Report, layout: Layout): string {
           </dl>`
         : ""
     }
+    ${rhythm(r)}
     ${
       statRows.length
         ? `<div class="max-w-[60rem]"><h3 class="mb-3 text-base font-semibold">What the scan counted</h3>${ledger(
@@ -427,8 +442,11 @@ function relations(r: Report, layout: Layout): string {
         count(sig["co_author"]),
         count(sig["co_contributor"]),
         count(sig["pr_into_their_repo"]),
+        count(sig["reviewed_their_pr"]),
+        count(sig["commented_on_their_thread"]),
         count(sig["shared_org"]),
         count(sig["starred_their_repos"]),
+        count(sig["target_starred_their_repos"]),
         text(follow),
       ],
     };
@@ -439,7 +457,7 @@ function relations(r: Report, layout: Layout): string {
       "Ranked by a score built from measured interactions. It is a weighted sum, not a measurement of a real relationship, and every count behind it is shown so it can be recomputed or disputed.",
       {
         label: "How the score is worked out",
-        body: "Each interaction adds a fixed weight. A commit written together adds 12, following each other 10, a pull request into their repository 6, a repository both committed to 5, a shared organization 4, a one way follow 3, and a star 1. Strength is read straight off the score: 40 or more is strong, 20 moderate, 10 weak. Ten is where weak begins because following each other, with no measured work together, scores exactly that.",
+        body: "Each interaction adds a fixed weight. A commit written together adds 12, following each other 10, a pull request into their repository 6, a review of their pull request 6, a repository both committed to 5, a shared organization 4, a one way follow 3, a comment on a thread they opened 2, and a star in either direction 1. Strength is read straight off the score: 40 or more is strong, 20 moderate, 10 weak. Ten is where weak begins because following each other, with no measured work together, scores exactly that.",
       },
     ) +
     (rows.length
@@ -452,8 +470,11 @@ function relations(r: Report, layout: Layout): string {
             { label: "Co-authored", role: "fact", num: true },
             { label: "Shared repos", role: "fact", num: true },
             { label: "Pull requests", role: "fact", num: true },
+            { label: "Reviews", role: "fact", num: true },
+            { label: "Threads", role: "fact", num: true },
             { label: "Shared orgs", role: "fact", num: true },
-            { label: "Stars", role: "fact", num: true },
+            { label: "Stars from them", role: "fact", num: true },
+            { label: "Stars to them", role: "fact", num: true },
             { label: "Follow", role: "plain" },
           ],
           rows,
@@ -507,12 +528,15 @@ function repos(r: Report, layout: Layout): string {
         text(relation),
         text(x.language),
         code(day(x.pushed_at)),
-        text(flags),
+        // A repository known only by name says so, instead of showing blank
+        // stars and dates that could be read as zero and never.
+        text(x.partial ? "details not read" : flags),
       ],
     };
   });
   return (
     heading("Repositories", "Owned, organization and contributed repositories, most starred first. Private repositories are never included.") +
+    languages(r) +
     (rows.length
       ? ledger(
           [
@@ -533,12 +557,11 @@ function repos(r: Report, layout: Layout): string {
 function contributions(r: Report, layout: Layout): string {
   const years = [...(r.contributions ?? [])].sort((a, b) => b.year - a.year);
   const hidden = years.reduce((sum, c) => sum + (c.private_contributions || 0), 0);
-  const peak = Math.max(1, ...years.map((c) => c.commits));
   const rows: Row[] = years.map((c) => ({
     prov: c._prov,
     cells: [
       raw(`<span class="data">${c.year}</span>`),
-      raw(`${bar((c.commits / peak) * 100, "ink")} <span class="data ml-1.5">${num(c.commits)}</span>`),
+      count(c.commits),
       count(c.prs),
       count(c.reviews),
       count(c.issues),
@@ -551,11 +574,12 @@ function contributions(r: Report, layout: Layout): string {
     : "Yearly volume from the contributions calendar, which also covers repositories this account does not own.";
   return (
     heading("Contributions by year", note) +
+    yearly(r) +
     (rows.length
       ? ledger(
           [
             { label: "Year", role: "title" },
-            { label: "Commits", role: "aside", num: true, width: "11rem", short: "commits" },
+            { label: "Commits", role: "aside", num: true, short: "commits" },
             { label: "Pull requests", role: "fact", num: true },
             { label: "Reviews", role: "fact", num: true },
             { label: "Issues", role: "fact", num: true },
@@ -662,6 +686,72 @@ function releases(r: Report, layout: Layout): string {
   );
 }
 
+function starred(r: Report, layout: Layout): string {
+  const rows: Row[] = (r.starred ?? []).map((s) => ({
+    prov: s._prov,
+    cells: [
+      raw(github(s.repo, s.repo)),
+      code(day(s.starred_at)),
+      text(s.language),
+      count(s.stargazers_count),
+    ],
+  }));
+  return (
+    heading(
+      "What this account starred",
+      "Newest first, each with the day it was starred. One star says little; the dates show what the account was reading about and when, and whose work it keeps coming back to.",
+    ) +
+    starTimeline(r) +
+    (rows.length
+      ? ledger(
+          [
+            { label: "Repository", role: "title" },
+            { label: "Starred on", role: "aside" },
+            { label: "Language", role: "plain" },
+            { label: "Stars", role: "fact", num: true, short: "stars" },
+          ],
+          rows,
+          layout,
+        )
+      : nothing("No starred repositories were read. Either the account has starred nothing in public, or this scan did not look."))
+  );
+}
+
+function activity(r: Report, layout: Layout): string {
+  const list = r.recent_activity ?? [];
+  const rows: Row[] = list.map((a) => ({
+    prov: a._prov,
+    cells: [
+      text(a.detail ? `${sentence(a.kind)}: ${a.detail}` : sentence(a.kind)),
+      code(day(a.at)),
+      raw(a.repo ? github(a.repo, a.repo) : "", !a.repo),
+    ],
+  }));
+  const first = list.at(-1);
+  const last = list[0];
+  const span =
+    first && last
+      ? ` These ${num(list.length)} events run from ${day(first.at)} to ${day(last.at)}.`
+      : "";
+  return (
+    heading(
+      "Recent public activity",
+      `A window, not a history: GitHub keeps only the newest few hundred events, which for a busy account is a matter of days.${span}`,
+    ) +
+    (rows.length
+      ? ledger(
+          [
+            { label: "What happened", role: "title" },
+            { label: "When", role: "aside" },
+            { label: "Repository", role: "plain" },
+          ],
+          rows,
+          layout,
+        )
+      : nothing("No recent public events. The account has been quiet in public lately, or this scan did not read the feed."))
+  );
+}
+
 function emails(r: Report, layout: Layout): string {
   const rows: Row[] = (r.emails ?? []).map((e) => ({
     prov: e._prov,
@@ -706,7 +796,7 @@ function identities(r: Report, layout: Layout): string {
   return (
     heading(
       "Possible other accounts",
-      "A matching name is a lead, not an identity, and is marked dashed. Only a matching address is treated as confirmed, because GitHub itself resolved that address to the account.",
+      "Every one of these is a lead, not an identity. A name can be shared, and the address on a profile is whatever its owner typed: several accounts can publish the same one. The strongest case is a commit carrying another account's permanent number.",
     ) +
     (rows.length
       ? ledger(

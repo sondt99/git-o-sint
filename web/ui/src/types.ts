@@ -46,6 +46,8 @@ export interface Repo {
   created_at: string;
   pushed_at: string;
   relation: string;
+  /** Only the name is known: stars, language and dates were never fetched. */
+  partial?: boolean;
   _prov: Provenance;
 }
 
@@ -181,10 +183,30 @@ export interface Relation {
   _prov: Provenance;
 }
 
+export interface Star {
+  repo: string;
+  owner: string;
+  starred_at: string;
+  language?: string;
+  stargazers_count: number;
+  _prov: Provenance;
+}
+
+export interface Activity {
+  kind: string;
+  repo: string;
+  at: string;
+  detail?: string;
+  _prov: Provenance;
+}
+
 export interface Stat {
   label: string;
   value: number;
+  /** A value that is not a number, such as a language name. */
+  text?: string;
   note?: string;
+  collector?: string;
 }
 
 export interface Warning {
@@ -224,6 +246,8 @@ export interface Report {
   social?: SocialAccount[];
   identities?: Identity[];
   relations?: Relation[];
+  starred?: Star[];
+  recent_activity?: Activity[];
   gists?: Gist[];
   stats?: Stat[];
   warnings?: Warning[];
@@ -239,6 +263,8 @@ export interface Meta {
   deep?: boolean;
   server_token?: boolean;
   anonymous_ok?: boolean;
+  /** The server can run a scan one collector at a time. */
+  steps?: boolean;
   max_duration_s?: number;
   notice?: string;
   whoami?: string;

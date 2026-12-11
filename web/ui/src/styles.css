@@ -30,6 +30,15 @@
   --color-good: #1e6b47;
   --color-caution: #8a5a00;
 
+  /* Chart colours. Validated, not chosen by eye: one hue for every mark, a
+     four step ramp for the heat grid, and a grey for what cannot be seen. */
+  --color-chart: #1b4fd8;
+  --color-chart-hidden: #767d8c;
+  --color-heat-1: #8ea4ec;
+  --color-heat-2: #6483e6;
+  --color-heat-3: #3d63dd;
+  --color-heat-4: #153bb0;
+
   --font-sans: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 }
@@ -48,6 +57,15 @@
     --color-alert: #e8705f;
     --color-good: #5fc294;
     --color-caution: #d1a24a;
+    /* The dark steps are selected, not flipped. The blue this theme uses for
+       text measured too light to use as a filled mark. */
+    --color-chart: #5b82f0;
+    --color-chart-hidden: #6d7585;
+    --color-heat-1: #3d55a8;
+    --color-heat-2: #5271d6;
+    --color-heat-3: #7493f7;
+    --color-heat-4: #a9bdff;
+
   }
 }
 
@@ -64,6 +82,15 @@
   --color-alert: #e8705f;
   --color-good: #5fc294;
   --color-caution: #d1a24a;
+  /* The dark steps are selected, not flipped. The blue this theme uses for
+     text measured too light to use as a filled mark. */
+  --color-chart: #5b82f0;
+  --color-chart-hidden: #6d7585;
+  --color-heat-1: #3d55a8;
+  --color-heat-2: #5271d6;
+  --color-heat-3: #7493f7;
+  --color-heat-4: #a9bdff;
+
 }
 
 @layer base {
@@ -430,6 +457,211 @@
       min-height: 2.75rem;
       align-items: center;
     }
+  }
+}
+
+@layer components {
+  /* ---- shared chart paints ---- */
+  .paint-a {
+    background: var(--color-chart);
+  }
+  /* What exists but cannot be read, drawn the way the margin mark draws it. */
+  .paint-hidden {
+    background: repeating-linear-gradient(
+      -45deg,
+      var(--color-chart-hidden) 0 2px,
+      transparent 2px 5px
+    );
+    outline: 1px solid var(--color-chart-hidden);
+    outline-offset: -1px;
+  }
+  .key {
+    display: inline-block;
+    width: 0.75rem;
+    height: 0.75rem;
+    border-radius: 2px;
+  }
+
+  /* ---- heat grid: weekday by hour ---- */
+  .heat {
+    display: grid;
+    grid-template-columns: 2.1rem repeat(24, minmax(0, 1fr));
+    gap: 2px;
+    max-width: 44rem;
+  }
+  .heat-cell {
+    aspect-ratio: 1;
+    border-radius: 2px;
+    background: var(--color-paper-sunk);
+  }
+  .heat-cell:hover {
+    outline: 2px solid var(--color-ink);
+    outline-offset: 1px;
+  }
+  .heat-cell[data-l="1"],
+  .heat-key[data-l="1"] {
+    background: var(--color-heat-1);
+  }
+  .heat-cell[data-l="2"],
+  .heat-key[data-l="2"] {
+    background: var(--color-heat-2);
+  }
+  .heat-cell[data-l="3"],
+  .heat-key[data-l="3"] {
+    background: var(--color-heat-3);
+  }
+  .heat-cell[data-l="4"],
+  .heat-key[data-l="4"] {
+    background: var(--color-heat-4);
+  }
+  .heat-day,
+  .heat-hour {
+    font-size: 0.6875rem;
+    line-height: 1;
+    color: var(--color-ink-soft);
+    align-self: center;
+  }
+  .heat-hour {
+    padding-bottom: 0.15rem;
+  }
+  .heat-key {
+    display: inline-block;
+    width: 0.7rem;
+    height: 0.7rem;
+    border-radius: 2px;
+    background: var(--color-paper-sunk);
+  }
+
+  /* ---- columns ---- */
+  .cols {
+    max-width: 52rem;
+    padding-left: 2.25rem;
+  }
+  .cols-plot {
+    position: relative;
+    height: 10.5rem;
+  }
+  .grid-line {
+    position: absolute;
+    left: 0;
+    right: 0;
+    border-top: 1px solid var(--color-rule-soft);
+  }
+  .grid-line > span {
+    position: absolute;
+    right: 100%;
+    top: -0.45rem;
+    padding-right: 0.4rem;
+    font-size: 0.6875rem;
+    line-height: 1;
+    color: var(--color-ink-soft);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .cols-bars,
+  .cols-ticks {
+    display: grid;
+    grid-template-columns: repeat(var(--n), minmax(0, 1fr));
+  }
+  .cols-bars {
+    position: absolute;
+    inset: 0;
+  }
+  .col {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    align-items: center;
+    /* The gap between stacked segments, in the colour of the page. */
+    gap: 2px;
+    min-width: 0;
+    height: 100%;
+    cursor: default;
+  }
+  .col:hover .seg,
+  .col:focus-visible .seg {
+    filter: brightness(1.18);
+  }
+  .seg {
+    display: block;
+    /* Never fill the slot: a bar is at most 24px and leaves air beside it. */
+    width: min(24px, calc(100% - 2px));
+    min-height: 1px;
+  }
+  .seg-cap {
+    border-radius: 4px 4px 0 0;
+  }
+  .col-value {
+    font-size: 0.6875rem;
+    line-height: 1;
+    color: var(--color-ink);
+    margin-bottom: 1px;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+  .col-tick {
+    padding-top: 0.35rem;
+    font-size: 0.6875rem;
+    line-height: 1;
+    color: var(--color-ink-soft);
+    text-align: center;
+    white-space: nowrap;
+    overflow: visible;
+  }
+
+  /* ---- ranked bars ---- */
+  .rank {
+    display: grid;
+    grid-template-columns: minmax(5rem, max-content) minmax(0, 1fr) max-content;
+    column-gap: 0.75rem;
+    row-gap: 0.5rem;
+    align-items: center;
+    max-width: 40rem;
+    font-size: 0.875rem;
+  }
+  .rank-name {
+    overflow-wrap: anywhere;
+  }
+  .rank-track {
+    display: flex;
+    align-items: center;
+    height: 1.5rem;
+  }
+  .rank-bar {
+    display: block;
+    height: 12px;
+    border-radius: 0 4px 4px 0;
+  }
+  .rank-track:hover .rank-bar,
+  .rank-track:focus-visible .rank-bar {
+    filter: brightness(1.18);
+  }
+  .rank-value {
+    color: var(--color-ink-soft);
+    font-variant-numeric: tabular-nums;
+    text-align: right;
+  }
+
+  /* ---- the one tooltip ---- */
+  .chart-tip {
+    position: fixed;
+    z-index: 50;
+    pointer-events: none;
+    max-width: 16rem;
+    padding: 0.4rem 0.6rem;
+    background: var(--color-ink);
+    color: var(--color-paper);
+    font-size: 0.8125rem;
+    line-height: 1.35;
+    border-radius: 3px;
+  }
+  .chart-tip > strong {
+    display: block;
+    font-weight: 600;
+  }
+  .chart-tip > span {
+    opacity: 0.85;
   }
 }
 

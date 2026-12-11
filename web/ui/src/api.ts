@@ -181,6 +181,71 @@ export async function scanHosted(
   return body.report;
 }
 
+export interface StepResult {
+  collector: string;
+  /** The collector to run next, empty when the scan is finished. */
+  next: string;
+  took_ms: number;
+  report: Report;
+}
+
+/** A step that failed, with the status so the caller can tell a refusal from a hiccup. */
+export class StepError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
+    this.name = "StepError";
+  }
+}
+
+/**
+ * Runs one collector on the server and returns the report so far.
+ *
+ * A serverless function cannot stream and remembers nothing between calls, so
+ * the page holds the report and hands it back with each step. That is what
+ * lets a hosted scan show real progress, and it gives every collector the
+ * platform's full time limit to itself.
+ */
+export async function stepHosted(
+  target: string,
+  collector: string,
+  token: string,
+  report: Report | null,
+  signal: AbortSignal,
+): Promise<StepResult> {
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (token) headers["X-GitHub-Token"] = token;
+
+  let res: Response;
+  try {
+    res = await fetch(
+      `/api/step?target=${encodeURIComponent(target)}&collector=${encodeURIComponent(collector)}`,
+      { method: "POST", headers, body: report ? JSON.stringify({ report }) : "", signal },
+    );
+  } catch (error) {
+    if (signal.aborted) throw new ScanCancelled();
+    throw new StepError(
+      `could not reach the server (${error instanceof Error ? error.message : String(error)})`,
+      0,
+    );
+  }
+
+  let body: Partial<StepResult> & { error?: string };
+  try {
+    body = (await res.json()) as Partial<StepResult> & { error?: string };
+  } catch {
+    throw new StepError(
+      res.status === 504 ? "it ran past the server's time limit" : `the server answered ${res.status}`,
+      res.status,
+    );
+  }
+  if (!res.ok) throw new StepError(body.error ?? `the server answered ${res.status}`, res.status);
+  if (!body.report) throw new StepError("the server returned no report", res.status);
+  return body as StepResult;
+}
+
 /* ----------------------------------------------------------- downloads -- */
 
 function saveBlob(blob: Blob, filename: string): void {

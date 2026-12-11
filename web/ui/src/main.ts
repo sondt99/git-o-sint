@@ -9,10 +9,13 @@ import {
   loadToken,
   scanHosted,
   scanLocal,
+  stepHosted,
+  StepError,
   storeToken,
 } from "./api";
 import type { ScanProgress } from "./api";
 import { clock, duration, escapeHtml, num } from "./format";
+import { wireCharts } from "./charts";
 import { SECTIONS, renderSection, sectionByKey } from "./views";
 import type { Layout } from "./views";
 import type { Meta, QuotaBucket, Report } from "./types";
@@ -47,6 +50,11 @@ const byId = <T extends HTMLElement>(id: string): T | null =>
 
 function hosted(): boolean {
   return state.meta.mode === "hosted";
+}
+
+/** True when the server can only answer a whole scan in one request, with nothing to show meanwhile. */
+function oneShot(): boolean {
+  return hosted() && !state.meta.steps;
 }
 
 function asksForToken(): boolean {
@@ -172,7 +180,7 @@ function mountScanning(note: string): void {
       </h1>
       <div class="mt-7 h-0.5 w-full overflow-hidden bg-rule-soft" role="progressbar" aria-label="Scan progress"
         aria-valuemin="0" aria-valuemax="100" id="bar-track">
-        <div id="bar" class="h-full bg-signal ${hosted() ? "sweep w-1/4" : "transition-[width] duration-300"}"${hosted() ? "" : ' style="width:0%"'}></div>
+        <div id="bar" class="h-full bg-signal ${oneShot() ? "sweep w-1/4" : "transition-[width] duration-300"}"${oneShot() ? "" : ' style="width:0%"'}></div>
       </div>
       <p id="scan-status" class="mt-4 max-w-[60ch] text-[0.9375rem] leading-relaxed text-ink-soft" aria-live="polite">${escapeHtml(note)}</p>
       <ol id="scan-log" class="mt-5 space-y-1.5 text-sm"></ol>
@@ -182,12 +190,34 @@ function mountScanning(note: string): void {
   byId("cancel")?.addEventListener("click", () => cancelScan?.());
 }
 
+/**
+ * Collectors are named for the code. The log is read by people, so each line
+ * is labelled with the same words the report's own sections use.
+ */
+const STEP_LABELS: Record<string, string> = {
+  profile: "Profile",
+  orgs: "Organizations",
+  repos: "Repositories",
+  contribs: "Contributions",
+  releases: "Releases",
+  commits: "Commits",
+  prs: "Pull requests",
+  advisories: "Advisories",
+  emails: "Email addresses",
+  stars: "Starred",
+  activity: "Recent activity",
+  relations: "Relationships",
+  runner: "Scan",
+  scan: "Scan",
+};
+
 function logProgress(event: ScanProgress): void {
   const log = byId("scan-log");
   if (log) {
     const item = document.createElement("li");
     item.className = `flex gap-4${event.error ? " text-alert" : ""}`;
-    item.innerHTML = `<span class="data w-24 shrink-0 text-ink-soft">${escapeHtml(event.collector)}</span>
+    const label = STEP_LABELS[event.collector] ?? event.collector;
+    item.innerHTML = `<span class="w-32 shrink-0 text-ink-soft">${escapeHtml(label)}</span>
       <span class="min-w-0 [overflow-wrap:anywhere]">${escapeHtml(event.message)}</span>`;
     log.append(item);
     while (log.children.length > 12) log.firstElementChild?.remove();
@@ -294,6 +324,8 @@ function mountDossier(report: Report): void {
     </div>
   </div>`;
 
+  const paneEl = byId("pane");
+  if (paneEl) wireCharts(paneEl);
   byId("home")?.addEventListener("click", newScan);
   byId("restart")?.addEventListener("click", newScan);
   byId("restart-top")?.addEventListener("click", newScan);
@@ -438,7 +470,9 @@ async function startScan(): Promise<void> {
 
   try {
     let report: Report;
-    if (hosted()) {
+    if (hosted() && state.meta.steps) {
+      report = await scanInSteps(target, token);
+    } else if (hosted()) {
       const anonymous = !token && !state.meta.server_token;
       const started = Date.now();
       const line = (seconds: number) =>
@@ -479,6 +513,111 @@ async function startScan(): Promise<void> {
     window.clearInterval(ticker);
     cancelScan = null;
   }
+}
+
+/** What a collector found, said in a few words for the scan log. */
+function found(collector: string, r: Report, anonymous: boolean): string {
+  const n = (list: unknown[] | undefined, one: string, many: string) => {
+    const count = list?.length ?? 0;
+    return `${num(count)} ${count === 1 ? one : many}`;
+  };
+  switch (collector) {
+    case "profile":
+      return r.profile?.name ? `found ${r.profile.name}` : "profile read";
+    case "orgs":
+      return n(r.orgs, "organization", "organizations");
+    case "repos":
+      return n(r.repos, "repository", "repositories");
+    case "contribs":
+      if (r.contributions?.length) return `${num(r.contributions.length)} years of contributions`;
+      // Empty for a reason worth saying: this history exists only in
+      // GraphQL, which GitHub does not open to a caller with no token.
+      return anonymous ? "skipped, it needs a token" : "no contribution history";
+    case "releases":
+      return n(r.releases, "release", "releases");
+    case "commits":
+      return n(r.commits, "commit", "commits");
+    case "prs":
+      return n(r.pull_requests, "pull request", "pull requests");
+    case "advisories":
+      return n(r.advisories, "advisory", "advisories");
+    case "emails":
+      return n(r.emails, "address", "addresses");
+    case "stars":
+      return n(r.starred, "starred repository", "starred repositories");
+    case "activity":
+      return n(r.recent_activity, "recent event", "recent events");
+    case "relations":
+      return n(r.relations, "relationship", "relationships");
+    default:
+      return "done";
+  }
+}
+
+/**
+ * Runs a hosted scan one collector at a time.
+ *
+ * Each step is its own request, so the log below is real: a line appears when
+ * a collector actually returns. A step that fails after the first does not end
+ * the scan. The gap is written into the report and the next collector runs,
+ * because a report missing one section is worth more than no report.
+ */
+async function scanInSteps(target: string, token: string): Promise<Report> {
+  const names = state.meta.collectors;
+  const anonymous = !token && !state.meta.server_token;
+  const started = Date.now();
+  let step = 0;
+  const line = (at: number) =>
+    `${anonymous ? "Scanning without a token, on a reduced plan. " : ""}Step ${Math.min(at + 1, names.length)} of ${names.length}. ${clock(Math.round((Date.now() - started) / 1000))} so far.`;
+  // Called by the clock and again the moment a step returns, so the count
+  // never lags a second behind the log line that just appeared.
+  const refreshStatus = (at: number) => {
+    const status = byId("scan-status");
+    if (status) status.textContent = line(at);
+  };
+
+  mountScanning(line(0));
+  ticker = window.setInterval(() => refreshStatus(step), 1000);
+
+  const abort = new AbortController();
+  cancelScan = () => abort.abort();
+
+  let report: Report | null = null;
+  for (step = 0; step < names.length; step++) {
+    const name = names[step] as string;
+    const began = Date.now();
+    try {
+      const result = await stepHosted(target, name, token, report, abort.signal);
+      report = result.report;
+      logProgress({
+        collector: name,
+        message: `${found(name, report, anonymous)}, ${((Date.now() - began) / 1000).toFixed(1)} s`,
+        done: step + 1,
+        total: names.length,
+      });
+      refreshStatus(step + 1);
+    } catch (error) {
+      if (error instanceof ScanCancelled) throw error;
+      const status = error instanceof StepError ? error.status : 0;
+      const reason = error instanceof Error ? error.message : String(error);
+      // The first step is the profile: without it there is nothing to build
+      // on. A 4xx is the server refusing, and the next step would be refused
+      // the same way.
+      if (!report || [400, 401, 404, 413].includes(status)) throw new Error(reason);
+      report.warnings = [
+        ...(report.warnings ?? []),
+        {
+          collector: name,
+          message: `this part of the scan did not return (${reason}), so anything it would have added is missing`,
+          at: new Date().toISOString(),
+        },
+      ];
+      logProgress({ collector: name, message: `did not return: ${reason}`, done: step + 1, total: names.length, error: true });
+    }
+  }
+  if (!report) throw new Error("The scan returned nothing.");
+  report.finished_at = new Date().toISOString();
+  return report;
 }
 
 /* ----------------------------------------------------------------- boot --- */
