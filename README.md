@@ -81,7 +81,15 @@ Only gaps are counted in the summary. `gosint scan --format csv --section warnin
 | `activity` | Recent public events: a window of days or weeks, never a history |
 | `mentions` | Public threads, opened by someone else, that **name the account**: a maintainer's thanks, a credit for a finding, a request for a review. Issues and pull requests come from GitHub's index of mentions. Discussions have no such index and are found by their text, with the passage that matched. Works with no token |
 | `discussions` | Public discussions the account opened, and ones somebody else opened that it commented in. Works with no token |
+| `issues` | Issues the account opened, and ones somebody else opened that it commented in. Works with no token |
+| `removed` | Commits a later push took out of a branch: a force push, an amend, a reset. GitHub keeps serving them by their id. A push that replaces a branch with an unrelated history removed everything the branch held, and that is read from the old tip |
+| `declared` | What the account says about itself beyond the user record: pronouns, status, programme flags, pinned items, who it sponsors, where its funding files send money, and every account its profile README links to. The sponsorships need no token |
+| `elsewhere` | Accounts on other services tied to this one: Keybase proofs, crates.io, GitLab, Docker Hub, Hacker News, Gravatar by an address the account commits under. Every row says what its tie rests on, down to a shared name, which is a lead and marked as one. Works with no token |
+| `packages` | What is published to npm, PyPI and crates.io from the account's repositories, and the registry account that publishes it. Works with no token |
+| `web` | Archived copies of the profile page, one a year, with the display name each one showed, and stories on the open web that link to the account. Works with no token |
 | `relations` | Ranked interaction strength with every other account the scan touched |
+
+Six of those reach outside GitHub: `elsewhere`, `packages` and `web` ask package registries, Keybase, the Wayback Machine and Hacker News. That tells each service which account is being looked up, so `--no-external` turns every such request off and the collectors record what they then left undone.
 
 The web report also draws four charts from that data: when the account commits by weekday and hour, public and private activity by year, the languages it writes in, and stars given month by month.
 
