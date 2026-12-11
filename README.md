@@ -8,6 +8,10 @@ Three faces, one engine: a CLI, a terminal UI and a web UI all read the same typ
 
 ## Install
 
+Download a binary for Linux, macOS or Windows from the [releases page](https://github.com/sondt99/gosint/releases). Each release carries a `checksums.txt` to check the download against, and the binary needs nothing installed beside it.
+
+With a Go toolchain:
+
 ```bash
 go install github.com/sondt99/gosint/cmd/gosint@latest
 ```
