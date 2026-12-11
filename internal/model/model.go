@@ -511,6 +511,62 @@ type Plan struct {
 	Options json.RawMessage `json:"options,omitempty"`
 }
 
+// RepoHistory is what one repository's commit history says: who committed to
+// it, how much and when, and, for one account it was asked about, every
+// commit that account made there.
+//
+// It is a different thing from a Report. A Report is about an account and
+// takes a little from each of its repositories. This is about one repository
+// and reads it to the end.
+type RepoHistory struct {
+	Schema int    `json:"schema"`
+	Tool   string `json:"tool"`
+	Repo   string `json:"repo"`
+	RepoID int64  `json:"repo_id,omitempty"`
+	Fork   bool   `json:"fork,omitempty"`
+	// Author is the account whose commits were read in full. Empty means the
+	// whole history was read, every author.
+	Author     string    `json:"author,omitempty"`
+	StartedAt  time.Time `json:"started_at"`
+	FinishedAt time.Time `json:"finished_at"`
+	// CommitsRead counts the commits read. Complete is false when the read
+	// stopped at its cap with more history behind it.
+	CommitsRead int        `json:"commits_read"`
+	Complete    bool       `json:"complete"`
+	Oldest      *time.Time `json:"oldest,omitempty"`
+	Newest      *time.Time `json:"newest,omitempty"`
+	// Authors summarises who committed. Other people are listed by account
+	// and count, never by address.
+	Authors []RepoAuthor `json:"authors,omitempty"`
+	// Addresses and Commits are filled only for the account asked about.
+	Addresses []RepoAddress `json:"addresses,omitempty"`
+	Commits   []Commit      `json:"commits,omitempty"`
+	Warnings  []Warning     `json:"warnings,omitempty"`
+}
+
+// RepoAuthor is one author of a repository's commits. Login is the account
+// GitHub linked the commits to, and is empty when it linked none: then Names
+// is all there is, and it is what the committer typed.
+type RepoAuthor struct {
+	Login   string    `json:"login,omitempty"`
+	Names   []string  `json:"names,omitempty"`
+	Commits int       `json:"commits"`
+	Signed  int       `json:"signed"`
+	First   time.Time `json:"first"`
+	Last    time.Time `json:"last"`
+}
+
+// RepoAddress is one address the account asked about committed under in the
+// repository.
+type RepoAddress struct {
+	Address string    `json:"address"`
+	Names   []string  `json:"names,omitempty"`
+	Commits int       `json:"commits"`
+	NoReply bool      `json:"github_noreply"`
+	First   time.Time `json:"first"`
+	Last    time.Time `json:"last"`
+}
+
 // Report is the complete result of one scan.
 type Report struct {
 	// Schema is the SchemaVersion the report was written at. Zero means it

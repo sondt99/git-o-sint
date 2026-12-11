@@ -60,6 +60,7 @@ COMMANDS
   runs [user]     List previous runs held in the cache
   show <run-id>   Re-render a stored run
   diff <user>     Show what changed between two stored scans
+  repo <o>/<n>    Read one repository's whole commit history
   cache purge     Drop cached HTTP responses
   version         Print the version
 
@@ -98,6 +99,8 @@ func run() error {
 		return cmdShow(os.Args[2:])
 	case "diff":
 		return cmdDiff(os.Args[2:])
+	case "repo":
+		return cmdRepo(ctx, os.Args[2:])
 	case "cache":
 		return cmdCache(os.Args[2:])
 	case "version", "-v", "--version":

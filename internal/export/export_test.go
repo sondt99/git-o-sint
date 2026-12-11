@@ -295,3 +295,56 @@ func TestMarkdownKeepsGapsApartFromNotes(t *testing.T) {
 		t.Error("an empty section heading was written for a scan with no warnings")
 	}
 }
+
+// TestRepoHistoryMarkdown renders both kinds of history with hostile text in
+// every field somebody else chose, and checks none of it survives as markup.
+func TestRepoHistoryMarkdown(t *testing.T) {
+	when := time.Date(2025, 3, 5, 10, 0, 0, 0, time.UTC)
+	hostile := "<script>alert(1)</script> | **bold** [x](http://example.com)"
+	yes := true
+	one := &model.RepoHistory{
+		Repo: "acme-corp/engine", Author: "target", CommitsRead: 1, Complete: false, Oldest: &when, Newest: &when,
+		Addresses: []model.RepoAddress{{Address: "user@example.com", Names: []string{hostile}, Commits: 1, First: when, Last: when}},
+		Commits:   []model.Commit{{SHA: "abcdef0123456789", Message: hostile + "\nbody", AuthoredAt: when, Verified: &yes}},
+		Warnings:  []model.Warning{{Collector: "repo", Kind: model.KindGap, Message: "stopped at the cap " + hostile}},
+	}
+	all := &model.RepoHistory{
+		Repo: "acme-corp/engine", CommitsRead: 3, Complete: true, Oldest: &when, Newest: &when,
+		Authors: []model.RepoAuthor{
+			{Login: "a-friend", Commits: 2, Signed: 1, First: when, Last: when},
+			{Names: []string{hostile}, Commits: 1, First: when, Last: when},
+		},
+	}
+	for name, h := range map[string]*model.RepoHistory{"one account": one, "everyone": all} {
+		var buf bytes.Buffer
+		if err := RepoHistoryMarkdown(&buf, h); err != nil {
+			t.Fatal(err)
+		}
+		out := buf.String()
+		for _, bad := range []string{"<script>", "**bold**", "[x](http"} {
+			if strings.Contains(out, bad) {
+				t.Errorf("%s: %q survived into the report as markup", name, bad)
+			}
+		}
+		if strings.Contains(out, "NaN") || strings.Contains(out, "%!") {
+			t.Errorf("%s: a broken number or format reached the report:\n%s", name, out)
+		}
+	}
+	var buf bytes.Buffer
+	_ = RepoHistoryMarkdown(&buf, one)
+	for _, want := range []string{"# target in acme-corp/engine", "not the whole of it", "`user@example.com`", "100% of these commits", "`abcdef01`"} {
+		if !strings.Contains(buf.String(), want) {
+			t.Errorf("the report for one account lacks %q:\n%s", want, buf.String())
+		}
+	}
+	buf.Reset()
+	_ = RepoHistoryMarkdown(&buf, all)
+	for _, want := range []string{"# Commit history of acme-corp/engine", "They are by 2 authors", "| a-friend | 2 | 67% | 50% |", "_no account linked:_"} {
+		if !strings.Contains(buf.String(), want) {
+			t.Errorf("the report for everyone lacks %q:\n%s", want, buf.String())
+		}
+	}
+	if percent(1, 0) != "n/a" || percent(0, 5) != "0%" || percent(5, 5) != "100%" {
+		t.Error("percent mishandles its edges")
+	}
+}

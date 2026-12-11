@@ -33,10 +33,20 @@ gosint serve octocat                      # local web UI on 127.0.0.1:7788
 gosint runs                               # previous runs held in the cache
 gosint show 3 --format md                 # re-render a stored run
 gosint diff octocat                       # what changed since the previous scan
+gosint repo acme/engine --author octocat  # every commit one account made in one repository
+gosint repo acme/engine                   # who committed to a repository, how much and when
 gosint scan octocat --resume              # continue a scan that was cut short
 ```
 
 `gosint` reads `GITHUB_TOKEN`, `GH_TOKEN` or `GOSINT_TOKEN`, and falls back to `gh auth token`. It also runs with no token at all, described below.
+
+### Looking into one repository
+
+A scan spreads over an account and takes a little from each repository: the account's own commits, the newest 300, in 25 repositories. `gosint repo` reads one repository to the end.
+
+With `--author` it is one account's commits there, every one of them, with the names and addresses it committed under and when each was in use. That is where an address from years ago, before the account switched to a privacy address, is still written. Without `--author` it is the repository's own picture: who committed, how much, over what period, and how much of it is signed. Other people are counted by the account GitHub links their commits to, and their addresses are not listed.
+
+It costs one request for every hundred commits, so the default cap is 10,000 commits with a token and 3,000 without. `--max` moves it. Dates come back in UTC from this endpoint, so unlike a scan it cannot say what time zone a commit was made in.
 
 ### Reading what the scan says about itself
 
@@ -66,6 +76,7 @@ Only gaps are counted in the summary. `gosint scan --format csv --section warnin
 | `stars` | What the account starred, each with the date it was starred |
 | `activity` | Recent public events: a window of days or weeks, never a history |
 | `mentions` | Public threads, opened by someone else, that **name the account**: a maintainer's thanks, a credit for a finding, a request for a review. Issues and pull requests come from GitHub's index of mentions. Discussions have no such index and are found by their text, with the passage that matched. Works with no token |
+| `discussions` | Public discussions the account opened, and ones somebody else opened that it commented in. Works with no token |
 | `relations` | Ranked interaction strength with every other account the scan touched |
 
 The web report also draws four charts from that data: when the account commits by weekday and hour, public and private activity by year, the languages it writes in, and stars given month by month.
