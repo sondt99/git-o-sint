@@ -9,7 +9,7 @@ import {
   uniq,
 } from "./format";
 import { languages, rhythm, starTimeline, yearly } from "./charts";
-import type { Provenance, Relation, Report, Warning, WarningKind } from "./types";
+import type { Extras, Issue, Presence, Provenance, Relation, Report, Warning, WarningKind } from "./types";
 
 /**
  * The same records are set two ways. On a wide screen they are a table. On a
@@ -31,18 +31,24 @@ export const SECTIONS: Section[] = [
   { key: "summary", title: "Summary", count: () => 0 },
   { key: "advisories", title: "Advisories", count: (r) => r.advisories?.length ?? 0, csv: "advisories" },
   { key: "mentions", title: "Named by others", count: (r) => r.mentions?.length ?? 0, csv: "mentions" },
+  { key: "web", title: "On the web", count: (r) => r.web_mentions?.length ?? 0, csv: "web_mentions" },
   { key: "relations", title: "Relationships", count: (r) => r.relations?.length ?? 0, csv: "relations" },
   { key: "orgs", title: "Organizations", count: (r) => r.orgs?.length ?? 0, csv: "orgs" },
   { key: "repos", title: "Repositories", count: (r) => r.repos?.length ?? 0, csv: "repos" },
+  { key: "packages", title: "Packages", count: (r) => r.packages?.length ?? 0, csv: "packages" },
   { key: "contributions", title: "Contributions", count: (r) => r.contributions?.length ?? 0, csv: "contribs" },
   { key: "commits", title: "Commits", count: (r) => r.commits?.length ?? 0, csv: "commits" },
+  { key: "removed", title: "Removed commits", count: (r) => r.removed_commits?.length ?? 0, csv: "removed_commits" },
   { key: "prs", title: "Pull requests", count: (r) => r.pull_requests?.length ?? 0, csv: "prs" },
+  { key: "issues", title: "Issues", count: (r) => r.issues?.length ?? 0, csv: "issues" },
   { key: "discussions", title: "Discussions", count: (r) => r.discussions?.length ?? 0, csv: "discussions" },
   { key: "releases", title: "Releases", count: (r) => r.releases?.length ?? 0, csv: "releases" },
   { key: "starred", title: "Starred", count: (r) => r.starred?.length ?? 0, csv: "starred" },
   { key: "activity", title: "Recent activity", count: (r) => r.recent_activity?.length ?? 0, csv: "activity" },
   { key: "emails", title: "Email addresses", count: (r) => r.emails?.length ?? 0, csv: "emails" },
   { key: "identities", title: "Other accounts", count: (r) => r.identities?.length ?? 0, csv: "identities" },
+  { key: "elsewhere", title: "Elsewhere", count: (r) => r.elsewhere?.length ?? 0, csv: "elsewhere" },
+  { key: "snapshots", title: "Archived profile", count: (r) => r.snapshots?.length ?? 0, csv: "snapshots" },
   { key: "keys", title: "Published keys", count: (r) => r.keys?.length ?? 0, csv: "keys" },
   { key: "warnings", title: "Gaps", count: gapCount, csv: "warnings" },
 ];
@@ -114,6 +120,37 @@ function github(path: string, label: string, extra = ""): string {
     .map((part) => encodeURIComponent(part))
     .join("/");
   return link(`https://github.com/${clean}`, label, extra);
+}
+
+/**
+ * A short value set as data, linked when its address can be. Refused, it
+ * keeps the look of data: a commit id does not turn into prose because the
+ * address beside it was not one to link.
+ */
+function dataLink(href: string | undefined, label: string): string {
+  return safeUrl(href) ? link(href, label, "data") : code(label).html;
+}
+
+/**
+ * A moment as a number to sort by. Whatever is not a date, the year 1 that
+ * means "never" included, counts as the oldest. The value is checked before
+ * it is read: a report that did not come through the server can carry
+ * anything where a timestamp belongs.
+ */
+function moment(value: unknown): number {
+  const ms = typeof value === "string" ? Date.parse(value) : Number.NaN;
+  return Number.isFinite(ms) && ms > 0 ? ms : 0;
+}
+
+/** A sorted copy, newest first. The report itself is never reordered. */
+function newestFirst<T>(list: readonly T[] | undefined, at: (item: T) => number): T[] {
+  return [...(list ?? [])].sort((a, b) => at(b) - at(a));
+}
+
+/** Orders two values as text, whatever they turn out to be. */
+function byText(a: unknown, b: unknown): number {
+  const [x, y] = [String(a ?? ""), String(b ?? "")];
+  return x < y ? -1 : x > y ? 1 : 0;
 }
 
 function markOf(prov: Provenance | undefined): string {
@@ -307,6 +344,18 @@ export function renderSection(key: string, report: Report, layout: Layout): stri
       return pullRequests(report, layout);
     case "mentions":
       return mentions(report, layout);
+    case "web":
+      return webMentions(report, layout);
+    case "packages":
+      return packages(report, layout);
+    case "removed":
+      return removedCommits(report, layout);
+    case "issues":
+      return issues(report, layout);
+    case "elsewhere":
+      return elsewhere(report, layout);
+    case "snapshots":
+      return snapshots(report, layout);
     case "discussions":
       return discussions(report, layout);
     case "releases":
@@ -328,13 +377,51 @@ export function renderSection(key: string, report: Report, layout: Layout): stri
   }
 }
 
+/** A repository's full name, as far as a pinned entry can be told from a gist's file name. */
+const REPO_NAME = /^[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9._-]+$/;
+
+/**
+ * What the account says about itself beyond the profile record, as rows for
+ * the summary. They are kept apart from the profile's own rows because they
+ * come from a different request: a scan can have one and not the other.
+ */
+function extrasFacts(x: Extras | undefined, add: (label: string, html: string) => void): void {
+  if (!x) return;
+  add("Pronouns", escapeHtml(x.pronouns ?? ""));
+  add("Status", escapeHtml(x.status ?? ""));
+  add("In GitHub programmes", escapeHtml((x.flags ?? []).join(", ")));
+  add(
+    "Pinned",
+    (x.pinned ?? [])
+      // A pinned gist is recorded by its file name, which is not an address.
+      .map((entry) => (REPO_NAME.test(entry) ? github(entry, entry) : escapeHtml(entry)))
+      .join(", "),
+  );
+  // Absent means it was not read. Zero was read, and is worth saying.
+  if (typeof x.sponsors === "number") add("Public sponsors", num(x.sponsors));
+  const sponsoring = x.sponsoring ?? [];
+  const total = Number(x.sponsoring_total ?? 0);
+  if (sponsoring.length) {
+    add(
+      "Sponsoring",
+      sponsoring.map((login) => github(login, login)).join(", ") +
+        (total > sponsoring.length
+          ? ` <span class="text-ink-soft">${num(sponsoring.length)} of ${num(total)} listed</span>`
+          : ""),
+    );
+  } else if (total > 0) {
+    add("Sponsoring", `${num(total)} <span class="text-ink-soft">none of them listed</span>`);
+  }
+  if (Number(x.watching ?? 0) > 0) add("Repositories watched", num(x.watching));
+}
+
 function summary(r: Report, layout: Layout): string {
   const p = r.profile;
   const facts: Array<[string, string]> = [];
+  const add = (label: string, html: string) => {
+    if (html) facts.push([label, html]);
+  };
   if (p) {
-    const add = (label: string, html: string) => {
-      if (html) facts.push([label, html]);
-    };
     add("Name", escapeHtml(p.name ?? ""));
     add("Account number", code(String(p.id)).html);
     add("Company", escapeHtml(p.company ?? ""));
@@ -347,6 +434,7 @@ function summary(r: Report, layout: Layout): string {
       (r.social ?? []).map((s) => link(s.url, s.provider)).join(", "),
     );
   }
+  extrasFacts(r.extras, add);
 
   const statRows: Row[] = (r.stats ?? []).map((s) => ({
     cells: [
@@ -862,6 +950,321 @@ function mentions(r: Report, layout: Layout): string {
           layout,
         )
       : nothing("No public thread opened by someone else names this account, as far as this scan read."))
+  );
+}
+
+function webMentions(r: Report, layout: Layout): string {
+  const rows: Row[] = newestFirst(r.web_mentions, (m) => moment(m.created_at)).map((m) => ({
+    prov: m._prov,
+    cells: [
+      raw(link(m.url, m.title || m.url)),
+      text(m.site),
+      raw(m.link ? link(m.link, repoPath(m.link)) : "", !m.link),
+      // A name on the site it was posted to. It is not a GitHub account, so
+      // it is never linked as one.
+      text(m.author),
+      count(m.points),
+      count(m.comments),
+      code(day(m.created_at)),
+    ],
+  }));
+  return (
+    heading(
+      "Mentioned on the web",
+      "Pages outside GitHub that link to this account or to one of its repositories, newest first. The person shown posted the page and goes by that name on that site, which says nothing about who they are on GitHub.",
+    ) +
+    (rows.length
+      ? ledger(
+          [
+            { label: "Page", role: "title" },
+            { label: "Site", role: "aside", width: "7.5rem" },
+            { label: "Links to", role: "fact", short: "links to" },
+            { label: "Posted by", role: "fact", short: "by", width: "10rem" },
+            { label: "Points", role: "fact", short: "points", num: true, width: "5rem" },
+            { label: "Comments", role: "fact", short: "comments", num: true, width: "6rem" },
+            { label: "Posted", role: "plain", width: "7.5rem" },
+          ],
+          rows,
+          layout,
+        )
+      : nothing("No page outside GitHub linking to this account or its repositories was found, as far as this scan read. Looking takes a service other than GitHub, which a scan can be told not to ask."))
+  );
+}
+
+function packages(r: Report, layout: Layout): string {
+  const list = [...(r.packages ?? [])].sort((a, b) => byText(a.registry, b.registry) || byText(a.name, b.name));
+  const rows: Row[] = list.map((p) => ({
+    prov: p._prov,
+    cells: [
+      raw(
+        `${link(p.url, p.name)}${p.version ? ` <span class="data text-ink-soft">${escapeHtml(p.version)}</span>` : ""}${
+          p.description ? `<div class="mt-0.5 font-normal">${escapeHtml(p.description)}</div>` : ""
+        }`,
+      ),
+      text(p.registry),
+      // With no repository named, what ties the package to the account is
+      // the registry account that published it, and the row says so.
+      p.repo ? raw(github(p.repo, p.repo)) : text("tied by its publisher"),
+      text(p.publisher),
+      text((p.maintainers ?? []).join(", ")),
+      count(p.downloads),
+      code(day(p.updated_at)),
+    ],
+  }));
+  return (
+    heading(
+      "Packages",
+      "Published to a package registry from one of this account's repositories, by registry. The publisher and the maintainers are account names on that registry, not GitHub accounts.",
+    ) +
+    (rows.length
+      ? ledger(
+          [
+            { label: "Package", role: "title" },
+            { label: "Registry", role: "aside", width: "6.5rem" },
+            { label: "Built from", role: "fact", short: "built from" },
+            { label: "Publisher", role: "fact", short: "published by" },
+            { label: "Maintainers", role: "fact", short: "maintainers" },
+            { label: "Downloads", role: "fact", short: "downloads", num: true, width: "7rem" },
+            { label: "Updated", role: "fact", short: "updated", width: "7.5rem" },
+          ],
+          rows,
+          layout,
+        )
+      : nothing("No package published from this account's repositories was found, as far as this scan read. The registries are services other than GitHub, which a scan can be told not to ask."))
+  );
+}
+
+function removedCommits(r: Report, layout: Layout): string {
+  const rows: Row[] = newestFirst(r.removed_commits, (c) => moment(c.removed_at)).map((c) => ({
+    prov: c._prov,
+    cells: [
+      raw(dataLink(c.url, c.sha.slice(0, 8)), !c.sha),
+      raw(c.repo ? github(c.repo, c.repo) : "", !c.repo),
+      code(c.ref),
+      text(subject(c.message).slice(0, 110)),
+      raw(
+        c.author_name && c.author_login
+          ? `${escapeHtml(c.author_name)} <span class="text-ink-soft">${github(c.author_login, c.author_login)}</span>`
+          : c.author_login
+            ? github(c.author_login, c.author_login)
+            : escapeHtml(c.author_name ?? ""),
+        !c.author_name && !c.author_login,
+      ),
+      code(c.author_email),
+      code(day(c.authored_at)),
+      code(day(c.removed_at)),
+    ],
+  }));
+  return (
+    heading(
+      "Removed commits",
+      "These are commits a later push took out of a branch: a force push, an amend or a reset. One of them may have been rewritten and pushed again under another id, so a commit listed here is not proof that its work was thrown away.",
+      {
+        label: "How these were found",
+        body: "A push that moves a branch somewhere its old tip cannot be reached from leaves that tip out of the branch, and GitHub keeps serving it by its id. The scan reads the account's recent public pushes for ones that did this. That feed is a window of the newest events and not a history, so an empty list here is not evidence that nothing was ever rewritten. An author address is shown only on a commit GitHub attributes to this account.",
+      },
+    ) +
+    (rows.length
+      ? ledger(
+          [
+            { label: "Id", role: "plain", width: "6rem" },
+            { label: "Repository", role: "plain" },
+            { label: "Branch", role: "fact", short: "branch" },
+            { label: "Subject", role: "title" },
+            { label: "Author", role: "fact", short: "by" },
+            { label: "Author address", role: "plain" },
+            { label: "Written", role: "fact", short: "written", width: "7.5rem" },
+            { label: "Removed", role: "aside", short: "removed", width: "7.5rem" },
+          ],
+          rows,
+          layout,
+        )
+      : nothing("No commit taken out of a branch was found. They are read from the account's recent public pushes, a window and not a history, so this is not evidence that nothing was ever rewritten."))
+  );
+}
+
+/**
+ * The part the account took in an issue, in the order the groups are shown.
+ * The last group takes any role this page does not know: such an issue is
+ * still listed, and nothing is claimed about what the account did in it.
+ */
+const ISSUE_GROUPS: { title: string; opened: boolean; holds(role: unknown): boolean }[] = [
+  { title: "Opened", opened: true, holds: (role) => role === "opened" },
+  { title: "Commented in", opened: false, holds: (role) => role === "commented" },
+  { title: "Part taken not recorded", opened: false, holds: (role) => role !== "opened" && role !== "commented" },
+];
+
+function issues(r: Report, layout: Layout): string {
+  const all = newestFirst(r.issues, (i) => moment(i.updated_at) || moment(i.created_at));
+  const row = (i: Issue, opened: boolean): Row => ({
+    prov: i._prov,
+    cells: [
+      raw(
+        `${link(i.url, `${i.repo}#${i.number}`, "data")}${
+          i.title ? `<div class="mt-0.5 font-normal">${escapeHtml(i.title)}</div>` : ""
+        }`,
+      ),
+      text(i.state),
+      // Left out where the account opened the issue itself: the column would
+      // only repeat its own name down the page.
+      raw(i.author && !opened ? github(i.author, i.author) : "", !i.author || opened),
+      count(i.comments),
+      code(day(i.updated_at) || day(i.created_at)),
+    ],
+  });
+  const groups = ISSUE_GROUPS.map((group) => ({
+    ...group,
+    rows: all.filter((i) => group.holds(i.role)).map((i) => row(i, group.opened)),
+  })).filter((group) => group.rows.length > 0);
+  return (
+    heading(
+      "Issues",
+      "Public issues this account opened, and ones somebody else opened that it commented in. Each group is newest activity first.",
+    ) +
+    (groups.length
+      ? groups
+          .map(
+            (group) => `<section class="mb-9">
+              <h3 class="mb-3 text-base font-semibold">${group.title} <span class="data text-sm font-normal text-ink-soft">${num(group.rows.length)}</span></h3>
+              ${ledger(
+                [
+                  { label: "Issue", role: "title" },
+                  { label: "State", role: "aside", width: "7.5rem" },
+                  { label: "Opened by", role: "fact", short: "by", width: "10rem" },
+                  { label: "Comments", role: "fact", short: "comments", num: true, width: "6rem" },
+                  { label: "Last activity", role: "plain", width: "7.5rem" },
+                ],
+                group.rows,
+                layout,
+              )}
+            </section>`,
+          )
+          .join("")
+      : nothing("No public issue this account opened or commented in was found, as far as this scan read."))
+  );
+}
+
+/**
+ * What ties an account elsewhere to this one, strongest first, in the words
+ * every row carries. The keys are the Basis constants of the Go model, and
+ * the order here is the order of the rows. A Map, because the basis comes
+ * out of the report and a plain object would answer for "constructor".
+ */
+const BASES = new Map<string, string>([
+  ["proof", "proved on both sides"],
+  ["github_login", "signs in with this GitHub account"],
+  ["declared", "the account links to it"],
+  ["packages", "publishes this account's packages"],
+  ["address", "registered to an address the account commits under"],
+  ["same_name", "same name only: a lead to check, nothing ties the two"],
+]);
+const BASIS_ORDER = [...BASES.keys()];
+
+function basisRank(basis: unknown): number {
+  const at = BASIS_ORDER.indexOf(String(basis));
+  return at < 0 ? BASIS_ORDER.length : at;
+}
+
+/**
+ * A shared name ties nothing to anything. A basis this page does not know is
+ * held to the same standard: reading it as a lead costs a second look, and
+ * reading it as a finding would put a stranger's account in the report.
+ */
+function isLead(p: Presence): boolean {
+  return p.basis === "same_name" || !BASES.has(p.basis);
+}
+
+function tieOf(p: Presence): string {
+  const words =
+    BASES.get(p.basis) ??
+    (p.basis ? `unrecognised basis "${p.basis}": a lead to check` : "no basis recorded: a lead to check");
+  // The same one word the terminal and the Markdown report put on such a
+  // row, ahead of the reason, so it is read before anything else in the cell.
+  return isLead(p)
+    ? `<span class="text-xs font-semibold tracking-wide text-caution uppercase">Lead</span> ${escapeHtml(words)}`
+    : escapeHtml(words);
+}
+
+function elsewhere(r: Report, layout: Layout): string {
+  const list = [...(r.elsewhere ?? [])].sort((a, b) => basisRank(a.basis) - basisRank(b.basis));
+  const rows: Row[] = list.map((p) => {
+    const label = p.handle || p.url || "";
+    // An address that cannot be linked is still shown beside the name, so
+    // the reader sees what the record holds.
+    const unlinked = p.url && p.url !== label && !safeUrl(p.url);
+    return {
+      // A lead is drawn as inferred whatever its record says of itself, so it
+      // can never carry the solid mark a proof does.
+      prov: isLead(p) ? { ...p._prov, confidence: "inferred" } : p._prov,
+      cells: [
+        raw(
+          // The handle is a name on that service. It is linked to the address
+          // the record gives, never to GitHub.
+          `<span class="text-ink-soft">${escapeHtml(p.platform)}</span> ${link(p.url, label)}${
+            unlinked ? ` <span class="data text-ink-soft">${escapeHtml(p.url)}</span>` : ""
+          }${p.name ? ` <span class="font-normal text-ink-soft">${escapeHtml(p.name)}</span>` : ""}`,
+        ),
+        raw(tieOf(p)),
+        text(p.via),
+        text(p.detail),
+      ],
+    };
+  });
+  return (
+    heading(
+      "Elsewhere",
+      "Accounts, profiles and pages outside GitHub that are tied to this account, strongest tie first. Every row says what the tie rests on. A row marked Lead is tied to this account by nothing that was checked, a shared name at most: it has to be checked before it is read as the same person.",
+      {
+        label: "How to read this",
+        body: "Proved on both sides: a statement that can be checked from each account, such as a signed proof posted on both. Signs in with this GitHub account: the other service signs its users in through GitHub and reports this one. The account links to it: this account names it in its profile, its profile README or a funding file, which is a claim made on one side only. Publishes this account's packages: it is the registry account that publishes packages built from these repositories. Registered to an address the account commits under: the two share an email address. Same name only: somebody uses the same name there, which anyone can do, so it is a lead to check and never a finding.",
+      },
+    ) +
+    (rows.length
+      ? ledger(
+          [
+            { label: "Account", role: "title" },
+            { label: "Tie", role: "plain" },
+            { label: "Read from", role: "fact", short: "via", width: "10rem" },
+            { label: "Detail", role: "plain", quiet: true },
+          ],
+          rows,
+          layout,
+        )
+      : nothing("No account or page outside GitHub was tied to this account, as far as this scan read. Most of this takes services other than GitHub, which a scan can be told not to ask."))
+  );
+}
+
+function snapshots(r: Report, layout: Layout): string {
+  const rows: Row[] = newestFirst(r.snapshots, (s) => moment(s.at)).map((s) => ({
+    prov: s._prov,
+    cells: [
+      raw(dataLink(s.url, day(s.at) || "Undated copy")),
+      text(s.name),
+      // Only a copy the scan itself recorded as inferred is described this
+      // way. One whose record says nothing gets the mark and no such claim.
+      text(
+        s._prov?.confidence === "inferred"
+          ? "From before this account existed, so the page may show an earlier holder of the name"
+          : "",
+      ),
+    ],
+  }));
+  return (
+    heading(
+      "Archived profile",
+      "Copies of this account's profile page kept by a web archive, newest first, with the name the page showed at the time where it was read. A dashed mark is a copy from before this account existed: the name may have belonged to someone else then.",
+    ) +
+    (rows.length
+      ? ledger(
+          [
+            { label: "Archived on", role: "title", width: "9rem" },
+            { label: "Name shown then", role: "fact", short: "name shown" },
+            { label: "Note", role: "plain", quiet: true },
+          ],
+          rows,
+          layout,
+        )
+      : nothing("No archived copy of the profile page was read. The archive is a service other than GitHub, which a scan can be told not to ask."))
   );
 }
 

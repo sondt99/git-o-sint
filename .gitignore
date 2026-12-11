@@ -35,3 +35,7 @@ web/ui/node_modules/
 web/ui/.vite/
 public/
 .vercel/
+
+# Scratch working copies of this repository, made while several changes are
+# written side by side. Each is a checkout of the repository itself.
+.claude/worktrees/

@@ -71,6 +71,25 @@ export function found(collector: string, r: Report, anonymous: boolean): string 
       return n(r.mentions, "thread naming the account", "threads naming the account");
     case "discussions":
       return n(r.discussions, "discussion", "discussions");
+    case "issues":
+      return n(r.issues, "issue", "issues");
+    case "removed":
+      return n(r.removed_commits, "removed commit", "removed commits");
+    case "declared":
+      // Three collectors add to the one list of accounts elsewhere. This one
+      // is answered for by the rows that rest on the account's own links, so
+      // the line does not count what another step found.
+      return n(
+        (r.elsewhere ?? []).filter((p) => p?.basis === "declared"),
+        "declared link",
+        "declared links",
+      );
+    case "elsewhere":
+      return n(r.elsewhere, "account elsewhere", "accounts elsewhere");
+    case "packages":
+      return n(r.packages, "package", "packages");
+    case "web":
+      return n(r.web_mentions, "page linking to it", "pages linking to it");
     case "relations":
       return n(r.relations, "relationship", "relationships");
     default:

@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -56,17 +57,23 @@ var panes = []pane{
 	{"advisories", "Advisories"},
 	{"orgs", "Orgs"},
 	{"repos", "Repos"},
+	{"packages", "Packages"},
 	{"contribs", "Contributions"},
 	{"commits", "Commits"},
+	{"removed", "Removed"},
 	{"prs", "Pull requests"},
+	{"issues", "Issues"},
 	{"releases", "Releases"},
 	{"emails", "Emails"},
 	{"relations", "Relations"},
 	{"starred", "Starred"},
 	{"activity", "Activity"},
 	{"mentions", "Mentions"},
+	{"web", "Web"},
 	{"discussions", "Discussions"},
 	{"identities", "Identities"},
+	{"elsewhere", "Elsewhere"},
+	{"snapshots", "Archive"},
 	{"keys", "Keys"},
 	{"warnings", "Gaps"},
 }
@@ -515,6 +522,18 @@ func (m *uiModel) paneCount(key string) int {
 		return len(r.Mentions)
 	case "discussions":
 		return len(r.Discussions)
+	case "issues":
+		return len(r.Issues)
+	case "elsewhere":
+		return len(r.Presence)
+	case "packages":
+		return len(r.Packages)
+	case "removed":
+		return len(r.Removed)
+	case "snapshots":
+		return len(r.Snapshots)
+	case "web":
+		return len(r.WebMentions)
 	case "identities":
 		return len(r.Identities)
 	case "keys":
@@ -539,16 +558,25 @@ func (m *uiModel) paneLines(key string) []string {
 			add("%s", sBad.Render("scan failed: "+m.err.Error()))
 			return out
 		}
+		var rows [][2]string
 		if p := r.Profile; p != nil {
-			rows := [][2]string{
+			rows = [][2]string{
 				{"login", p.Login}, {"account id", fmt.Sprint(p.ID)}, {"name", p.Name},
 				{"company", p.Company}, {"location", p.Location}, {"blog", p.Blog},
 				{"public email", p.Email}, {"bio", oneLine(p.Bio)},
 				{"joined", p.CreatedAt.Format("2006-01-02")},
 			}
+		}
+		// What the account says about itself beyond the profile record is
+		// read by another collector, so it can be here when the profile is
+		// not. The labels and the wording are the Markdown report's.
+		for _, f := range export.ExtrasFacts(r.Extras) {
+			rows = append(rows, [2]string{strings.ToLower(f.Label), oneLine(f.Value)})
+		}
+		if len(rows) > 0 {
 			for _, kv := range rows {
 				if strings.TrimSpace(kv[1]) != "" {
-					add("  %-14s %s", kv[0], kv[1])
+					add("  %-22s %s", kv[0], kv[1])
 				}
 			}
 			add("")
@@ -765,6 +793,134 @@ func (m *uiModel) paneLines(key string) []string {
 				fmt.Sprintf("%s#%d", v.Repo, v.Number), v.Author, oneLine(v.Title))
 		}
 
+	case "issues":
+		for i, g := range export.IssuesByRole(r.Issues) {
+			if i > 0 {
+				add("")
+			}
+			add("%s", sHead.Render(fmt.Sprintf("  %s (%d)", strings.ToUpper(g.Title), len(g.Issues))))
+			add("%s", sHead.Render(fmt.Sprintf("  %-11s %-36s %-8s %-18s %s", "UPDATED", "ISSUE", "STATE", "OPENED BY", "TITLE")))
+			for _, v := range g.Issues {
+				add("  %-11s %-36s %-8s %-18s %s", dayOf(export.IssueMoment(v)),
+					fmt.Sprintf("%s#%d", oneLine(v.Repo), v.Number), oneLine(v.State), oneLine(v.Author), oneLine(v.Title))
+			}
+		}
+
+	case "elsewhere":
+		if len(r.Presence) > 0 {
+			add("%s", sMuted.Render("  accounts and pages outside GitHub tied to this account, strongest tie first."))
+			add("%s", sMuted.Render("  LEAD: nothing was checked, a shared name at most. check it before you use it."))
+			add("")
+			add("%s", sHead.Render(fmt.Sprintf("  %-9s %-14s %-28s %s", "", "PLATFORM", "ACCOUNT", "NAME AND ADDRESS")))
+		}
+		for _, v := range export.PresenceByStrength(r.Presence) {
+			// The mark is a word, so a lead can be told from a finding with
+			// colour switched off, and it is the first thing on the row, so
+			// it is still there when a narrow terminal cuts the row short.
+			mark, tie := "", sMuted
+			switch {
+			case export.IsLead(v):
+				mark, tie = sWarn.Render(fmt.Sprintf("%-9s", "LEAD")), sWarn
+			case v.Prov.Confidence == model.Inferred:
+				mark = sInferred.Render(fmt.Sprintf("%-9s", "inferred"))
+			}
+			who := oneLine(v.Handle)
+			rest := strings.TrimSpace(oneLine(v.Name) + "  " + oneLine(v.URL))
+			if who == "" {
+				who, rest = oneLine(v.URL), oneLine(v.Name)
+			}
+			add("  %-9s %-14s %-28s %s", mark, oneLine(v.Platform), who, rest)
+			// Why the row is here, in words, under every row: the list is no
+			// use to a reader who has to remember what each basis means.
+			why := export.BasisWords(v.Basis)
+			if via := oneLine(v.Via); via != "" {
+				why += ". read from " + via
+			}
+			if detail := oneLine(v.Detail); detail != "" {
+				why += ". " + detail
+			}
+			add("%s", tie.Render("            "+oneLine(why)))
+		}
+
+	case "packages":
+		if len(r.Packages) > 0 {
+			add("%s", sMuted.Render("  published from this account's repositories, by registry. a publisher and a"))
+			add("%s", sMuted.Render("  maintainer are names on that registry, which are not GitHub accounts."))
+			add("")
+			add("%s", sHead.Render(fmt.Sprintf("  %-10s %-30s %-10s %-30s %-11s %s", "REGISTRY", "PACKAGE", "VERSION", "BUILT FROM", "UPDATED", "MAINTAINERS")))
+		}
+		for _, v := range export.PackagesByRegistry(r.Packages) {
+			// With no repository behind it the tie is the publishing account,
+			// and a blank here would read as "not looked up".
+			from := oneLine(v.Repo)
+			if from == "" {
+				from = "by its publisher " + oneLine(v.Publisher)
+			}
+			tag := ""
+			if v.Prov.Confidence == model.Inferred {
+				tag = sInferred.Render("  inferred")
+			}
+			add("  %-10s %-30s %-10s %-30s %-11s %s%s", oneLine(v.Registry), oneLine(v.Name), oneLine(v.Version),
+				from, dayOf(v.UpdatedAt), oneLine(strings.Join(v.Maintainers, ", ")), tag)
+		}
+
+	case "removed":
+		if len(r.Removed) > 0 {
+			add("%s", sMuted.Render("  commits a later push took out of a branch: a force push, an amend or a reset."))
+			add("%s", sMuted.Render("  one may have been rewritten and pushed again under another id."))
+			add("")
+			add("%s", sHead.Render(fmt.Sprintf("  %-11s %-11s %-9s %-34s %s", "REMOVED", "WRITTEN", "SHA", "REPOSITORY", "BRANCH")))
+		}
+		for _, v := range export.NewestFirst(r.Removed, func(v model.RemovedCommit) time.Time { return v.RemovedAt }) {
+			add("  %-11s %-11s %-9s %-34s %s", dayOf(v.RemovedAt), dayOf(v.AuthoredAt), oneLine(export.ShortID(v.SHA)), oneLine(v.Repo), oneLine(v.Ref))
+			// What the commit said and who wrote it go on a line of their
+			// own. On the row above they fell off the edge of any terminal
+			// narrower than 130 columns, and they are the point of the row.
+			by := oneLine(export.RemovedAuthor(v))
+			if by != "" {
+				by = "  by " + by
+			}
+			if v.AuthorEmail != "" {
+				by += "  " + oneLine(v.AuthorEmail)
+			}
+			add("              %s%s", oneLine(v.Message), sMuted.Render(by))
+		}
+
+	case "snapshots":
+		if len(r.Snapshots) > 0 {
+			add("%s", sMuted.Render("  copies of the profile page kept by a web archive, newest first."))
+			add("%s", sMuted.Render("  EARLIER: taken before this account existed, so the name may be someone else's."))
+			add("")
+			add("%s", sHead.Render(fmt.Sprintf("  %-11s %-8s %-28s %s", "ARCHIVED", "", "NAME SHOWN THEN", "ADDRESS")))
+		}
+		for _, v := range export.NewestFirst(r.Snapshots, func(v model.Snapshot) time.Time { return v.At }) {
+			mark := ""
+			if v.Prov.Confidence == model.Inferred {
+				mark = sInferred.Render(fmt.Sprintf("%-8s", "EARLIER"))
+			}
+			add("  %-11s %-8s %-28s %s", dayOf(v.At), mark, oneLine(v.Name), oneLine(v.URL))
+		}
+
+	case "web":
+		if len(r.WebMentions) > 0 {
+			add("%s", sMuted.Render("  pages outside GitHub that link to this account or to one of its repositories."))
+			add("")
+			add("%s", sHead.Render(fmt.Sprintf("  %-11s %-12s %7s %9s  %-32s %s", "POSTED", "SITE", "POINTS", "COMMENTS", "LINKS TO", "TITLE")))
+		}
+		for _, v := range export.NewestFirst(r.WebMentions, func(v model.WebMention) time.Time { return v.CreatedAt }) {
+			// A count of zero is left blank: the record cannot tell a page
+			// nobody voted on from a site that has no votes to count.
+			points, comments := "", ""
+			if v.Points > 0 {
+				points = humanInt(v.Points)
+			}
+			if v.Comments > 0 {
+				comments = humanInt(v.Comments)
+			}
+			add("  %-11s %-12s %7s %9s  %-32s %s%s", dayOf(v.CreatedAt), oneLine(v.Site), points, comments,
+				oneLine(trimRepo(v.Link)), oneLine(v.Title), sMuted.Render("  "+oneLine(v.URL)))
+		}
+
 	case "identities":
 		add("%s", sHead.Render(fmt.Sprintf("  %-24s %-12s %-34s %s", "LOGIN", "PIVOT", "VIA", "CONFIDENCE")))
 		for _, i := range r.Identities {
@@ -828,10 +984,21 @@ func dayOf(t time.Time) string {
 	return t.Format("2006-01-02")
 }
 
+// oneLine is the first line of a piece of text from the report, with every
+// control character taken out. The text is chosen by the account being
+// scanned or by a site that names it, and a terminal obeys what it is sent:
+// an escape sequence in a package description or a page title could clear the
+// screen, move the cursor over another row, or write to the clipboard.
 func oneLine(s string) string {
 	if i := strings.IndexByte(s, '\n'); i >= 0 {
 		s = s[:i]
 	}
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, s)
 	return strings.TrimSpace(s)
 }
 

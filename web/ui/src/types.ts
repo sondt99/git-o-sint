@@ -237,6 +237,124 @@ export interface Discussion {
   _prov: Provenance;
 }
 
+/** An issue the account opened, or one it commented in without having opened it. */
+export interface Issue {
+  repo: string;
+  number: number;
+  title?: string;
+  role: "opened" | "commented";
+  /** Who opened it: the account itself when role is "opened". */
+  author?: string;
+  state?: string;
+  comments?: number;
+  created_at: string;
+  updated_at: string;
+  url: string;
+  _prov: Provenance;
+}
+
+/**
+ * Why an account elsewhere is tied to this one, strongest first. The same
+ * values as the Basis constants in the Go model.
+ */
+export type Basis = "proof" | "github_login" | "declared" | "packages" | "address" | "same_name";
+
+/** An account, a profile or a page outside GitHub that is tied to the target. */
+export interface Presence {
+  /** The service, in lower case: "keybase", "npm", "website". */
+  platform: string;
+  /** The name it goes by there. Not a GitHub login. */
+  handle?: string;
+  url?: string;
+  /** The display name it carries there. */
+  name?: string;
+  detail?: string;
+  basis: Basis;
+  /** Where the tie was read: "keybase", "profile readme", "funding file". */
+  via?: string;
+  _prov: Provenance;
+}
+
+/** Something published to a package registry from one of the account's repositories. */
+export interface Package {
+  registry: string;
+  name: string;
+  version?: string;
+  description?: string;
+  url: string;
+  /** "owner/name". Absent when the tie is the publishing account, not a repository. */
+  repo?: string;
+  /** Account names on the registry, not GitHub logins. */
+  publisher?: string;
+  maintainers?: string[];
+  downloads?: number;
+  updated_at: string;
+  _prov: Provenance;
+}
+
+/** A commit that a later push took out of a branch. GitHub keeps serving it by its id. */
+export interface RemovedCommit {
+  repo: string;
+  ref: string;
+  sha: string;
+  /** Where the branch pointed after the push. */
+  replaced_by?: string;
+  message?: string;
+  author_name?: string;
+  author_login?: string;
+  /** Set only on a commit GitHub attributes to the target. */
+  author_email?: string;
+  authored_at: string;
+  /** When the push that removed it happened. */
+  removed_at: string;
+  url: string;
+  _prov: Provenance;
+}
+
+/** An archived copy of the account's profile page. */
+export interface Snapshot {
+  at: string;
+  url: string;
+  /** The display name the page carried then, when it was read. */
+  name?: string;
+  _prov: Provenance;
+}
+
+/** A page outside GitHub that links to the account or to one of its repositories. */
+export interface WebMention {
+  site: string;
+  title?: string;
+  /** The page on that site. */
+  url: string;
+  /** What it points to on GitHub. */
+  link?: string;
+  /** Who posted it, by their name on that site. Not a GitHub login. */
+  author?: string;
+  points?: number;
+  comments?: number;
+  created_at: string;
+  _prov: Provenance;
+}
+
+/**
+ * What the account says about itself beyond the profile record. All of it
+ * needs the GraphQL API, so a scan with no token has none.
+ */
+export interface Extras {
+  pronouns?: string;
+  status?: string;
+  /** The programmes GitHub says the account is in, in words. */
+  flags?: string[];
+  /** "owner/name" for a repository, the file name for a gist. */
+  pinned?: string[];
+  /** Absent when it was not read, which is not the same as zero. */
+  sponsors?: number;
+  sponsoring?: string[];
+  sponsoring_total?: number;
+  watching?: number;
+  _prov: Provenance;
+}
+
 export interface Stat {
   label: string;
   value: number;
@@ -338,6 +456,13 @@ export interface Report {
   recent_activity?: Activity[];
   mentions?: Mention[];
   discussions?: Discussion[];
+  issues?: Issue[];
+  extras?: Extras;
+  elsewhere?: Presence[];
+  packages?: Package[];
+  removed_commits?: RemovedCommit[];
+  snapshots?: Snapshot[];
+  web_mentions?: WebMention[];
   gists?: Gist[];
   stats?: Stat[];
   warnings?: Warning[];

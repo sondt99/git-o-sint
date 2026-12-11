@@ -7,10 +7,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/sondt99/gosint/internal/model"
 )
@@ -106,22 +109,28 @@ func NDJSON(w io.Writer, r *model.Report) error {
 type CSVSection string
 
 const (
-	SectionRepos      CSVSection = "repos"
-	SectionCommits    CSVSection = "commits"
-	SectionPRs        CSVSection = "prs"
-	SectionAdvisories CSVSection = "advisories"
-	SectionEmails     CSVSection = "emails"
-	SectionContribs   CSVSection = "contribs"
-	SectionOrgs       CSVSection = "orgs"
-	SectionRelations  CSVSection = "relations"
-	SectionStarred    CSVSection = "starred"
-	SectionActivity   CSVSection = "activity"
-	SectionReleases   CSVSection = "releases"
-	SectionIdentities CSVSection = "identities"
-	SectionKeys       CSVSection = "keys"
-	SectionWarnings   CSVSection = "warnings"
-	SectionMentions   CSVSection = "mentions"
-	SectionDiscussion CSVSection = "discussions"
+	SectionRepos       CSVSection = "repos"
+	SectionCommits     CSVSection = "commits"
+	SectionPRs         CSVSection = "prs"
+	SectionAdvisories  CSVSection = "advisories"
+	SectionEmails      CSVSection = "emails"
+	SectionContribs    CSVSection = "contribs"
+	SectionOrgs        CSVSection = "orgs"
+	SectionRelations   CSVSection = "relations"
+	SectionStarred     CSVSection = "starred"
+	SectionActivity    CSVSection = "activity"
+	SectionReleases    CSVSection = "releases"
+	SectionIdentities  CSVSection = "identities"
+	SectionKeys        CSVSection = "keys"
+	SectionWarnings    CSVSection = "warnings"
+	SectionMentions    CSVSection = "mentions"
+	SectionDiscussion  CSVSection = "discussions"
+	SectionIssues      CSVSection = "issues"
+	SectionElsewhere   CSVSection = "elsewhere"
+	SectionPackages    CSVSection = "packages"
+	SectionRemoved     CSVSection = "removed_commits"
+	SectionSnapshots   CSVSection = "snapshots"
+	SectionWebMentions CSVSection = "web_mentions"
 )
 
 // csvTable is one section laid out as a table: its column names, and the
@@ -290,6 +299,66 @@ var csvTables = []csvTable{
 			}
 			return out
 		}},
+	{SectionIssues,
+		[]string{"role", "repo", "number", "title", "opened_by", "state", "comments", "created_at", "updated_at", "url"},
+		func(r *model.Report) (out [][]string) {
+			for _, v := range r.Issues {
+				out = append(out, []string{v.Role, v.Repo, itoa(v.Number), v.Title, v.Author, v.State, itoa(v.Comments), d(v.CreatedAt), d(v.UpdatedAt), v.URL})
+			}
+			return out
+		}},
+	{SectionElsewhere,
+		// "basis" is why the row is tied to the account, and it is the column
+		// to filter on before anything else: a same_name row is a lead
+		// whatever the rest of it says. "lead" repeats that as a yes or no so
+		// a spreadsheet does not have to know the list of bases.
+		[]string{"basis", "lead", "platform", "handle", "name", "url", "detail", "via", "confidence", "note"},
+		func(r *model.Report) (out [][]string) {
+			for _, v := range PresenceByStrength(r.Presence) {
+				out = append(out, []string{v.Basis, b(IsLead(v)), v.Platform, v.Handle, v.Name, v.URL, v.Detail, v.Via, string(v.Prov.Confidence), v.Prov.Note})
+			}
+			return out
+		}},
+	{SectionPackages,
+		// "publisher" and "maintainers" are account names on the registry,
+		// which are not GitHub logins.
+		[]string{"registry", "name", "version", "repo", "publisher", "maintainers", "downloads", "updated_at", "confidence", "description", "url"},
+		func(r *model.Report) (out [][]string) {
+			for _, v := range PackagesByRegistry(r.Packages) {
+				out = append(out, []string{v.Registry, v.Name, v.Version, v.Repo, v.Publisher, strings.Join(v.Maintainers, "|"), itoa(v.Downloads), d(v.UpdatedAt), string(v.Prov.Confidence), v.Description, v.URL})
+			}
+			return out
+		}},
+	{SectionRemoved,
+		// "replaced_by" is where the branch pointed after the push that took
+		// the commit out. "author_email" is filled only on a commit GitHub
+		// attributes to the account itself.
+		[]string{"repo", "ref", "sha", "replaced_by", "author_name", "author_login", "author_email", "authored_at", "removed_at", "subject", "url"},
+		func(r *model.Report) (out [][]string) {
+			for _, v := range r.Removed {
+				out = append(out, []string{v.Repo, v.Ref, v.SHA, v.ReplacedBy, v.AuthorName, v.AuthorLogin, v.AuthorEmail, d(v.AuthoredAt), d(v.RemovedAt), subject(v.Message), v.URL})
+			}
+			return out
+		}},
+	{SectionSnapshots,
+		// Confidence is a column because it carries the one thing a reader
+		// must not miss: an inferred copy is from before the account existed.
+		[]string{"at", "name", "confidence", "note", "url"},
+		func(r *model.Report) (out [][]string) {
+			for _, v := range r.Snapshots {
+				out = append(out, []string{d(v.At), v.Name, string(v.Prov.Confidence), v.Prov.Note, v.URL})
+			}
+			return out
+		}},
+	{SectionWebMentions,
+		// "url" is the page, "link" is what the page points to on GitHub.
+		[]string{"site", "title", "posted_by", "points", "comments", "created_at", "link", "url"},
+		func(r *model.Report) (out [][]string) {
+			for _, v := range r.WebMentions {
+				out = append(out, []string{v.Site, v.Title, v.Author, itoa(v.Points), itoa(v.Comments), d(v.CreatedAt), v.Link, v.URL})
+			}
+			return out
+		}},
 	{SectionWarnings,
 		// One row per remark, with its kind, so a batch of scans can be
 		// filtered down to the gaps in a spreadsheet.
@@ -385,7 +454,10 @@ func Markdown(w io.Writer, r *model.Report) error {
 	p("Scanned %s, finished in %s.", r.StartedAt.Format(time.RFC3339), r.FinishedAt.Sub(r.StartedAt).Round(time.Second))
 	p("")
 
-	if pr := r.Profile; pr != nil {
+	// What the account says about itself beyond the profile record is read by
+	// another collector, so it can be there when the profile is not.
+	extras := ExtrasFacts(r.Extras)
+	if pr := r.Profile; pr != nil || len(extras) > 0 {
 		p("## Profile")
 		p("")
 		p("| Field | Value |")
@@ -395,16 +467,21 @@ func Markdown(w io.Writer, r *model.Report) error {
 				p("| %s | %s |", k, escape(v))
 			}
 		}
-		row("Login", pr.Login)
-		row("Account ID", strconv.FormatInt(pr.ID, 10))
-		row("Name", pr.Name)
-		row("Company", pr.Company)
-		row("Location", pr.Location)
-		row("Blog", pr.Blog)
-		row("Public email", pr.Email)
-		row("Bio", pr.Bio)
-		row("Joined", d(pr.CreatedAt))
-		row("Followers", itoa(pr.Followers))
+		if pr != nil {
+			row("Login", pr.Login)
+			row("Account ID", strconv.FormatInt(pr.ID, 10))
+			row("Name", pr.Name)
+			row("Company", pr.Company)
+			row("Location", pr.Location)
+			row("Blog", pr.Blog)
+			row("Public email", pr.Email)
+			row("Bio", pr.Bio)
+			row("Joined", d(pr.CreatedAt))
+			row("Followers", itoa(pr.Followers))
+		}
+		for _, f := range extras {
+			row(f.Label, f.Value)
+		}
 		p("")
 	}
 
@@ -483,6 +560,10 @@ func Markdown(w io.Writer, r *model.Report) error {
 		p("")
 	}
 
+	mdElsewhere(p, r.Presence)
+	mdPackages(p, r.Packages)
+	mdSnapshots(p, r.Snapshots)
+
 	if len(r.Relations) > 0 {
 		p("## Relationship ranking")
 		p("")
@@ -545,6 +626,8 @@ func Markdown(w io.Writer, r *model.Report) error {
 		p("")
 	}
 
+	mdWebMentions(p, r.WebMentions)
+
 	if len(r.Discussions) > 0 {
 		opened := 0
 		for _, v := range r.Discussions {
@@ -568,6 +651,9 @@ func Markdown(w io.Writer, r *model.Report) error {
 		}
 		p("")
 	}
+
+	mdIssues(p, r.Issues)
+	mdRemoved(p, r.Removed)
 
 	if len(r.Activity) > 0 {
 		first, last := r.Activity[len(r.Activity)-1].At, r.Activity[0].At
@@ -662,6 +748,573 @@ func Markdown(w io.Writer, r *model.Report) error {
 	p("")
 	p("Generated by gosint. Public data only. Keep use authorized.")
 	return nil
+}
+
+// printer writes one line of the Markdown report.
+type printer func(format string, args ...any)
+
+// listed is how many rows of one list the Markdown report prints before it
+// says how many more there are. The report is for reading; the JSON and CSV
+// output carry every row.
+const listed = 40
+
+func more(p printer, total int) {
+	p("- and %d more, all of them in the JSON and CSV output", total-listed)
+}
+
+// presenceBases is every reason an account elsewhere is tied to the target,
+// strongest first, with the words a reader is given for it. The order of this
+// list is the order rows are shown in. The words live here so the Markdown
+// report and the terminal say the same thing about the same row.
+var presenceBases = []struct{ basis, words string }{
+	{model.BasisProof, "proved on both sides"},
+	{model.BasisLogin, "signs in with this GitHub account"},
+	{model.BasisDeclared, "the account links to it"},
+	{model.BasisPackages, "publishes this account's packages"},
+	{model.BasisAddress, "registered to an address the account commits under"},
+	{model.BasisSameName, "same name only: a lead to check, nothing ties the two"},
+}
+
+// basisRank is a basis's place in presenceBases. One this version does not
+// know ranks after a shared name: it has not said why the row is here.
+func basisRank(basis string) int {
+	for i, known := range presenceBases {
+		if known.basis == basis {
+			return i
+		}
+	}
+	return len(presenceBases)
+}
+
+// KnownBasis reports whether basis is one of the reasons the report format
+// defines. A row whose basis is not is a lead here, and is not carried at all
+// by a server that is handed its report by a stranger.
+func KnownBasis(basis string) bool {
+	return basisRank(basis) < len(presenceBases)
+}
+
+// BasisWords says in words why a row is tied to the account. A basis this
+// version does not know is not passed off as one it does: it is quoted and
+// called what it is, a lead.
+func BasisWords(basis string) string {
+	for _, known := range presenceBases {
+		if known.basis == basis {
+			return known.words
+		}
+	}
+	if strings.TrimSpace(basis) == "" {
+		return "no basis recorded: a lead to check"
+	}
+	return fmt.Sprintf("unrecognised basis %q: a lead to check", basis)
+}
+
+// IsLead reports whether nothing that was checked ties the row to the
+// account: it shares a name, or it does not say why it is here in any way
+// this version understands. Every front end sets such a row apart, because
+// read as a finding it puts a stranger's account in somebody's file.
+func IsLead(p model.Presence) bool {
+	return basisRank(p.Basis) >= basisRank(model.BasisSameName)
+}
+
+// PresenceByStrength returns the rows strongest tie first, leads last. The
+// collectors keep them in that order already; a report loaded from a file is
+// not bound to.
+func PresenceByStrength(in []model.Presence) []model.Presence {
+	out := append([]model.Presence(nil), in...)
+	sort.SliceStable(out, func(i, j int) bool { return basisRank(out[i].Basis) < basisRank(out[j].Basis) })
+	return out
+}
+
+// NewestFirst returns a copy of the rows ordered by the moment at gives,
+// latest first. Rows of the same moment keep the order they came in.
+func NewestFirst[T any](in []T, at func(T) time.Time) []T {
+	out := append([]T(nil), in...)
+	sort.SliceStable(out, func(i, j int) bool { return at(out[i]).After(at(out[j])) })
+	return out
+}
+
+// IssueGroup is the issues the account took one part in.
+type IssueGroup struct {
+	// Title names the part, in the words a heading uses.
+	Title  string
+	Issues []model.Issue
+}
+
+// IssuesByRole splits the issues by the part the account took in them, each
+// group newest first. A role that is neither of the two known ones gets a
+// group of its own: listing it under "commented in" would be a claim nothing
+// measured. A group with nothing in it is left out.
+func IssuesByRole(in []model.Issue) []IssueGroup {
+	groups := []IssueGroup{{Title: "Opened"}, {Title: "Commented in"}, {Title: "Part taken not recorded"}}
+	for _, v := range NewestFirst(in, IssueMoment) {
+		at := 2
+		switch v.Role {
+		case "opened":
+			at = 0
+		case "commented":
+			at = 1
+		}
+		groups[at].Issues = append(groups[at].Issues, v)
+	}
+	out := groups[:0]
+	for _, g := range groups {
+		if len(g.Issues) > 0 {
+			out = append(out, g)
+		}
+	}
+	return out
+}
+
+// IssueMoment is the day an issue is listed under: its last activity, or the
+// day it was opened when the source gave nothing later. For an issue the
+// account only commented in, the source does not say when it commented.
+func IssueMoment(v model.Issue) time.Time {
+	if !v.UpdatedAt.IsZero() {
+		return v.UpdatedAt
+	}
+	return v.CreatedAt
+}
+
+// PackagesByRegistry returns the packages one registry after another, and by
+// name within a registry.
+func PackagesByRegistry(in []model.Package) []model.Package {
+	out := append([]model.Package(nil), in...)
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Registry != out[j].Registry {
+			return out[i].Registry < out[j].Registry
+		}
+		return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
+	})
+	return out
+}
+
+// Fact is one labelled value.
+type Fact struct{ Label, Value string }
+
+// ExtrasFacts lays out what the account says about itself beyond the profile
+// record, as rows for the profile block. Only what was read is listed: a
+// sponsor count that was not read is left out, and one that was read as zero
+// is shown, because those are different facts.
+func ExtrasFacts(e *model.Extras) []Fact {
+	if e == nil {
+		return nil
+	}
+	var out []Fact
+	add := func(label, value string) {
+		if strings.TrimSpace(value) != "" {
+			out = append(out, Fact{label, value})
+		}
+	}
+	add("Pronouns", e.Pronouns)
+	add("Status", e.Status)
+	add("In GitHub programmes", strings.Join(e.Flags, ", "))
+	add("Pinned", strings.Join(e.Pinned, ", "))
+	if e.Sponsors != nil {
+		add("Public sponsors", itoa(*e.Sponsors))
+	}
+	sponsoring := strings.Join(e.Sponsoring, ", ")
+	switch n := len(e.Sponsoring); {
+	case n == 0 && e.SponsoringTotal > 0:
+		sponsoring = fmt.Sprintf("%s, none of them listed", plural(e.SponsoringTotal, "account", "accounts"))
+	case e.SponsoringTotal > n:
+		sponsoring += fmt.Sprintf(" (%d of %d listed)", n, e.SponsoringTotal)
+	}
+	add("Sponsoring", sponsoring)
+	if e.Watching > 0 {
+		add("Repositories watched", itoa(e.Watching))
+	}
+	return out
+}
+
+// RemovedNote is what a reader has to know before a list of removed commits,
+// in the same words wherever the list is shown in full sentences.
+const RemovedNote = "These are commits a later push took out of a branch: a force push, an amend or a reset. " +
+	"One of them may have been rewritten and pushed again under another id, so a commit listed here is not proof that its work was thrown away. " +
+	"GitHub still serves each of them by its id."
+
+func mdElsewhere(p printer, in []model.Presence) {
+	if len(in) == 0 {
+		return
+	}
+	rows := PresenceByStrength(in)
+	leads := 0
+	for _, v := range rows {
+		if IsLead(v) {
+			leads++
+		}
+	}
+	p("## Elsewhere (%d)", len(rows))
+	p("")
+	note := "Accounts, profiles and pages outside GitHub that are tied to this account, strongest tie first. Every row says what its tie rests on."
+	if leads > 0 {
+		note += fmt.Sprintf(" The rows marked **lead** (%d) are tied to it by nothing that was checked, a shared name at most: such a row has to be checked before it is read as the same person.", leads)
+	}
+	p("%s", note)
+	p("")
+	for i, v := range rows {
+		if i == listed {
+			more(p, len(rows))
+			break
+		}
+		// A row always has a handle or an address when a collector wrote it.
+		// A report from a file may have neither.
+		who := escape(v.Handle)
+		switch {
+		case v.Handle == "" && v.URL == "":
+			who = "(no name recorded)"
+		case v.Handle == "":
+			who = codeSpan(v.URL)
+		}
+		line := "- "
+		if IsLead(v) {
+			line += "**lead** "
+		}
+		line += escape(orElse(v.Platform, "service not recorded")) + ": " + mdLink(who, v.URL)
+		if v.Name != "" {
+			line += " (" + escape(v.Name) + ")"
+		}
+		line += ". Tie: " + escape(BasisWords(v.Basis)) + "."
+		if v.Via != "" {
+			line += " Read from: " + escape(v.Via) + "."
+		}
+		if v.Detail != "" {
+			line += " " + escape(v.Detail)
+		}
+		// A lead already says it is unconfirmed, in stronger words.
+		if !IsLead(v) && v.Prov.Confidence == model.Inferred {
+			line += " _(inferred)_"
+		}
+		p("%s", line)
+	}
+	p("")
+}
+
+func mdPackages(p printer, in []model.Package) {
+	if len(in) == 0 {
+		return
+	}
+	rows := PackagesByRegistry(in)
+	p("## Packages (%d)", len(rows))
+	p("")
+	p("Published to a package registry from one of this account's repositories, by registry. A publisher and a maintainer are account names on that registry, which are not GitHub accounts.")
+	p("")
+	for start := 0; start < len(rows); {
+		end := start
+		for end < len(rows) && rows[end].Registry == rows[start].Registry {
+			end++
+		}
+		group := rows[start:end]
+		start = end
+		p("### %s (%d)", escape(orElse(group[0].Registry, "Registry not recorded")), len(group))
+		p("")
+		for i, v := range group {
+			if i == listed {
+				more(p, len(group))
+				break
+			}
+			line := "- " + mdLink(escape(orElse(v.Name, "(no name recorded)")), v.URL)
+			if v.Version != "" {
+				line += " " + escape(v.Version)
+			}
+			if v.Repo != "" {
+				line += ", built from " + escape(v.Repo)
+			} else {
+				line += ", tied by its publisher and not by a repository"
+			}
+			if v.Publisher != "" {
+				line += ", published by " + escape(v.Publisher)
+			}
+			if len(v.Maintainers) > 0 {
+				line += ", maintainers: " + escape(strings.Join(v.Maintainers, ", "))
+			}
+			if v.Downloads > 0 {
+				line += ", " + plural(v.Downloads, "download", "downloads")
+			}
+			if !v.UpdatedAt.IsZero() {
+				line += ", updated " + d(v.UpdatedAt)
+			}
+			if v.Prov.Confidence == model.Inferred {
+				line += " _(inferred)_"
+			}
+			p("%s", line)
+			if v.Description != "" {
+				p("  - %s", escape(v.Description))
+			}
+		}
+		p("")
+	}
+}
+
+func mdSnapshots(p printer, in []model.Snapshot) {
+	if len(in) == 0 {
+		return
+	}
+	rows := NewestFirst(in, func(v model.Snapshot) time.Time { return v.At })
+	p("## Archived profile (%s)", plural(len(rows), "copy", "copies"))
+	p("")
+	p("Copies of this account's profile page kept by a web archive, newest first, with the name the page showed at the time where that was read.")
+	p("")
+	for i, v := range rows {
+		if i == listed {
+			more(p, len(rows))
+			break
+		}
+		line := "- " + mdLink(orElse(d(v.At), "undated copy"), v.URL)
+		if v.Name != "" {
+			line += ": the page showed the name " + escape(v.Name)
+		} else {
+			line += ": the name on the page was not read"
+		}
+		// The provenance is how the collector says the copy is older than the
+		// account. Without these words the name beside it reads as a name
+		// this account once used.
+		if v.Prov.Confidence == model.Inferred {
+			line += " _(from before this account existed, so the page may be an earlier holder of the name)_"
+		}
+		p("%s", line)
+	}
+	p("")
+}
+
+func mdWebMentions(p printer, in []model.WebMention) {
+	if len(in) == 0 {
+		return
+	}
+	rows := NewestFirst(in, func(v model.WebMention) time.Time { return v.CreatedAt })
+	p("## On the web (%s)", plural(len(rows), "page", "pages"))
+	p("")
+	p("Pages outside GitHub that link to this account or to one of its repositories, newest first. Points and comments are what the site showed when the scan read it.")
+	p("")
+	for i, v := range rows {
+		if i == listed {
+			more(p, len(rows))
+			break
+		}
+		title := escape(v.Title)
+		switch {
+		case v.Title == "" && v.URL == "":
+			title = "(untitled)"
+		case v.Title == "":
+			title = codeSpan(v.URL)
+		}
+		line := "- " + escape(orElse(v.Site, "site not recorded"))
+		if !v.CreatedAt.IsZero() {
+			line += ", " + d(v.CreatedAt)
+		}
+		line += ": " + mdLink(title, v.URL)
+		if v.Link != "" {
+			line += ", links to " + escape(trimRepo(v.Link))
+		}
+		if v.Points > 0 {
+			line += ", " + plural(v.Points, "point", "points")
+		}
+		if v.Comments > 0 {
+			line += ", " + plural(v.Comments, "comment", "comments")
+		}
+		if v.Author != "" {
+			line += ", posted by " + escape(v.Author)
+		}
+		p("%s", line)
+	}
+	p("")
+}
+
+func mdIssues(p printer, in []model.Issue) {
+	if len(in) == 0 {
+		return
+	}
+	groups := IssuesByRole(in)
+	counts := make([]string, 0, len(groups))
+	for _, g := range groups {
+		counts = append(counts, fmt.Sprintf("%d %s", len(g.Issues), strings.ToLower(g.Title)))
+	}
+	p("## Issues (%s)", strings.Join(counts, ", "))
+	p("")
+	p("Issues this account opened, and ones somebody else opened that it commented in. Each is listed under the day of its last activity, newest first: for an issue the account commented in, that is not the day it commented.")
+	p("")
+	for _, g := range groups {
+		p("### %s (%d)", g.Title, len(g.Issues))
+		p("")
+		for i, v := range g.Issues {
+			if i == listed {
+				more(p, len(g.Issues))
+				break
+			}
+			line := "- " + mdLink(fmt.Sprintf("%s#%d", escape(v.Repo), v.Number), v.URL)
+			// Who opened an issue the account opened is the account.
+			if v.Role != "opened" && v.Author != "" {
+				line += ", opened by " + escape(v.Author)
+			}
+			if v.State != "" {
+				line += ", " + escape(v.State)
+			}
+			if v.Comments > 0 {
+				line += ", " + plural(v.Comments, "comment", "comments")
+			}
+			if at := IssueMoment(v); !at.IsZero() {
+				line += ", " + d(at)
+			}
+			p("%s: %s", line, escape(v.Title))
+		}
+		p("")
+	}
+}
+
+func mdRemoved(p printer, in []model.RemovedCommit) {
+	if len(in) == 0 {
+		return
+	}
+	rows := NewestFirst(in, func(v model.RemovedCommit) time.Time { return v.RemovedAt })
+	p("## Removed commits (%d)", len(rows))
+	p("")
+	p("%s", RemovedNote)
+	p("")
+	for i, v := range rows {
+		if i == listed {
+			more(p, len(rows))
+			break
+		}
+		line := "- " + escape(v.Repo)
+		if v.Ref != "" {
+			line += " " + codeSpan(v.Ref)
+		}
+		line += " " + mdLink(codeSpan(ShortID(v.SHA)), v.URL) + ": " + escape(subject(v.Message))
+		// Put together here and not with RemovedAuthor, so the brackets
+		// around the account are the report's own and are not escaped.
+		switch {
+		case v.AuthorName != "" && v.AuthorLogin != "" && v.AuthorName != v.AuthorLogin:
+			line += ", by " + escape(v.AuthorName) + " (" + escape(v.AuthorLogin) + ")"
+		case v.AuthorName != "" || v.AuthorLogin != "":
+			line += ", by " + escape(RemovedAuthor(v))
+		}
+		if v.AuthorEmail != "" {
+			line += " " + codeSpan(v.AuthorEmail)
+		}
+		if !v.AuthoredAt.IsZero() {
+			line += ", written " + d(v.AuthoredAt)
+		}
+		if !v.RemovedAt.IsZero() {
+			line += ", removed " + d(v.RemovedAt)
+		}
+		p("%s", line)
+	}
+	p("")
+}
+
+// ShortID is the first eight characters of a commit id, which is what GitHub
+// itself shows and enough to find the commit in its repository.
+func ShortID(sha string) string {
+	if r := []rune(sha); len(r) > 8 {
+		return string(r[:8])
+	}
+	return sha
+}
+
+// RemovedAuthor names who wrote a removed commit: the name typed into the
+// commit, with the account GitHub linked it to beside it when both are known.
+func RemovedAuthor(v model.RemovedCommit) string {
+	switch {
+	case v.AuthorName != "" && v.AuthorLogin != "" && v.AuthorName != v.AuthorLogin:
+		return v.AuthorName + " (" + v.AuthorLogin + ")"
+	case v.AuthorName != "":
+		return v.AuthorName
+	}
+	return v.AuthorLogin
+}
+
+func plural(n int, one, many string) string {
+	if n == 1 {
+		return "1 " + one
+	}
+	return fmt.Sprintf("%d %s", n, many)
+}
+
+func orElse(s, fallback string) string {
+	if strings.TrimSpace(s) == "" {
+		return fallback
+	}
+	return s
+}
+
+// mdLink writes a Markdown link to an address read out of the report. label
+// is Markdown already: escaped text or a code span. When the address is not
+// one a reader should be handed, the label is written alone.
+func mdLink(label, raw string) string {
+	target, ok := linkTarget(raw)
+	if !ok {
+		return label
+	}
+	return "[" + label + "](" + target + ")"
+}
+
+// mdURL encodes the characters that would end a Markdown link's address
+// early or start markup of their own. All of them have a percent form that
+// means the same to the server on the other end.
+var mdURL = strings.NewReplacer(
+	"(", "%28", ")", "%29", "<", "%3C", ">", "%3E", "[", "%5B", "]", "%5D",
+	"\"", "%22", "'", "%27", "`", "%60", "\\", "%5C", "|", "%7C", "*", "%2A",
+)
+
+// linkTarget decides whether an address from the report may become a link,
+// and returns it ready to sit inside one.
+//
+// These addresses are chosen by the account being scanned, or by a page that
+// names it: a link in a README, a package's home page, a funding link. Until
+// these sections existed the report linked to nothing but GitHub's advisory
+// pages. The rule is the one the web page applies in safeUrl (format.ts), for
+// the same reasons: only http and https, since "javascript:" needs no escaping
+// to survive and runs when clicked in a previewer that allows it; no
+// credentials, which is how "github.com@evil.example" dresses one host as
+// another; and a public host name, so the account cannot choose where a click
+// lands on the reader's own machine or network.
+func linkTarget(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > 2000 {
+		return "", false
+	}
+	for _, c := range s {
+		if unicode.IsSpace(c) || unicode.IsControl(c) {
+			return "", false
+		}
+	}
+	u, err := url.Parse(s)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || !publicHost(u.Hostname()) {
+		return "", false
+	}
+	return mdURL.Replace(s), true
+}
+
+// localSuffixes are the endings set aside for names that only mean something
+// on a local network.
+var localSuffixes = []string{"localhost", "local", "internal", "lan", "home", "corp", "arpa"}
+
+// publicHost reports whether a host name can be a public one: at least two
+// labels, the last of them letters (or punycode for letters) and not reserved
+// for local use. An IP address never passes, in any spelling: every form of
+// an IPv4 address ends in a number, a bare number is one label, and an IPv6
+// address has no dot before its end or ends in a number too.
+func publicHost(hostname string) bool {
+	labels := strings.Split(strings.ToLower(strings.TrimSuffix(hostname, ".")), ".")
+	if len(labels) < 2 {
+		return false
+	}
+	for _, label := range labels {
+		if label == "" {
+			return false
+		}
+	}
+	last := labels[len(labels)-1]
+	if !strings.HasPrefix(last, "xn--") {
+		if len(last) < 2 {
+			return false
+		}
+		for _, c := range last {
+			if c < 'a' || c > 'z' {
+				return false
+			}
+		}
+	}
+	return !slices.Contains(localSuffixes, last)
 }
 
 func b(v bool) string { return strconv.FormatBool(v) }

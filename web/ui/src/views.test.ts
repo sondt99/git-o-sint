@@ -2,7 +2,7 @@
 import { describe, expect, it } from "vitest";
 import { SECTIONS, renderSection, sectionByKey } from "./views";
 import type { Layout } from "./views";
-import type { Commit, Provenance, Relation, Report, Star } from "./types";
+import type { Commit, Issue, Package, Presence, Provenance, Relation, Report, Snapshot, Star, WebMention } from "./types";
 
 /* ----------------------------------------------------------- fixtures --- */
 
@@ -435,6 +435,176 @@ function build(pen: Pen): Report {
         _prov: prov("GET /search/issues"),
       },
     ],
+    issues: [
+      {
+        // Somebody else's issue: its repository, title, state and the person
+        // who opened it are all their text.
+        role: "commented",
+        repo: t("issue.repo", "acme-corp/platform"),
+        number: 44,
+        title: t("issue.title", "The loader drops the last plugin"),
+        author: t("issue.author", "a-friend"),
+        state: t("issue.state", "open"),
+        comments: 6,
+        created_at: pen.time("2024-04-10T08:00:00Z"),
+        updated_at: pen.time("2024-04-12T08:00:00Z"),
+        url: pen.url("issue.url", "https://github.com/acme-corp/platform/issues/44"),
+        _prov: prov("GET /search/issues"),
+      },
+      {
+        role: "opened",
+        repo: "target/widget",
+        number: 9,
+        title: "Document the retry",
+        author: target,
+        state: "closed",
+        created_at: pen.time("2024-01-05T08:00:00Z"),
+        updated_at: pen.time("2024-01-20T08:00:00Z"),
+        url: "https://github.com/target/widget/issues/9",
+        _prov: prov("GET /search/issues"),
+      },
+      {
+        // The newer of the two it opened, listed after the older one.
+        role: t("issue.role", "opened") as "opened",
+        repo: "acme-corp/platform",
+        number: 51,
+        author: target,
+        created_at: pen.time("2024-05-01T08:00:00Z"),
+        updated_at: pen.time("2024-05-03T08:00:00Z"),
+        url: "https://github.com/acme-corp/platform/issues/51",
+        _prov: prov("GET /search/issues"),
+      },
+    ],
+    extras: {
+      pronouns: t("extras.pronouns", "they/them"),
+      status: t("extras.status", "Shipping widgets"),
+      flags: [t("extras.flag", "Campus Expert")],
+      pinned: [t("extras.pinned", "target/widget"), "notes.md"],
+      sponsors: 0,
+      sponsoring: [t("extras.sponsoring", "a-friend"), "acme-corp"],
+      sponsoring_total: 5,
+      watching: 14,
+      _prov: prov("POST /graphql"),
+    },
+    elsewhere: [
+      {
+        // The weakest tie is listed first and claims to be verified, so the
+        // page has to do both the ordering and the marking itself.
+        platform: "gitlab",
+        handle: "target",
+        url: pen.url("presence3.url", "https://gitlab.example.com/target"),
+        basis: "same_name",
+        via: "gitlab",
+        _prov: prov("gitlab.example.com/api/v4/users"),
+      },
+      {
+        platform: t("presence.platform", "website"),
+        url: pen.url("presence.url", "https://target.example.com/"),
+        detail: t("presence.detail", "Linked from the profile README"),
+        basis: t("presence.basis", "declared") as "declared",
+        via: t("presence.via", "profile readme"),
+        _prov: prov("profile readme"),
+      },
+      {
+        platform: "keybase",
+        handle: t("presence.handle", "target_kb"),
+        name: t("presence.name", "Target Account"),
+        url: pen.url("presence2.url", "https://keybase.example.com/target_kb"),
+        basis: "proof",
+        via: "keybase",
+        _prov: prov("keybase.example.com/lookup"),
+      },
+      { platform: "npm", handle: "target-npm", basis: "packages", via: "npm registry", _prov: prov("npm registry") },
+    ],
+    packages: [
+      {
+        registry: t("package.registry", "npm"),
+        name: t("package.name", "widget-loader"),
+        version: t("package.version", "2.1.0"),
+        description: t("package.description", "Loads widgets on demand"),
+        url: pen.url("package.url", "https://registry.example.com/package/widget-loader"),
+        repo: t("package.repo", "target/widget"),
+        publisher: t("package.publisher", "target-npm"),
+        maintainers: [t("package.maintainer", "target-npm"), "a-friend-npm"],
+        downloads: 5400,
+        updated_at: pen.time("2024-05-11T08:00:00Z"),
+        _prov: prov("npm registry"),
+      },
+      {
+        // Tied by the account that publishes it: no repository is named.
+        registry: "crates.io",
+        name: "gadget",
+        url: pen.url("package2.url", "https://crates.example.com/crates/gadget"),
+        updated_at: ZERO_TIME,
+        _prov: prov("crates.io", "inferred"),
+      },
+    ],
+    removed_commits: [
+      {
+        repo: t("removed.repo", "target/widget"),
+        ref: t("removed.ref", "main"),
+        // As with the commits above: attack text inside the eight characters
+        // of the id the page keeps.
+        sha: t("", "9f8e7d6c5b4a39281706f5e4d3c2b1a098765432"),
+        replaced_by: t("removed.replaced", "0123456789abcdef0123456789abcdef01234567"),
+        message: `${t("removed.message", "Add the deploy settings")}\n\nA longer body.`,
+        author_name: t("removed.author", "Target Account"),
+        author_login: t("removed.login", "target"),
+        author_email: t("removed.email", "user@example.com"),
+        authored_at: pen.time("2024-05-01T08:00:00Z"),
+        removed_at: pen.time("2024-05-02T08:00:00Z"),
+        url: pen.url("removed.url", "https://github.com/target/widget/commit/9f8e7d6c5b4a39281706f5e4d3c2b1a098765432"),
+        _prov: prov("GET /repos/{owner}/{repo}/commits/{sha}"),
+      },
+      {
+        // Somebody else's commit, removed later than the one above.
+        repo: "acme-corp/platform",
+        ref: "release",
+        sha: "1".repeat(40),
+        author_name: "A Friend",
+        authored_at: pen.time("2024-05-20T08:00:00Z"),
+        removed_at: pen.time("2024-05-21T08:00:00Z"),
+        url: `https://github.com/acme-corp/platform/commit/${"1".repeat(40)}`,
+        _prov: prov("GET /repos/{owner}/{repo}/commits/{sha}"),
+      },
+    ],
+    snapshots: [
+      {
+        // Older than the account itself: the page then was somebody else's.
+        at: pen.time("2012-02-03T00:00:00Z"),
+        url: pen.url("snapshot2.url", "https://archive.example.com/web/2012/https://github.com/target"),
+        name: t("snapshot2.name", "An Earlier Holder"),
+        _prov: prov("web archive", "inferred"),
+      },
+      {
+        at: pen.time("2021-06-01T00:00:00Z"),
+        url: pen.url("snapshot.url", "https://archive.example.com/web/2021/https://github.com/target"),
+        name: t("snapshot.name", "Target Account"),
+        _prov: prov("web archive"),
+      },
+    ],
+    web_mentions: [
+      {
+        // No title was read, so the address is all there is to show.
+        site: "hackernews",
+        url: pen.url("web2.url", "https://news.example.com/item?id=2"),
+        created_at: pen.time("2023-02-01T08:00:00Z"),
+        _prov: prov("news.example.com/search"),
+      },
+      {
+        // Every part of this is text from another site: the title, the
+        // address it links to, and the name of whoever posted it.
+        site: t("web.site", "hackernews"),
+        title: t("web.title", "Show: a widget loader"),
+        url: pen.url("web.url", "https://news.example.com/item?id=1"),
+        link: pen.url("web.link", "https://github.com/target/widget"),
+        author: t("web.author", "someone"),
+        points: 120,
+        comments: 45,
+        created_at: pen.time("2024-03-01T08:00:00Z"),
+        _prov: prov("news.example.com/search"),
+      },
+    ],
     gists: [
       {
         id: t("gist.id", "aa11bb22"),
@@ -472,18 +642,24 @@ const FULL_COUNTS: Record<string, number> = {
   summary: 0,
   advisories: 2,
   mentions: 2,
+  web: 2,
   relations: 3,
   orgs: 2,
   repos: 5,
+  packages: 2,
   contributions: 3,
   commits: 6,
+  removed: 2,
   prs: 2,
+  issues: 3,
   discussions: 2,
   releases: 2,
   starred: 9,
   activity: 3,
   emails: 2,
   identities: 2,
+  elsewhere: 4,
+  snapshots: 2,
   keys: 2,
   warnings: 2,
 };
@@ -554,18 +730,24 @@ describe("the section list", () => {
       "Summary",
       "Advisories",
       "Named by others",
+      "On the web",
       "Relationships",
       "Organizations",
       "Repositories",
+      "Packages",
       "Contributions",
       "Commits",
+      "Removed commits",
       "Pull requests",
+      "Issues",
       "Discussions",
       "Releases",
       "Starred",
       "Recent activity",
       "Email addresses",
       "Other accounts",
+      "Elsewhere",
+      "Archived profile",
       "Published keys",
       "Gaps",
     ]);
@@ -595,6 +777,12 @@ describe("the section list", () => {
       relations: [],
       starred: [],
       recent_activity: [],
+      issues: [],
+      elsewhere: [],
+      packages: [],
+      removed_commits: [],
+      snapshots: [],
+      web_mentions: [],
       warnings: [],
     };
     for (const section of SECTIONS) {
@@ -857,6 +1045,403 @@ describe("the narrow screen entry layout", () => {
   });
 });
 
+/* ----------------------------------- beyond GitHub's own record of it --- */
+
+/** The values of one column of a section's table, by its heading, across every table in the pane. */
+function columnOf(key: string, report: Report, label: string): string[] {
+  const pane = render(key, report, "table");
+  return all(pane, "table.ledger").flatMap((table) => {
+    const at = all(table, "thead th").findIndex((th) => (th.textContent ?? "").trim() === label);
+    return at < 0 ? [] : all(table, "tbody tr").map((tr) => shownText(all(tr, "td")[at] as Element));
+  });
+}
+
+/** The summary's list of facts about the account, label to value. */
+function factsOf(report: Report): Record<string, string> {
+  const pane = render("summary", report, "table");
+  const labels = all(pane, "dl > dt").map(shownText);
+  const values = all(pane, "dl > dd").map(shownText);
+  return Object.fromEntries(labels.map((label, i) => [label, values[i] ?? ""]));
+}
+
+describe("accounts elsewhere", () => {
+  const report = build(PLAIN);
+  const one = (report.elsewhere ?? [])[2] as Presence;
+  const tied = (list: Array<Partial<Presence>>): Report => ({
+    ...EMPTY,
+    elsewhere: list.map((p, i) => ({ ...one, handle: `account-${i}`, ...p })),
+  });
+
+  it("puts the strongest tie first and says on every row what the tie rests on", () => {
+    expect(columnOf("elsewhere", report, "Tie")).toEqual([
+      "proved on both sides",
+      "the account links to it",
+      "publishes this account's packages",
+      "Lead same name only: a lead to check, nothing ties the two",
+    ]);
+    // Every basis the Go model defines, handed over weakest first.
+    const every = tied(
+      ["same_name", "address", "packages", "declared", "github_login", "proof"].map((basis) => ({ basis: basis as Presence["basis"] })),
+    );
+    expect(columnOf("elsewhere", every, "Tie")).toEqual([
+      "proved on both sides",
+      "signs in with this GitHub account",
+      "the account links to it",
+      "publishes this account's packages",
+      "registered to an address the account commits under",
+      "Lead same name only: a lead to check, nothing ties the two",
+    ]);
+  });
+
+  it("keeps the order the scan gave among rows on the same basis", () => {
+    const same = tied([{ basis: "declared" }, { basis: "proof" }, { basis: "declared" }, { basis: "proof" }]);
+    const names = all(render("elsewhere", same, "table"), "tbody tr td:first-child a").map((a) => a.textContent);
+    expect(names).toEqual(["account-1", "account-3", "account-0", "account-2"]);
+  });
+
+  // Each of these claims to be verified. A row that rests on a shared name,
+  // or on a basis this page has never heard of, is a lead whatever it says of
+  // itself, and has to look like one.
+  const leads: Array<[what: string, basis: string, words: string]> = [
+    ["a shared name", "same_name", "same name only: a lead to check, nothing ties the two"],
+    ["a basis this page does not know", "friend_of_a_friend", 'unrecognised basis "friend_of_a_friend": a lead to check'],
+    ["a basis named after something every object has", "constructor", 'unrecognised basis "constructor": a lead to check'],
+    ["no basis at all", "", "no basis recorded: a lead to check"],
+  ];
+
+  it.each(leads)("draws a row resting on %s as a lead, in both layouts, whatever its record claims", (_what, basis, words) => {
+    const verified: Provenance = { source: "another service", fetched_at: "2024-06-01T08:00:00Z", confidence: "verified" };
+    const claimed = tied([{ basis: basis as Presence["basis"], _prov: verified }, { basis: "proof", _prov: verified }]);
+
+    const rows = all(render("elsewhere", claimed, "table"), "tbody tr");
+    const [proof, lead] = [rows[0], rows[1]];
+    expect(lead?.querySelector("td")?.className).toContain("mark-inferred");
+    expect(lead?.querySelector("td")?.className).not.toContain("mark-verified");
+    expect(lead?.querySelector("td")?.textContent).toContain("Inferred, not confirmed");
+    expect(lead?.textContent).toContain("Lead");
+    expect(lead?.textContent).toContain(words);
+    expect(proof?.querySelector("td")?.className).toContain("mark-verified");
+    expect(proof?.textContent).not.toContain("Lead");
+    expect(proof?.textContent).not.toContain("Inferred");
+
+    const entries = all(render("elsewhere", claimed, "entries"), "li.entry");
+    expect(entries[1]?.className).toContain("mark-inferred");
+    expect(entries[1]?.className).not.toContain("mark-verified");
+    expect(entries[1]?.textContent).toContain("Lead");
+    expect(entries[1]?.textContent).toContain(words);
+    expect(entries[0]?.className).toContain("mark-verified");
+    expect(entries[0]?.textContent).not.toContain("Lead");
+  });
+
+  it("still shows a row as inferred when its own record says so, without calling it a lead", () => {
+    const unsure = tied([{ basis: "declared", _prov: { ...one._prov, confidence: "inferred" } }]);
+    const row = all(render("elsewhere", unsure, "table"), "tbody tr")[0];
+    expect(row?.querySelector("td")?.className).toContain("mark-inferred");
+    expect(row?.textContent).not.toContain("Lead");
+  });
+
+  it("links a handle to the address the record gives and never to GitHub", () => {
+    const pane = render("elsewhere", tied([{ handle: "octocat", url: "https://social.example.com/@octocat" }, { handle: "octocat", url: undefined }]), "table");
+    const links = all(pane, "a").map((a) => [a.textContent, a.getAttribute("href")]);
+    expect(links).toEqual([["octocat", "https://social.example.com/@octocat"]]);
+    // The second row has no address: its handle is text.
+    expect(all(pane, "tbody tr")[1]?.textContent).toContain("octocat");
+  });
+
+  it("shows an address it will not link, so the reader sees what the record holds", () => {
+    const pane = render("elsewhere", tied([{ handle: "octocat", url: "javascript:alert(1)" }]), "table");
+    expect(all(pane, "a")).toHaveLength(0);
+    expect(pane.textContent).toContain("octocat");
+    expect(pane.textContent).toContain("javascript:alert(1)");
+  });
+});
+
+describe("removed commits", () => {
+  const report = build(PLAIN);
+
+  it("says what a removed commit is, and that it may have been pushed again", () => {
+    const note = render("removed", report, "table").querySelector("header p")?.textContent ?? "";
+    expect(note).toContain("These are commits a later push took out of a branch: a force push, an amend or a reset.");
+    expect(note).toContain("One of them may have been rewritten and pushed again under another id");
+    // Said for an empty list as well, where it matters most.
+    expect(render("removed", EMPTY, "table").querySelector("header p")?.textContent).toContain("pushed again under another id");
+  });
+
+  it("lists the newest removal first and links the short id to the commit", () => {
+    const pane = render("removed", report, "table");
+    expect(columnOf("removed", report, "Removed")).toEqual(["2024-05-21", "2024-05-02"]);
+    expect(columnOf("removed", report, "Written")).toEqual(["2024-05-20", "2024-05-01"]);
+    const ids = all(pane, "tbody tr td:first-child a").map((a) => [a.textContent, a.getAttribute("href")]);
+    expect(ids).toEqual([
+      ["11111111", `https://github.com/acme-corp/platform/commit/${"1".repeat(40)}`],
+      ["9f8e7d6c", "https://github.com/target/widget/commit/9f8e7d6c5b4a39281706f5e4d3c2b1a098765432"],
+    ]);
+  });
+
+  it("shows the repository, the branch, the first line of the message and who wrote it", () => {
+    expect(tableRecords(render("removed", report, "table"))[1]).toEqual(
+      ["9f8e7d6c", "target/widget", "main", "Add the deploy settings", "Target Account target", "user@example.com", "2024-05-01", "2024-05-02"].sort(),
+    );
+    // The other commit is somebody else's: a name, no account, and no address.
+    expect(columnOf("removed", report, "Author")).toEqual(["A Friend", "Target Account target"]);
+    expect(columnOf("removed", report, "Author address")).toEqual(["", "user@example.com"]);
+  });
+});
+
+describe("issues", () => {
+  const report = build(PLAIN);
+  const groups = (r: Report): Array<[string, string[]]> =>
+    all(render("issues", r, "table"), "section").map((section) => [
+      shownText(section.querySelector("h3") as Element),
+      all(section, "tbody tr td:first-child a").map((a) => a.textContent ?? ""),
+    ]);
+
+  it("splits them by the part the account took, each group newest first", () => {
+    expect(groups(report)).toEqual([
+      ["Opened 2", ["acme-corp/platform#51", "target/widget#9"]],
+      ["Commented in 1", ["acme-corp/platform#44"]],
+    ]);
+  });
+
+  it("names who opened an issue only where that is somebody else", () => {
+    const tables = all(render("issues", report, "table"), "table.ledger");
+    expect(all(tables[0] as Element, "thead th").map((th) => th.textContent)).not.toContain("Opened by");
+    expect(columnOf("issues", report, "Opened by")).toEqual(["a-friend"]);
+  });
+
+  it("shows no group that has nothing in it", () => {
+    const opened: Report = { ...report, issues: (report.issues ?? []).filter((i) => i.role === "opened") };
+    expect(groups(opened).map(([title]) => title)).toEqual(["Opened 2"]);
+  });
+
+  it("claims no part for an issue whose role it does not know", () => {
+    const one = (report.issues ?? [])[0] as Issue;
+    const odd: Report = { ...report, issues: [{ ...one, role: "assigned" as Issue["role"] }, ...(report.issues ?? []).slice(1)] };
+    expect(groups(odd)).toEqual([
+      ["Opened 2", ["acme-corp/platform#51", "target/widget#9"]],
+      ["Part taken not recorded 1", ["acme-corp/platform#44"]],
+    ]);
+  });
+
+  it("orders by when an issue was opened where its last activity was never recorded", () => {
+    const one = (report.issues ?? [])[1] as Issue;
+    const undated: Report = {
+      ...EMPTY,
+      issues: [
+        { ...one, number: 1, created_at: "2022-01-01T00:00:00Z", updated_at: ZERO_TIME },
+        { ...one, number: 2, created_at: "2023-01-01T00:00:00Z", updated_at: ZERO_TIME },
+        { ...one, number: 3, created_at: "2021-01-01T00:00:00Z", updated_at: "2024-01-01T00:00:00Z" },
+      ],
+    };
+    expect(groups(undated)).toEqual([["Opened 3", ["target/widget#3", "target/widget#2", "target/widget#1"]]]);
+    expect(columnOf("issues", undated, "Last activity")).toEqual(["2024-01-01", "2023-01-01", "2022-01-01"]);
+  });
+});
+
+describe("packages", () => {
+  const report = build(PLAIN);
+
+  it("lists them by registry, with the repository each is built from and its maintainers by name", () => {
+    expect(columnOf("packages", report, "Registry")).toEqual(["crates.io", "npm"]);
+    expect(columnOf("packages", report, "Built from")).toEqual(["tied by its publisher", "target/widget"]);
+    expect(columnOf("packages", report, "Maintainers")).toEqual(["", "target-npm, a-friend-npm"]);
+    const links = all(render("packages", report, "table"), "a").map((a) => [a.textContent, a.getAttribute("href")]);
+    expect(links).toEqual([
+      ["gadget", "https://crates.example.com/crates/gadget"],
+      ["widget-loader", "https://registry.example.com/package/widget-loader"],
+      ["target/widget", "https://github.com/target/widget"],
+    ]);
+  });
+
+  it("never takes a registry account for a GitHub account", () => {
+    const one = (report.packages ?? [])[0] as Package;
+    const named: Report = { ...EMPTY, packages: [{ ...one, publisher: "octocat", maintainers: ["octocat", "a-friend"] }] };
+    for (const layout of LAYOUTS) {
+      const pane = render("packages", named, layout);
+      expect(pane.textContent).toContain("octocat");
+      expect(all(pane, "a").map((a) => a.getAttribute("href"))).toEqual([
+        "https://registry.example.com/package/widget-loader",
+        "https://github.com/target/widget",
+      ]);
+    }
+  });
+});
+
+describe("archived copies of the profile", () => {
+  const report = build(PLAIN);
+
+  it("lists the newest first, each linked by its date, with the name the page showed", () => {
+    const pane = render("snapshots", report, "table");
+    const dates = all(pane, "tbody tr td:first-child a").map((a) => [a.textContent, a.getAttribute("href")]);
+    expect(dates).toEqual([
+      ["2021-06-01", "https://archive.example.com/web/2021/https://github.com/target"],
+      ["2012-02-03", "https://archive.example.com/web/2012/https://github.com/target"],
+    ]);
+    expect(columnOf("snapshots", report, "Name shown then")).toEqual(["Target Account", "An Earlier Holder"]);
+  });
+
+  it("marks a copy from before the account existed and says so in words, in both layouts", () => {
+    const rows = all(render("snapshots", report, "table"), "tbody tr");
+    expect(rows[0]?.querySelector("td")?.className).toContain("mark-verified");
+    expect(rows[0]?.textContent).not.toContain("before this account existed");
+    expect(rows[1]?.querySelector("td")?.className).toContain("mark-inferred");
+    expect(rows[1]?.textContent).toContain("From before this account existed");
+
+    const entries = all(render("snapshots", report, "entries"), "li.entry");
+    expect(entries[0]?.className).toContain("mark-verified");
+    expect(entries[1]?.className).toContain("mark-inferred");
+    expect(entries[1]?.textContent).toContain("From before this account existed");
+  });
+
+  it("does not say when a copy is from if its date was never recorded", () => {
+    const one = (report.snapshots ?? [])[1] as Snapshot;
+    const pane = render("snapshots", { ...EMPTY, snapshots: [{ ...one, at: ZERO_TIME }] }, "table");
+    expect(all(pane, "tbody tr td:first-child a").map((a) => a.textContent)).toEqual(["Undated copy"]);
+  });
+});
+
+describe("pages on the web", () => {
+  const report = build(PLAIN);
+
+  it("lists the newest first, the title linked to the page and what it links to beside it", () => {
+    const pane = render("web", report, "table");
+    const links = all(pane, "a").map((a) => [a.textContent, a.getAttribute("href")]);
+    expect(links).toEqual([
+      ["Show: a widget loader", "https://news.example.com/item?id=1"],
+      ["target/widget", "https://github.com/target/widget"],
+      // With no title read, the address stands in for one.
+      ["https://news.example.com/item?id=2", "https://news.example.com/item?id=2"],
+    ]);
+    expect(tableRecords(pane)[0]).toEqual(["Show: a widget loader", "hackernews", "target/widget", "someone", "120", "45", "2024-03-01"].sort());
+  });
+
+  it("never takes the person who posted a page for a GitHub account", () => {
+    const one = (report.web_mentions ?? [])[1] as WebMention;
+    for (const layout of LAYOUTS) {
+      const pane = render("web", { ...EMPTY, web_mentions: [{ ...one, author: "octocat" }] }, layout);
+      expect(pane.textContent).toContain("octocat");
+      expect(all(pane, "a").map((a) => a.getAttribute("href"))).not.toContain("https://github.com/octocat");
+      expect(all(pane, "a").map((a) => a.textContent)).not.toContain("octocat");
+    }
+  });
+});
+
+describe("addresses in the records read from outside GitHub", () => {
+  const report = build(PLAIN);
+
+  /** The words each section links with its record's own address. */
+  const LINKED: Record<string, string> = {
+    web: "Show: a widget loader",
+    packages: "widget-loader",
+    removed: "9f8e7d6c",
+    issues: "acme-corp/platform#44",
+    elsewhere: "target_kb",
+    snapshots: "2021-06-01",
+  };
+
+  /** The report with one address in every place these records carry one. */
+  const pointedAt = (url: string): Report => ({
+    ...report,
+    issues: (report.issues ?? []).map((v) => ({ ...v, url })),
+    elsewhere: (report.elsewhere ?? []).map((v) => ({ ...v, url })),
+    packages: (report.packages ?? []).map((v) => ({ ...v, url })),
+    removed_commits: (report.removed_commits ?? []).map((v) => ({ ...v, url })),
+    snapshots: (report.snapshots ?? []).map((v) => ({ ...v, url })),
+    web_mentions: (report.web_mentions ?? []).map((v) => ({ ...v, url, link: url })),
+  });
+
+  it("links each record by its own address when that address is an ordinary one", () => {
+    // The control for the cases below: without it they would pass on a page
+    // that linked nothing at all.
+    const pointed = pointedAt("https://example.com/somewhere");
+    for (const [key, label] of Object.entries(LINKED)) {
+      for (const layout of LAYOUTS) {
+        const found = all(render(key, pointed, layout), "a").find((a) => a.textContent === label);
+        expect(found?.getAttribute("href"), `${key} as ${layout}`).toBe("https://example.com/somewhere");
+      }
+    }
+  });
+
+  it.each([
+    "javascript:alert(1)",
+    "JaVaScRiPt:alert(1)",
+    "java\tscript:alert(1)",
+    "data:text/html,<script>alert(1)</script>",
+    "vbscript:msgbox(1)",
+    "file:///etc/passwd",
+    "localhost",
+    "http://localhost:8080/admin",
+    "127.0.0.1",
+    "http://2130706433/",
+    "http://[::1]/",
+    "http://192.168.1.1/",
+    "https://github.com@evil.example/x",
+  ])("shows a record whose address is %j as text, with no link made from it", (url) => {
+    const pointed = pointedAt(url);
+    for (const [key, label] of Object.entries(LINKED)) {
+      for (const layout of LAYOUTS) {
+        const pane = render(key, pointed, layout);
+        const links = all(pane, "a");
+        // What is left is what the page builds itself from a name, and that
+        // only ever leads to GitHub.
+        for (const a of links) expect(new URL(a.getAttribute("href") ?? "").origin, `${key} as ${layout}`).toBe("https://github.com");
+        expect(links.map((a) => a.textContent), `${key} as ${layout}`).not.toContain(label);
+        expect(pane.textContent, `${key} as ${layout}`).toContain(label);
+      }
+    }
+  });
+});
+
+describe("what the account says about itself", () => {
+  const report = build(PLAIN);
+
+  it("is shown with the profile, after the profile's own facts", () => {
+    const facts = factsOf(report);
+    expect(facts["Pronouns"]).toBe("they/them");
+    expect(facts["Status"]).toBe("Shipping widgets");
+    expect(facts["In GitHub programmes"]).toBe("Campus Expert");
+    expect(facts["Pinned"]).toBe("target/widget, notes.md");
+    expect(facts["Sponsoring"]).toBe("a-friend, acme-corp 2 of 5 listed");
+    expect(facts["Repositories watched"]).toBe("14");
+    const labels = Object.keys(facts);
+    expect(labels.indexOf("Pronouns")).toBeGreaterThan(labels.indexOf("Name"));
+  });
+
+  it("is shown when the profile itself was not read", () => {
+    const facts = factsOf({ ...EMPTY, extras: report.extras });
+    expect(Object.keys(facts)).toEqual(["Pronouns", "Status", "In GitHub programmes", "Pinned", "Public sponsors", "Sponsoring", "Repositories watched"]);
+  });
+
+  it("adds nothing when the scan read none of it", () => {
+    expect(factsOf({ ...report, extras: undefined })).toEqual(factsOf({ ...report, extras: { _prov: report.extras!._prov } }));
+    expect(Object.keys(factsOf({ ...EMPTY, extras: { _prov: report.extras!._prov } }))).toEqual([]);
+  });
+
+  it("shows a sponsor count of zero, which was read, and not one that never was", () => {
+    expect(factsOf(report)["Public sponsors"]).toBe("0");
+    expect(factsOf({ ...report, extras: { ...report.extras!, sponsors: 1200 } })["Public sponsors"]).toBe("1,200");
+    expect(factsOf({ ...report, extras: { ...report.extras!, sponsors: undefined } })).not.toHaveProperty("Public sponsors");
+  });
+
+  it("says how many it sponsors when the list is shorter than the count, or missing", () => {
+    const sponsoring = (list: string[] | undefined, total: number | undefined) =>
+      factsOf({ ...report, extras: { ...report.extras!, sponsoring: list, sponsoring_total: total } })["Sponsoring"];
+    expect(sponsoring(["a-friend"], 1)).toBe("a-friend");
+    expect(sponsoring(["a-friend"], undefined)).toBe("a-friend");
+    expect(sponsoring([], 4)).toBe("4 none of them listed");
+    expect(sponsoring(undefined, 0)).toBeUndefined();
+  });
+
+  it("links a pinned repository and an account it sponsors to GitHub, and leaves a gist's file name as text", () => {
+    const links = all(render("summary", { ...EMPTY, extras: report.extras }, "table"), "a").map((a) => [a.textContent, a.getAttribute("href")]);
+    expect(links).toEqual([
+      ["target/widget", "https://github.com/target/widget"],
+      ["a-friend", "https://github.com/a-friend"],
+      ["acme-corp", "https://github.com/acme-corp"],
+    ]);
+  });
+});
+
 /* ---------------------------------------------------------------- links --- */
 
 describe("links", () => {
@@ -949,6 +1534,10 @@ describe("links", () => {
       ...report,
       profile: { ...report.profile!, blog },
       social: [{ provider: "generic", url: blog }],
+      // What the account pins and sponsors is linked to GitHub by name, which
+      // is not what this test is about: it counts the links the profile's
+      // own addresses produce.
+      extras: undefined,
     };
     const pane = render("summary", hostile, "table");
     expect(anchors(pane)).toHaveLength(0);
@@ -1148,8 +1737,17 @@ describe("text a scanned account controls stays text", () => {
     // What the reader must be able to read back, character for character.
     // Lower case throughout: the page capitalises some labels.
     const shown: Record<string, string[]> = {
-      summary: ["profile.name", "profile.company", "profile.location", "profile.bio", "profile.email", "social.provider", "stat.label", "stat.note", "stat.text"],
+      summary: [
+        "profile.name", "profile.company", "profile.location", "profile.bio", "profile.email", "social.provider", "stat.label", "stat.note", "stat.text",
+        "extras.pronouns", "extras.status", "extras.flag", "extras.pinned", "extras.sponsoring",
+      ],
       advisories: ["advisory.ghsa", "advisory2.ghsa", "advisory.severity", "advisory.cve", "advisory.role"],
+      web: ["web.site", "web.title", "web.author"],
+      packages: ["package.name", "package.registry", "package.version", "package.description", "package.repo", "package.publisher", "package.maintainer"],
+      removed: ["removed.repo", "removed.ref", "removed.message", "removed.author", "removed.login", "removed.email"],
+      issues: ["issue.repo", "issue.title", "issue.author", "issue.state"],
+      elsewhere: ["presence.platform", "presence.handle", "presence.name", "presence.detail", "presence.via", "presence.basis"],
+      snapshots: ["snapshot.name", "snapshot2.name"],
       relations: ["relation.login", "relation.name", "relation.strength"],
       orgs: ["org.login", "org.name"],
       repos: ["repo.name", "repo.relation", "repo.language"],

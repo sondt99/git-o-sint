@@ -964,3 +964,59 @@ describe("the check on a username", () => {
     });
   });
 });
+
+/* ------------------------------------------- the collectors added later --- */
+
+/**
+ * Six collectors read more than GitHub's own record of an account. They are
+ * kept apart from NAMES on purpose: NAMES is a copy of collect.Pipeline, and
+ * these are not registered there yet. When they are, they join NAMES and
+ * LINES above in the pipeline's order and this block can go.
+ */
+const LATER: [collector: string, empty: string, one: string, many: string][] = [
+  ["issues", "0 issues", "1 issue", "3 issues"],
+  ["removed", "0 removed commits", "1 removed commit", "3 removed commits"],
+  ["declared", "0 declared links", "1 declared link", "2 declared links"],
+  ["elsewhere", "0 accounts elsewhere", "1 account elsewhere", "3 accounts elsewhere"],
+  ["packages", "0 packages", "1 package", "3 packages"],
+  ["web", "0 pages linking to it", "1 page linking to it", "3 pages linking to it"],
+];
+
+describe("what a step of a later collector found", () => {
+  /** Every list these collectors fill, with this many records in each. */
+  const holding = (count: number): Report => ({
+    ...EMPTY,
+    issues: some(count),
+    removed_commits: some(count),
+    elsewhere: some(count),
+    packages: some(count),
+    web_mentions: some(count),
+  });
+
+  it.each(LATER)("%s has a line of its own, with a token or without", (collector, empty) => {
+    for (const anonymous of [false, true]) {
+      expect(found(collector, EMPTY, anonymous)).toBe(empty);
+      // A list that is there and empty reads the same as one that is absent.
+      expect(found(collector, holding(0), anonymous)).toBe(empty);
+      expect(found(collector, EMPTY, anonymous)).not.toBe("done");
+    }
+  });
+
+  it.each(LATER.filter(([collector]) => collector !== "declared"))("%s counts its own list", (collector, _empty, one, many) => {
+    expect(found(collector, holding(1), false)).toBe(one);
+    expect(found(collector, holding(3), false)).toBe(many);
+  });
+
+  it("declared counts only the rows that rest on the account's own links", () => {
+    // The list of accounts elsewhere is filled by three collectors. A line
+    // that counted all of it would credit this step with what another found.
+    const tied = (basis: string) => ({ platform: "website", basis }) as NonNullable<Report["elsewhere"]>[number];
+    const one = { ...EMPTY, elsewhere: [tied("proof"), tied("declared"), tied("same_name")] };
+    const two = { ...EMPTY, elsewhere: [tied("declared"), tied("packages"), tied("declared")] };
+    expect(found("declared", one, false)).toBe("1 declared link");
+    expect(found("declared", two, false)).toBe("2 declared links");
+    expect(found("elsewhere", one, false)).toBe("3 accounts elsewhere");
+    // Rows with nothing in them, as a careless report could carry, are not counted.
+    expect(found("declared", { ...EMPTY, elsewhere: some(3) }, false)).toBe("0 declared links");
+  });
+});

@@ -29,12 +29,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/sondt99/gosint/internal/collect"
 	"github.com/sondt99/gosint/internal/export"
@@ -370,7 +372,7 @@ func Step(w http.ResponseWriter, r *http.Request) {
 		dropped := Clean(body.Report)
 		if dropped > 0 {
 			body.Report.AddWarning("hosted", fmt.Sprintf(
-				"%d record(s) in the report sent back with this step were not shaped like real GitHub names and were dropped", dropped))
+				"%d record(s) in the report sent back with this step were not shaped like records a scan writes and were dropped", dropped))
 		}
 		opts.Seed = body.Report
 	} else if at > 0 {
@@ -435,9 +437,83 @@ func validSHA(s string) bool {
 	return true
 }
 
+// registries is every package registry a Package may name. It is the list in
+// the model's own description of the field: a registry the scan starts to
+// read has to be added here as well, or its rows are dropped on the way back.
+var registries = []string{"npm", "pypi", "crates.io"}
+
+// plainName reports whether a name on a service other than GitHub is free of
+// what could turn a lookup of it into a different request. There is no one
+// rule for such names: a registry scopes them with "@" and "/", other services
+// use dots, colons and tildes. So nothing is required of the name, and only
+// what steers a request is refused: a query or a fragment, a percent escape,
+// a backslash, a control character, and a path segment that climbs.
+func plainName(s string) bool {
+	if s == "" || len(s) > 200 {
+		return false
+	}
+	for _, c := range s {
+		if unicode.IsControl(c) || strings.ContainsRune(`?#%\`, c) {
+			return false
+		}
+	}
+	for _, part := range strings.Split(s, "/") {
+		if part == "." || part == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+// webAddress reports whether s is an http or https address with a host. It is
+// asked only of addresses a collector builds itself, to a registry's page for
+// a package or to an archived copy, which are always that. One that is not
+// was not written by a collector.
+func webAddress(s string) bool {
+	u, err := url.Parse(strings.TrimSpace(s))
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" && u.User == nil
+}
+
+// copied reports whether a piece of text taken down from what somebody typed
+// can be carried as it is. An address out of a profile or a README comes in
+// any shape, "example.com/me" with no scheme among them, and it is recorded
+// and never followed, so nothing is asked of its shape. A control character
+// is the one thing no such text holds honestly.
+func copied(s string) bool {
+	return !strings.ContainsFunc(s, unicode.IsControl)
+}
+
+func validPresence(v model.Presence) bool {
+	// A known basis, because the basis is what says how far the row can be
+	// trusted, and one nothing knows could be shown as anything. A platform
+	// and a handle or an address, because that is what makes a row a row:
+	// the scan's own merge of these rows drops one without them.
+	if !export.KnownBasis(v.Basis) || strings.TrimSpace(v.Platform) == "" || !copied(v.Platform) {
+		return false
+	}
+	if v.Handle == "" && strings.TrimSpace(v.URL) == "" {
+		return false
+	}
+	return (v.Handle == "" || plainName(v.Handle)) && copied(v.URL)
+}
+
+func validPackage(v model.Package) bool {
+	// The repository may be empty: a package tied by the account that
+	// publishes it has none.
+	return slices.Contains(registries, v.Registry) && plainName(v.Name) &&
+		(v.Repo == "" || validRepo(v.Repo)) && webAddress(v.URL)
+}
+
 // Clean removes from a client supplied report every record a collector could
 // turn into a request and whose name is not shaped like a real one, and every
 // repository flagged private. It returns how many records it dropped.
+//
+// What has to hold for a row to be kept depends on what a later step could do
+// with it. A repository name or a login goes into a GitHub request made with
+// the deployment's credential, so it has to be exactly a name GitHub allows.
+// A name on another service can go into a request to that service, so it has
+// to be free of what steers one. An address is never followed, so it is held
+// only to what a collector would have written.
 func Clean(rep *model.Report) int {
 	dropped := 0
 	if rep.Profile != nil && !strings.EqualFold(rep.Profile.Login, rep.Target) {
@@ -453,6 +529,20 @@ func Clean(rep *model.Report) int {
 	rep.Starred = keep(rep.Starred, &dropped, func(v model.Star) bool { return validRepo(v.Repo) && ValidTarget(v.Owner) })
 	rep.Mentions = keep(rep.Mentions, &dropped, func(v model.Mention) bool { return validRepo(v.Repo) })
 	rep.Discussions = keep(rep.Discussions, &dropped, func(v model.Discussion) bool { return validRepo(v.Repo) })
+	rep.Issues = keep(rep.Issues, &dropped, func(v model.Issue) bool { return validRepo(v.Repo) })
+	rep.Removed = keep(rep.Removed, &dropped, func(v model.RemovedCommit) bool { return validRepo(v.Repo) && validSHA(v.SHA) })
+	rep.Presence = keep(rep.Presence, &dropped, validPresence)
+	rep.Packages = keep(rep.Packages, &dropped, validPackage)
+	rep.Snapshots = keep(rep.Snapshots, &dropped, func(v model.Snapshot) bool { return webAddress(v.URL) })
+	rep.WebMentions = keep(rep.WebMentions, &dropped, func(v model.WebMention) bool { return webAddress(v.URL) && copied(v.Link) })
+	if e := rep.Extras; e != nil {
+		// One record, not a list, so it is kept and what is inside it is
+		// checked. An account it sponsors is a login. A pinned entry is a
+		// repository when it has a slash in it and a gist's file name when
+		// it has none, and only the first of those can become a request.
+		e.Sponsoring = keep(e.Sponsoring, &dropped, ValidTarget)
+		e.Pinned = keep(e.Pinned, &dropped, func(s string) bool { return !strings.Contains(s, "/") || validRepo(s) })
+	}
 	if rep.Plan != nil {
 		// The plan is rewritten by every step from the server's own options.
 		// The one part carried over is the list of collectors, and only real

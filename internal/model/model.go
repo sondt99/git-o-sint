@@ -356,9 +356,6 @@ type Discussion struct {
 	Prov      Provenance `json:"_prov"`
 }
 
-// RelationSignal is one measurable interaction channel between the target and
-// another account. Every signal keeps its raw Count so a reader can audit the
-// score instead of trusting it.
 // Issue is one issue the account opened, or one it commented in without
 // having opened it.
 type Issue struct {
@@ -505,6 +502,9 @@ type Extras struct {
 	Prov            Provenance `json:"_prov"`
 }
 
+// RelationSignal is one measurable interaction channel between the target and
+// another account. Every signal keeps its raw Count so a reader can audit the
+// score instead of trusting it.
 type RelationSignal struct {
 	Kind   string  `json:"kind"`
 	Count  int     `json:"count"`
