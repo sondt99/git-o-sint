@@ -106,20 +106,20 @@ func TestOpenRefusesWhatItCannotUse(t *testing.T) {
 // transport writes the address it was asking into its own errors, and those
 // errors reach a visitor.
 func TestErrorsNeverCarryTheCredential(t *testing.T) {
-	const secret = "postgresql://neondb_owner:hunter2@ep-secret-pooler.c-5.example.neon.tech/neondb"
+	const secret = "postgresql://db-user:hunter2@db-host.example.neon.tech/the-db"
 	f := newFakeDB(t)
 	// The database quotes its own host and the credential in its answer,
 	// which is what a real one does in some of its messages.
 	f.answer = func(map[string]any) (int, string) {
 		return http.StatusBadRequest,
-			`{"message":"could not connect to ep-secret-pooler.c-5.example.neon.tech using ` + secret + `","code":"08006"}`
+			`{"message":"could not connect to db-host.example.neon.tech using ` + secret + `","code":"08006"}`
 	}
 	s := f.store(secret)
 	_, err := s.c.Query(context.Background(), `SELECT 1`)
 	if err == nil {
 		t.Fatal("the failure was not reported")
 	}
-	for _, part := range []string{secret, "hunter2", "neondb_owner", "ep-secret-pooler", "neon.tech"} {
+	for _, part := range []string{secret, "hunter2", "db-user", "db-host", "neon.tech"} {
 		if strings.Contains(err.Error(), part) {
 			t.Errorf("the error carries %q: %s", part, err)
 		}
@@ -133,9 +133,9 @@ func TestErrorsNeverCarryTheCredential(t *testing.T) {
 // database error in front of a visitor, wherever it lives, goes through Safe,
 // so the rule above holds past the edge of this package too.
 func TestSafeIsTheSamePathForCallersOutsideThisPackage(t *testing.T) {
-	const secret = "postgresql://neondb_owner:hunter2@ep-secret-pooler.c-5.example.neon.tech/neondb"
-	out := Safe(errors.New(`Post "https://ep-secret-pooler.c-5.example.neon.tech/sql": dial tcp: no such host, using ` + secret))
-	for _, part := range []string{secret, "hunter2", "neondb_owner", "ep-secret-pooler", "neon.tech"} {
+	const secret = "postgresql://db-user:hunter2@db-host.example.neon.tech/the-db"
+	out := Safe(errors.New(`Post "https://db-host.example.neon.tech/sql": dial tcp: no such host, using ` + secret))
+	for _, part := range []string{secret, "hunter2", "db-user", "db-host", "neon.tech"} {
 		if strings.Contains(out, part) {
 			t.Errorf("Safe kept %q: %s", part, out)
 		}
