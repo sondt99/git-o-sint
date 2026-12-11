@@ -75,7 +75,17 @@ type Result struct {
 	Keys       KeyChanges      `json:"keys"`
 	Relations  RelationChanges `json:"relations"`
 	Contribs   ContribChanges  `json:"contributions"`
-	Counters   []CounterChange `json:"counters,omitempty"`
+
+	Presence    PresenceChanges `json:"elsewhere"`
+	Removed     RemovedChanges  `json:"removed_commits"`
+	Snapshots   SnapshotChanges `json:"snapshots"`
+	Packages    PackageChanges  `json:"packages"`
+	Issues      IssueChanges    `json:"issues"`
+	Mentions    ThreadChanges   `json:"mentions"`
+	Discussions ThreadChanges   `json:"discussions"`
+	Extras      ExtrasChanges   `json:"extras"`
+
+	Counters []CounterChange `json:"counters,omitempty"`
 }
 
 // Run identifies one of the two scans.
@@ -307,6 +317,192 @@ type Delta struct {
 	Change int `json:"change"`
 }
 
+// PresenceChanges lists the accounts elsewhere that appeared, disappeared, or
+// are tied to this account for a different reason than before.
+type PresenceChanges struct {
+	Added   []PresenceRef `json:"added,omitempty"`
+	Removed []PresenceRef `json:"removed,omitempty"`
+	// BasisChanged holds the rows both scans saw on a different basis. It is
+	// the strongest finding this package can produce: a row that was a shared
+	// name and is now a proof means the two accounts answer for each other,
+	// which is a different statement about the world than either scan alone.
+	BasisChanged []PresenceBasisChange `json:"basis_changed,omitempty"`
+}
+
+// PresenceRef is one account outside GitHub and the reason it is in the report.
+type PresenceRef struct {
+	Platform string `json:"platform"`
+	Handle   string `json:"handle,omitempty"`
+	URL      string `json:"url,omitempty"`
+	Name     string `json:"name,omitempty"`
+	Basis    string `json:"basis,omitempty"`
+	Via      string `json:"via,omitempty"`
+	Inferred bool   `json:"inferred,omitempty"`
+}
+
+// PresenceBasisChange is one account elsewhere that both scans found, tied to
+// this one differently each time.
+type PresenceBasisChange struct {
+	Platform string `json:"platform"`
+	Handle   string `json:"handle,omitempty"`
+	URL      string `json:"url,omitempty"`
+	From     string `json:"from"`
+	To       string `json:"to"`
+	// Stronger says which way it moved. The two directions mean opposite
+	// things and must never be listed together as "changed".
+	Stronger bool `json:"stronger"`
+}
+
+// RemovedChanges lists commits that a push took out of a branch.
+type RemovedChanges struct {
+	// Added is the finding. A commit listed here by the newer scan and not by
+	// the older one means a branch was rewritten between the two.
+	Added []RemovedCommitRef `json:"added,omitempty"`
+	// Gone counts the rows only the older scan holds. They are counted and not
+	// listed, because a row leaving is almost always the events window moving
+	// on and not a commit coming back.
+	Gone int `json:"no_longer_listed,omitempty"`
+}
+
+// RemovedCommitRef is one commit a push removed, without the commit's text.
+type RemovedCommitRef struct {
+	Repo        string    `json:"repo"`
+	Ref         string    `json:"ref,omitempty"`
+	SHA         string    `json:"sha"`
+	AuthorLogin string    `json:"author_login,omitempty"`
+	AuthoredAt  time.Time `json:"authored_at,omitzero"`
+	RemovedAt   time.Time `json:"removed_at,omitzero"`
+}
+
+// SnapshotChanges is what the archived copies of the profile page say.
+type SnapshotChanges struct {
+	// NameChange is the finding: the newest capture each scan read shows a
+	// different display name, which is a rename.
+	NameChange *SnapshotNameChange `json:"name_change,omitempty"`
+	// Added and Gone count the captures only one scan holds. A new capture is
+	// the archive having crawled the page again, which is not a finding.
+	Added int `json:"new_captures,omitempty"`
+	Gone  int `json:"no_longer_listed,omitempty"`
+}
+
+// SnapshotNameChange is the display name the newest usable capture showed in
+// each scan.
+type SnapshotNameChange struct {
+	From   string    `json:"from"`
+	FromAt time.Time `json:"from_at,omitzero"`
+	To     string    `json:"to"`
+	ToAt   time.Time `json:"to_at,omitzero"`
+}
+
+// PackageChanges lists published packages that appeared, disappeared or moved
+// to another version.
+type PackageChanges struct {
+	Added          []PackageRef           `json:"added,omitempty"`
+	Removed        []PackageRef           `json:"removed,omitempty"`
+	VersionChanged []PackageVersionChange `json:"version_changed,omitempty"`
+}
+
+// PackageRef names one package on one registry.
+type PackageRef struct {
+	Registry string `json:"registry"`
+	Name     string `json:"name"`
+	Version  string `json:"version,omitempty"`
+	Repo     string `json:"repo,omitempty"`
+	Inferred bool   `json:"inferred,omitempty"`
+}
+
+// PackageVersionChange is one package both scans found, at two versions.
+type PackageVersionChange struct {
+	Registry string `json:"registry"`
+	Name     string `json:"name"`
+	From     string `json:"from"`
+	To       string `json:"to"`
+}
+
+// IssueChanges lists issues that appeared, disappeared or were opened and
+// then closed.
+type IssueChanges struct {
+	Added        []IssueRef         `json:"added,omitempty"`
+	Removed      []IssueRef         `json:"removed,omitempty"`
+	StateChanged []IssueStateChange `json:"state_changed,omitempty"`
+}
+
+// IssueRef names one issue thread and the account's part in it.
+type IssueRef struct {
+	Repo   string `json:"repo"`
+	Number int    `json:"number"`
+	Title  string `json:"title,omitempty"`
+	Role   string `json:"role,omitempty"`
+	State  string `json:"state,omitempty"`
+}
+
+// IssueStateChange is one issue both scans found, open in one and closed in
+// the other.
+type IssueStateChange struct {
+	Repo   string `json:"repo"`
+	Number int    `json:"number"`
+	Title  string `json:"title,omitempty"`
+	From   string `json:"from"`
+	To     string `json:"to"`
+}
+
+// ThreadChanges lists the threads that are new to the newer scan. Threads are
+// found by search, which is capped and ordered, so one the newer scan does not
+// list is not one that went away: those are counted and not listed.
+type ThreadChanges struct {
+	Added []ThreadRef `json:"added,omitempty"`
+	Gone  int         `json:"no_longer_listed,omitempty"`
+}
+
+// ThreadRef names one issue, pull request or discussion.
+type ThreadRef struct {
+	Repo   string `json:"repo"`
+	Number int    `json:"number"`
+	Title  string `json:"title,omitempty"`
+	// Kind is what the record called itself: the kind of thread for a
+	// mention, the account's role for a discussion.
+	Kind   string `json:"kind,omitempty"`
+	Author string `json:"author,omitempty"`
+}
+
+// ExtrasChanges is what the account says about itself, field by field. None
+// of it is a finding: the status line and the pinned list are edited often,
+// and are here because a reader comparing two scans wants to see them.
+type ExtrasChanges struct {
+	// Text holds the single line fields: pronouns, status.
+	Text []TextChange `json:"text,omitempty"`
+	// Lists holds the fields that hold several values: flags, pinned items,
+	// sponsored accounts.
+	Lists []ListChange `json:"lists,omitempty"`
+	// Counts holds the numbers: sponsors, accounts sponsored, repositories
+	// watched.
+	Counts []CountChange `json:"counts,omitempty"`
+}
+
+// TextChange is one field with different text in each scan. An empty side
+// means the field was empty, which for these fields means the account says
+// nothing there.
+type TextChange struct {
+	Field string `json:"field"`
+	From  string `json:"from"`
+	To    string `json:"to"`
+}
+
+// ListChange is one list field, with what came and what went.
+type ListChange struct {
+	Field   string   `json:"field"`
+	Added   []string `json:"added,omitempty"`
+	Removed []string `json:"removed,omitempty"`
+}
+
+// CountChange is one numeric field in both scans.
+type CountChange struct {
+	Field  string `json:"field"`
+	From   int    `json:"from"`
+	To     int    `json:"to"`
+	Change int    `json:"change"`
+}
+
 // CounterChange is one summary counter with a different value in each scan.
 type CounterChange struct {
 	Collector string `json:"collector,omitempty"`
@@ -398,11 +594,50 @@ var (
 	// are read from them, so whether a scan collected them still matters.
 	unitCommits = unit{id: "commits", label: "commits", collector: "commits"}
 	unitPRs     = unit{id: "pull_requests", label: "pull requests", collector: "prs"}
+
+	// The sections below arrived after the ones above, and all of them are
+	// filled by a collector that is skipped on a reduced plan or switched off
+	// by an option, so each one carries the list of collectors that write into
+	// it and is left out entirely when neither scan holds any of it.
+	unitPresence = unit{id: "elsewhere", label: "accounts elsewhere", collector: "elsewhere",
+		claim: "no additions, removals or changes of basis are claimed for them"}
+	unitRemoved = unit{id: "removed_commits", label: "commits a push removed", collector: "removed",
+		claim: "no rewritten branch is claimed from them"}
+	unitSnapshots = unit{id: "snapshots", label: "archived copies of the profile page", collector: "web",
+		claim: "no rename is claimed from them"}
+	unitPackages    = unit{id: "packages", label: "published packages", collector: "packages"}
+	unitIssues      = unit{id: "issues", label: "issue threads", collector: "issues"}
+	unitMentions    = unit{id: "mentions", label: "threads naming the account", collector: "mentions"}
+	unitDiscussions = unit{id: "discussions", label: "discussions taken part in", collector: "discussions"}
+	unitExtras      = unit{id: "extras", label: "the account's own profile extras", collector: "declared",
+		claim: "no changes are claimed for them"}
 )
+
+// presenceFillers are the collectors that write into the elsewhere section.
+// Three of them do, so one being switched off empties part of the section
+// while the others keep it populated, and the unit's own collector cannot
+// speak for the whole of it on its own.
+var presenceFillers = []string{"elsewhere", "declared", "packages"}
+
+// Starred repositories and recent activity are deliberately not compared, and
+// should not be added here.
+//
+// Both turn over on their own. An account that reads a lot stars something
+// most weeks, and the public events feed holds about 300 events and reaches
+// back about 90 days, so nearly everything in it is new in one scan and gone
+// in the next. A comparison carrying either would be hundreds of lines of
+// movement that means nothing, with the lines that do mean something, a new
+// proof elsewhere or a rewritten branch, somewhere inside it. Both sections
+// are in each scan in full: `gosint show <run>`.
+//
+// Pages elsewhere that link to the account (web_mentions) are not compared
+// either. Nothing was asked of them yet, and the footer of the Markdown says
+// so rather than leaving a reader to assume they were looked at.
 
 // watched lists, in pipeline order, the collectors whose warnings bear on
 // something this package compares.
-var watched = []string{"profile", "orgs", "repos", "contribs", "commits", "prs", "advisories", "emails", "relations"}
+var watched = []string{"profile", "orgs", "repos", "contribs", "commits", "prs", "advisories", "emails",
+	"mentions", "discussions", "issues", "removed", "declared", "elsewhere", "packages", "web", "relations"}
 
 // reducers are the warning sources that speak for a whole scan and not for
 // one collector.
@@ -550,6 +785,13 @@ func Compare(from, to *model.Report) Result {
 	c.res.Keys.Added, c.res.Keys.Removed = presence(c, unitKeys, from.Keys, to.Keys, keyKey, keyRef)
 	c.relations()
 	c.contributions()
+	c.elsewhere()
+	c.removedCommits()
+	c.snapshots()
+	c.packages()
+	c.issues()
+	c.threads()
+	c.extras()
 	// The order of the last three matters. feeders can add to gapped, which
 	// counters reads, and every section before drift may have quoted a
 	// warning that drift must then not repeat.
@@ -1067,6 +1309,368 @@ func (c *comparer) contributions() {
 	c.verdict(u, lone == 0 || len(years) > lone, len(out.Years)+len(out.NewYears) > 0, note)
 }
 
+// notRun gives the reason a scan could not hold one of the younger sections,
+// read off the plan it recorded.
+//
+// Reports began recording their plan in schema 2, and every collector that
+// fills one of these sections was written after that. So a report with no
+// plan is older than the section, and what it does not hold there measures
+// nothing. A report that does record a plan names the collectors that ran,
+// which settles it outright: a section none of whose collectors are in that
+// list was not collected, whether they were skipped by request or the version
+// that ran did not have them yet.
+func notRun(r *model.Report, collectors ...string) string {
+	if r.Plan == nil {
+		return "it records no plan, so it was stored before this section existed"
+	}
+	skipped := 0
+	for _, name := range collectors {
+		switch {
+		case slices.Contains(r.Plan.Collectors, name):
+			return ""
+		case slices.Contains(r.Plan.Skipped, name):
+			skipped++
+		}
+	}
+	if len(collectors) == 1 {
+		if skipped == 1 {
+			return "the " + collectors[0] + " collector was skipped"
+		}
+		return "the " + collectors[0] + " collector did not run"
+	}
+	if skipped == len(collectors) {
+		return "the " + joinAnd(collectors) + " collectors were skipped"
+	}
+	return "the " + joinAnd(collectors) + " collectors did not run"
+}
+
+// elsewhere compares the accounts and pages outside GitHub.
+//
+// This is where the strongest finding in a comparison lives. An account that
+// was tied to this one by a shared name and is now tied to it by a proof is
+// not one more row: it is a lead that has become a fact. The reverse, a proof
+// that has stopped verifying, is worth as much and means the opposite, so the
+// two are never put in one list.
+func (c *comparer) elsewhere() {
+	from, to := c.from.r.Presence, c.to.r.Presence
+	if len(from)+len(to) == 0 {
+		// Most accounts are found nowhere else by either scan, and a line
+		// about a section neither scan holds would be in every comparison.
+		return
+	}
+	cov := c.cover(unitPresence, len(from), len(to),
+		notRun(c.from.r, presenceFillers...), notRun(c.to.r, presenceFillers...))
+	if !cov.both() {
+		c.verdict(unitPresence, false, false, "")
+		return
+	}
+	a, b := keyed(from, presenceKey), keyed(to, presenceKey)
+	gone, fresh, kept := split(a, b)
+	out := &c.res.Presence
+	for _, k := range fresh {
+		out.Added = append(out.Added, presenceRef(b[k]))
+	}
+	for _, k := range gone {
+		out.Removed = append(out.Removed, presenceRef(a[k]))
+	}
+	for _, k := range kept {
+		was, is := a[k], b[k]
+		if strings.EqualFold(was.Basis, is.Basis) {
+			continue
+		}
+		out.BasisChanged = append(out.BasisChanged, PresenceBasisChange{
+			Platform: is.Platform, Handle: is.Handle, URL: is.URL,
+			From: was.Basis, To: is.Basis,
+			Stronger: basisOrder(is.Basis) < basisOrder(was.Basis),
+		})
+	}
+	c.verdict(unitPresence, true, len(out.Added)+len(out.Removed)+len(out.BasisChanged) > 0, "")
+}
+
+// removedCommits compares the commits a push took out of a branch.
+func (c *comparer) removedCommits() {
+	from, to := c.from.r.Removed, c.to.r.Removed
+	if len(from)+len(to) == 0 {
+		return
+	}
+	cov := c.cover(unitRemoved, len(from), len(to), notRun(c.from.r, "removed"), notRun(c.to.r, "removed"))
+	if !cov.both() {
+		c.verdict(unitRemoved, false, false, "")
+		return
+	}
+	a, b := keyed(from, removedKey), keyed(to, removedKey)
+	gone, fresh, _ := split(a, b)
+	out := &c.res.Removed
+	for _, k := range fresh {
+		out.Added = append(out.Added, removedRef(b[k]))
+	}
+	// A row the newer scan does not list is not a commit that came back. These
+	// are read from the public events feed, which holds about 300 events and
+	// reaches back about 90 days, so a push leaves the feed by ageing out of
+	// it. The count is kept so that the two lists add up for a reader, and
+	// that is all it is offered as.
+	out.Gone = len(gone)
+	c.verdict(unitRemoved, true, len(out.Added)+out.Gone > 0, "")
+}
+
+// snapshots compares the archived copies of the profile page.
+//
+// A fresh copy of a page is not news: the archive crawls on its own. What the
+// copies are read for is the display name each one carried, so this reports
+// the newest name each scan saw and counts the rest.
+func (c *comparer) snapshots() {
+	from, to := c.from.r.Snapshots, c.to.r.Snapshots
+	if len(from)+len(to) == 0 {
+		return
+	}
+	cov := c.cover(unitSnapshots, len(from), len(to), notRun(c.from.r, "web"), notRun(c.to.r, "web"))
+	if !cov.both() {
+		c.verdict(unitSnapshots, false, false, "")
+		return
+	}
+	a, b := keyed(from, snapshotKey), keyed(to, snapshotKey)
+	gone, fresh, _ := split(a, b)
+	out := &c.res.Snapshots
+	out.Added, out.Gone = len(fresh), len(gone)
+
+	was, is := newestName(from), newestName(to)
+	if was.Name != "" && is.Name != "" && was.Name != is.Name {
+		out.NameChange = &SnapshotNameChange{From: was.Name, FromAt: was.At, To: is.Name, ToAt: is.At}
+	}
+	c.verdict(unitSnapshots, true, out.NameChange != nil || out.Added+out.Gone > 0, "")
+}
+
+// newestName is the latest capture that read a display name off the page and
+// that belongs to this account.
+//
+// A capture older than the account is somebody else's: GitHub hands a name on
+// when its holder gives it up, and the web collector marks such a capture
+// inferred for that reason. Reading a name off one of those and calling the
+// difference a rename would be a claim about two people.
+func newestName(shots []model.Snapshot) model.Snapshot {
+	var best model.Snapshot
+	for _, s := range shots {
+		if s.Name == "" || s.Prov.Confidence != model.Verified {
+			continue
+		}
+		if best.Name == "" || s.At.After(best.At) {
+			best = s
+		}
+	}
+	return best
+}
+
+// packages compares what the account publishes to package registries.
+func (c *comparer) packages() {
+	from, to := c.from.r.Packages, c.to.r.Packages
+	if len(from)+len(to) == 0 {
+		return
+	}
+	cov := c.cover(unitPackages, len(from), len(to), notRun(c.from.r, "packages"), notRun(c.to.r, "packages"))
+	if !cov.both() {
+		c.verdict(unitPackages, false, false, "")
+		return
+	}
+	a, b := keyed(from, packageKey), keyed(to, packageKey)
+	gone, fresh, kept := split(a, b)
+	out := &c.res.Packages
+	for _, k := range fresh {
+		out.Added = append(out.Added, packageRef(b[k]))
+	}
+	for _, k := range gone {
+		out.Removed = append(out.Removed, packageRef(a[k]))
+	}
+	for _, k := range kept {
+		was, is := a[k], b[k]
+		// A version one of the two scans never read is not a version that
+		// stayed where it was.
+		if was.Version == "" || is.Version == "" || was.Version == is.Version {
+			continue
+		}
+		out.VersionChanged = append(out.VersionChanged, PackageVersionChange{
+			Registry: is.Registry, Name: is.Name, From: was.Version, To: is.Version,
+		})
+	}
+	c.verdict(unitPackages, true, len(out.Added)+len(out.Removed)+len(out.VersionChanged) > 0, "")
+}
+
+// issues compares the issue threads the account opened or commented in.
+func (c *comparer) issues() {
+	from, to := c.from.r.Issues, c.to.r.Issues
+	if len(from)+len(to) == 0 {
+		return
+	}
+	cov := c.cover(unitIssues, len(from), len(to), notRun(c.from.r, "issues"), notRun(c.to.r, "issues"))
+	if !cov.both() {
+		c.verdict(unitIssues, false, false, "")
+		return
+	}
+	a, b := keyed(from, issueKey), keyed(to, issueKey)
+	gone, fresh, kept := split(a, b)
+	out := &c.res.Issues
+	for _, k := range fresh {
+		out.Added = append(out.Added, issueRef(b[k]))
+	}
+	for _, k := range gone {
+		out.Removed = append(out.Removed, issueRef(a[k]))
+	}
+	for _, k := range kept {
+		was, is := a[k], b[k]
+		// A state one scan did not record is not a state that held still.
+		if was.State == "" || is.State == "" || strings.EqualFold(was.State, is.State) {
+			continue
+		}
+		out.StateChanged = append(out.StateChanged, IssueStateChange{
+			Repo: is.Repo, Number: is.Number, Title: is.Title, From: was.State, To: is.State,
+		})
+	}
+	c.verdict(unitIssues, true, len(out.Added)+len(out.Removed)+len(out.StateChanged) > 0, "")
+}
+
+// threads compares the two sections read out of search results: the threads
+// somebody else named the account in, and the discussions it took part in.
+// Only what is new is listed. Both searches are capped and ordered, so a
+// thread the newer scan does not hold is as likely to be one it never reached
+// as one that went away.
+func (c *comparer) threads() {
+	c.res.Mentions = threadChanges(c, unitMentions, c.from.r.Mentions, c.to.r.Mentions, mentionKey, mentionRef)
+	c.res.Discussions = threadChanges(c, unitDiscussions, c.from.r.Discussions, c.to.r.Discussions, discussionKey, discussionRef)
+}
+
+func threadChanges[T any](c *comparer, u unit, from, to []T, key func(T) string, ref func(T) ThreadRef) ThreadChanges {
+	var out ThreadChanges
+	if len(from)+len(to) == 0 {
+		return out
+	}
+	cov := c.cover(u, len(from), len(to), notRun(c.from.r, u.collector), notRun(c.to.r, u.collector))
+	if !cov.both() {
+		c.verdict(u, false, false, "")
+		return out
+	}
+	a, b := keyed(from, key), keyed(to, key)
+	gone, fresh, _ := split(a, b)
+	for _, k := range fresh {
+		out.Added = append(out.Added, ref(b[k]))
+	}
+	out.Gone = len(gone)
+	c.verdict(u, true, len(out.Added)+out.Gone > 0, "")
+	return out
+}
+
+// extras compares what the account says about itself. None of it is a
+// finding: a status line is often a sentence about the week, and the pinned
+// list is rearranged for fun. It is compared because a reader holding two
+// scans of one account wants to see it, and because a pronoun or a programme
+// badge arriving is part of the picture.
+func (c *comparer) extras() {
+	from, to := c.from.r.Extras, c.to.r.Extras
+	if from == nil && to == nil {
+		return
+	}
+	nFrom, nTo := 0, 0
+	if from != nil {
+		nFrom = 1
+	}
+	if to != nil {
+		nTo = 1
+	}
+	cov := c.cover(unitExtras, nFrom, nTo, extrasMissing(c.from.r), extrasMissing(c.to.r))
+	if !cov.both() {
+		c.verdict(unitExtras, false, false, "")
+		return
+	}
+	was, is := extrasOf(from), extrasOf(to)
+	out := &c.res.Extras
+	for _, f := range []struct{ field, from, to string }{
+		{"pronouns", was.Pronouns, is.Pronouns},
+		{"status", was.Status, is.Status},
+	} {
+		if f.from != f.to {
+			out.Text = append(out.Text, TextChange{Field: f.field, From: f.from, To: f.to})
+		}
+	}
+	// The lists are compared as sets. The pinned list is in the order the
+	// account arranged it, and rearranging six repositories is not something
+	// a reader needs told.
+	for _, f := range []struct {
+		field    string
+		from, to []string
+	}{
+		{"programmes GitHub lists", was.Flags, is.Flags},
+		{"pinned", was.Pinned, is.Pinned},
+		{"sponsoring", was.Sponsoring, is.Sponsoring},
+	} {
+		added, removed := listDiff(f.from, f.to)
+		if len(added)+len(removed) > 0 {
+			out.Lists = append(out.Lists, ListChange{Field: f.field, Added: added, Removed: removed})
+		}
+	}
+	// Sponsors is the one number here that can say it was not read. The
+	// others are plain ints, so a scan that did not reach them stores a zero
+	// that cannot be told from a measured zero: they are shown as numbers
+	// moving and never described as something gained or lost.
+	if was.Sponsors != nil && is.Sponsors != nil && *was.Sponsors != *is.Sponsors {
+		out.Counts = append(out.Counts, CountChange{Field: "sponsors", From: *was.Sponsors, To: *is.Sponsors, Change: *is.Sponsors - *was.Sponsors})
+	}
+	for _, f := range []struct {
+		field    string
+		from, to int
+	}{
+		{"accounts sponsored", was.SponsoringTotal, is.SponsoringTotal},
+		{"repositories watched", was.Watching, is.Watching},
+	} {
+		if f.from != f.to {
+			out.Counts = append(out.Counts, CountChange{Field: f.field, From: f.from, To: f.to, Change: f.to - f.from})
+		}
+	}
+	c.verdict(unitExtras, true, len(out.Text)+len(out.Lists)+len(out.Counts) > 0, "")
+}
+
+// extrasMissing is the reason a scan holds no extras record. Everything in
+// the section is read through the GraphQL API, which a scan with no token
+// cannot call at all, so a scan that ran anonymously has none of it, and that
+// is not the account having cleared its profile.
+func extrasMissing(r *model.Report) string {
+	if why := notRun(r, "declared"); why != "" {
+		return why
+	}
+	if r.Plan != nil && r.Plan.Anonymous {
+		return "it ran with no token, and everything in this section needs the GraphQL API"
+	}
+	return ""
+}
+
+func extrasOf(e *model.Extras) model.Extras {
+	if e == nil {
+		return model.Extras{}
+	}
+	return *e
+}
+
+// listDiff compares two lists as sets, in the order the newer scan holds
+// them for what arrived and the older one for what went.
+func listDiff(from, to []string) (added, removed []string) {
+	in := func(items []string) map[string]bool {
+		out := make(map[string]bool, len(items))
+		for _, s := range items {
+			out[strings.ToLower(strings.TrimSpace(s))] = true
+		}
+		return out
+	}
+	before, after := in(from), in(to)
+	for _, s := range to {
+		if !before[strings.ToLower(strings.TrimSpace(s))] {
+			added = append(added, s)
+		}
+	}
+	for _, s := range from {
+		if !after[strings.ToLower(strings.TrimSpace(s))] {
+			removed = append(removed, s)
+		}
+	}
+	return added, removed
+}
+
 // feeders looks at the sections this package never itemises but that other
 // sections are read from. One scan holding them and the other not is no
 // finding in itself, yet it bends the findings that depend on them.
@@ -1453,6 +2057,126 @@ func band(r model.Relation) string {
 
 func relationRef(r model.Relation) RelationRef {
 	return RelationRef{Login: r.Login, Name: r.Name, Score: r.Score, Band: band(r), Inferred: r.Prov.Confidence == model.Inferred}
+}
+
+// presenceKey identifies one account on one service, exactly as presenceKey
+// in internal/collect does when it merges them into the report. The two must
+// agree: a key derived differently here would match nothing across two scans,
+// and every row would read as added and removed at once. The handle decides,
+// without case, and a row that has none is known by its address.
+func presenceKey(p model.Presence) string {
+	id := strings.ToLower(strings.TrimSpace(p.Handle))
+	if id == "" {
+		id = strings.ToLower(strings.TrimRight(strings.TrimSpace(p.URL), "/"))
+	}
+	if id == "" {
+		return ""
+	}
+	return strings.ToLower(p.Platform) + "\x00" + id
+}
+
+// basisOrder ranks the reasons an account elsewhere is tied to this one,
+// strongest first, in the order internal/collect keeps them in. It is held
+// here as well because the ranking there is unexported, and what it ranks,
+// the Basis constants, is in the model where both can read it.
+var basisOrder = func() func(string) int {
+	order := map[string]int{
+		model.BasisProof:    0,
+		model.BasisLogin:    1,
+		model.BasisDeclared: 2,
+		model.BasisPackages: 3,
+		model.BasisAddress:  4,
+		model.BasisSameName: 5,
+	}
+	return func(basis string) int {
+		if r, ok := order[strings.ToLower(strings.TrimSpace(basis))]; ok {
+			return r
+		}
+		// A basis this version does not know ranks below the weakest one it
+		// does, so an unknown value can never be announced as a strengthening.
+		return len(order)
+	}
+}()
+
+func presenceRef(p model.Presence) PresenceRef {
+	return PresenceRef{
+		Platform: p.Platform, Handle: p.Handle, URL: p.URL, Name: p.Name,
+		Basis: p.Basis, Via: p.Via, Inferred: p.Prov.Confidence == model.Inferred,
+	}
+}
+
+// removedKey is the repository and the commit id. The id alone would be
+// tempting, and wrong: the same commit can be pushed out of a branch in a
+// repository and in a fork of it, which is two pushes by two people, and one
+// of them would be dropped.
+func removedKey(rc model.RemovedCommit) string {
+	sha := strings.ToLower(strings.TrimSpace(rc.SHA))
+	if sha == "" {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(rc.Repo)) + "\x00" + sha
+}
+
+func removedRef(rc model.RemovedCommit) RemovedCommitRef {
+	return RemovedCommitRef{
+		Repo: rc.Repo, Ref: rc.Ref, SHA: rc.SHA, AuthorLogin: rc.AuthorLogin,
+		AuthoredAt: rc.AuthoredAt, RemovedAt: rc.RemovedAt,
+	}
+}
+
+// snapshotKey is the moment the copy was taken, which is what the archive
+// files a copy under. A copy with no time is known by its address instead.
+func snapshotKey(s model.Snapshot) string {
+	if !s.At.IsZero() {
+		return s.At.UTC().Format(time.RFC3339)
+	}
+	return strings.ToLower(strings.TrimSpace(s.URL))
+}
+
+// packageKey is the registry and the name. Registries differ on case, and npm
+// and crates.io both refuse a name that differs from an existing one only in
+// case, so lowering it cannot merge two packages that exist side by side.
+func packageKey(p model.Package) string {
+	name := strings.ToLower(strings.TrimSpace(p.Name))
+	if name == "" {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(p.Registry)) + "\x00" + name
+}
+
+func packageRef(p model.Package) PackageRef {
+	return PackageRef{
+		Registry: p.Registry, Name: p.Name, Version: p.Version, Repo: p.Repo,
+		Inferred: p.Prov.Confidence == model.Inferred,
+	}
+}
+
+// threadKey is the repository and the number, which is how GitHub addresses
+// every thread. A record missing either cannot be matched to anything.
+func threadKey(repo string, number int) string {
+	repo = strings.ToLower(strings.TrimSpace(repo))
+	if repo == "" || number == 0 {
+		return ""
+	}
+	return repo + "#" + strconv.Itoa(number)
+}
+
+func issueKey(i model.Issue) string { return threadKey(i.Repo, i.Number) }
+
+func issueRef(i model.Issue) IssueRef {
+	return IssueRef{Repo: i.Repo, Number: i.Number, Title: i.Title, Role: i.Role, State: i.State}
+}
+
+func mentionKey(m model.Mention) string { return threadKey(m.Repo, m.Number) }
+
+func mentionRef(m model.Mention) ThreadRef {
+	return ThreadRef{Repo: m.Repo, Number: m.Number, Title: m.Title, Kind: m.Kind, Author: m.Author}
+}
+
+func discussionKey(d model.Discussion) string { return threadKey(d.Repo, d.Number) }
+
+func discussionRef(d model.Discussion) ThreadRef {
+	return ThreadRef{Repo: d.Repo, Number: d.Number, Title: d.Title, Kind: d.Role, Author: d.Author}
 }
 
 func byYear(years []model.ContribYear) map[int]model.ContribYear {
