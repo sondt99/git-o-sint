@@ -73,6 +73,8 @@ jobs:
       - run: npm ci
       - name: Type check and build
         run: npm run build
+      - name: Test
+        run: npm test
 
   # The advisory credit search is the only HTML surface in the tool, so it is
   # the only thing that can break silently when GitHub changes a page. This

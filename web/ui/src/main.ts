@@ -3,9 +3,12 @@ import {
   ScanCancelled,
   downloadJson,
   downloadRendered,
+  fetchChanges,
   fetchExistingReport,
   fetchMeta,
   fetchQuota,
+  fetchRun,
+  fetchRuns,
   loadToken,
   scanHosted,
   scanLocal,
@@ -14,11 +17,12 @@ import {
   storeToken,
 } from "./api";
 import type { ScanProgress } from "./api";
-import { clock, duration, escapeHtml, num } from "./format";
+import { clock, duration, escapeHtml, num, when } from "./format";
+import { renderMarkdown } from "./markdown";
 import { wireCharts } from "./charts";
-import { SECTIONS, renderSection, sectionByKey } from "./views";
+import { SECTIONS, gapCount, renderSection, sectionByKey } from "./views";
 import type { Layout } from "./views";
-import type { Meta, QuotaBucket, Report } from "./types";
+import type { Changes, Meta, QuotaBucket, Report } from "./types";
 
 interface State {
   meta: Meta;
@@ -27,6 +31,12 @@ interface State {
   target: string;
   error: string | null;
   quota: QuotaBucket[];
+  /**
+   * What changed since the scan before the one on screen. Null until it is
+   * known, and when there is nothing to compare with: a hosted scan, a scan
+   * that was not stored, or the first scan of an account.
+   */
+  changes: Changes | null;
 }
 
 const state: State = {
@@ -36,7 +46,11 @@ const state: State = {
   target: "",
   error: null,
   quota: [],
+  changes: null,
 };
+
+/** The key of the pane that shows what changed. It is not a report section. */
+const CHANGES = "changes";
 
 const root = document.getElementById("app") as HTMLElement;
 const narrow = window.matchMedia("(max-width: 47.99rem)");
@@ -150,6 +164,7 @@ function mountCover(): void {
              </div>`
           : ""
       }
+      <section id="stored" class="mt-12 max-w-[36rem]" aria-labelledby="stored-title" hidden></section>
     </main>
   </div>`;
 
@@ -167,6 +182,68 @@ function mountCover(): void {
   // on a device with a keyboard. On a phone that would throw the keyboard up
   // over the page before the visitor has read anything.
   if (!window.matchMedia("(pointer: coarse)").matches) input?.focus();
+  void showStored();
+}
+
+/** How many stored scans the cover lists before pointing at the command line. */
+const STORED_SHOWN = 8;
+
+/**
+ * Lists the scans kept on this machine under the username field, so an
+ * earlier scan can be opened without running it again. A hosted server keeps
+ * nothing, and the block stays hidden when there is nothing to list.
+ */
+async function showStored(): Promise<void> {
+  if (hosted()) return;
+  const runs = (await fetchRuns()).filter((r) => r.complete);
+  // The cover may have been replaced while the list was on its way.
+  const box = byId("stored");
+  if (!box || runs.length === 0) return;
+
+  const shown = runs.slice(0, STORED_SHOWN);
+  box.innerHTML = `<h2 id="stored-title" class="text-sm font-medium">Stored scans</h2>
+    <ul class="mt-2 border-t border-rule-soft">${shown
+      .map(
+        (r) => `<li class="border-b border-rule-soft">
+          <button type="button" class="stored-run" data-run="${r.id}">
+            <span class="data min-w-0 truncate"><span aria-hidden="true" class="text-ink-faint">@</span>${escapeHtml(r.target)}</span>
+            <span class="shrink-0 text-ink-soft">${escapeHtml(when(r.started_at))}</span>
+          </button>
+        </li>`,
+      )
+      .join("")}</ul>
+    ${
+      runs.length > shown.length
+        ? `<p class="mt-2 text-xs leading-relaxed text-ink-soft">${num(runs.length - shown.length)} older ${
+            runs.length - shown.length === 1 ? "scan is" : "scans are"
+          } also stored. <code class="data">gosint runs</code> lists them all.</p>`
+        : ""
+    }
+    <p id="stored-error" class="mt-2 hidden text-sm text-alert" role="alert"></p>`;
+  box.hidden = false;
+
+  for (const button of box.querySelectorAll<HTMLButtonElement>("[data-run]")) {
+    button.addEventListener("click", () => void openStored(Number(button.dataset["run"]), button));
+  }
+}
+
+async function openStored(id: number, button: HTMLButtonElement): Promise<void> {
+  button.disabled = true;
+  try {
+    const report = await fetchRun(id);
+    state.report = report;
+    state.target = report.target;
+    state.error = null;
+    history.replaceState(null, "", window.location.pathname);
+    mountDossier(report);
+  } catch (error) {
+    button.disabled = false;
+    const errorEl = byId("stored-error");
+    if (errorEl) {
+      errorEl.textContent = `Could not open that scan: ${error instanceof Error ? error.message : String(error)}.`;
+      errorEl.classList.remove("hidden");
+    }
+  }
 }
 
 /* ------------------------------------------------------------- scanning --- */
@@ -243,21 +320,86 @@ function legend(): string {
 }
 
 function navItems(report: Report): string {
-  return SECTIONS.map((s) => {
-    const n = s.count(report);
-    const empty = s.key !== "summary" && n === 0;
-    return `<li><button type="button" class="nav-item" data-section="${s.key}" data-empty="${empty}"
-      aria-current="${s.key === state.section}">
-      <span>${escapeHtml(s.title)}</span>
+  const item = (key: string, title: string, n: number, empty: boolean) =>
+    `<li><button type="button" class="nav-item" data-section="${key}" data-empty="${empty}"
+      aria-current="${key === state.section}">
+      <span>${escapeHtml(title)}</span>
       ${n ? `<span class="data text-ink-soft">${num(n)}</span>` : ""}
     </button></li>`;
+
+  return SECTIONS.map((s) => {
+    const n = s.count(report);
+    const row = item(s.key, s.title, n, s.key !== "summary" && n === 0);
+    // What changed sits right under the summary: for an account scanned
+    // before, it is the first thing worth reading.
+    return s.key === "summary" && hasChanges() ? row + item(CHANGES, "Changes", changedParts(), false) : row;
   }).join("");
+}
+
+/** True when the scan on screen has an earlier scan to be compared with. */
+function hasChanges(): boolean {
+  return !!state.changes?.previous && !!state.changes.markdown;
+}
+
+/** How many parts of the report came out different from the scan before. */
+function changedParts(): number {
+  return (state.changes?.diff?.sections ?? []).filter((s) => s.status === "changed").length;
+}
+
+/** The index is drawn twice, in the sidebar and in the bar a phone gets. */
+function drawNav(report: Report): void {
+  for (const list of document.querySelectorAll<HTMLElement>("[data-nav]")) {
+    list.innerHTML = navItems(report);
+  }
+  for (const button of document.querySelectorAll<HTMLButtonElement>("[data-section]")) {
+    button.addEventListener("click", () =>
+      showSection(button.dataset["section"] ?? "summary", narrow.matches),
+    );
+  }
+}
+
+/**
+ * Asks what changed since the scan before this one, and adds the pane for it
+ * once the answer is in. The report is shown first and this arrives after:
+ * the comparison reads two stored reports and must not hold the page up.
+ */
+async function loadChanges(report: Report): Promise<void> {
+  state.changes = null;
+  if (hosted() || !report.run_id) return;
+  const changes = await fetchChanges(report.run_id);
+  // The reader may have moved to another scan while this was on its way.
+  if (state.report !== report || !byId("pane")) return;
+  state.changes = changes;
+  if (!hasChanges()) return;
+  drawNav(report);
+  if (window.location.hash.slice(1) === CHANGES) showSection(CHANGES, false);
+}
+
+/** The pane that shows what changed since the scan before. */
+function changesPane(): string {
+  const changes = state.changes;
+  const previous = changes?.previous;
+  if (!changes || !previous || !changes.markdown) return "";
+  const n = changedParts();
+  return `<header class="mb-5 max-w-[64ch]">
+      <h2 id="pane-title" class="text-2xl font-semibold tracking-tight">Changes</h2>
+      <p class="mt-2 text-[0.9375rem] leading-relaxed text-ink-soft">
+        Compared with the scan of ${escapeHtml(when(previous.started_at))}.
+        ${
+          n
+            ? `${num(n)} ${n === 1 ? "part" : "parts"} of the report came out different.`
+            : "Nothing that could be compared came out different."
+        }
+        A difference between two scans is not always a change in the account, and what follows says where it may not be.
+      </p>
+    </header>
+    <div class="changes max-w-[80ch]">${renderMarkdown(changes.markdown, { dropTitle: true })}</div>`;
 }
 
 function mountDossier(report: Report): void {
   window.clearInterval(ticker);
   document.title = `${report.target} | gosint`;
-  const gapCount = report.warnings?.length ?? 0;
+  const gaps = gapCount(report);
   const took = duration(report.started_at, report.finished_at);
   const name = report.profile?.name;
 
@@ -288,8 +430,8 @@ function mountDossier(report: Report): void {
           </h1>
           <p class="mt-2.5 text-sm leading-relaxed text-ink-soft">
             ${name ? `${escapeHtml(name)}. ` : ""}Scanned${took ? ` in ${escapeHtml(took)}` : ""}${
-              gapCount
-                ? `, with <button id="go-gaps" type="button" class="link">${num(gapCount)} recorded ${gapCount === 1 ? "gap" : "gaps"}</button>`
+              gaps
+                ? `, with <button id="go-gaps" type="button" class="link">${num(gaps)} recorded ${gaps === 1 ? "gap" : "gaps"}</button>`
                 : ", with no gaps"
             }.
           </p>
@@ -309,14 +451,14 @@ function mountDossier(report: Report): void {
         <svg class="chevron size-4 shrink-0" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><path d="M3.5 6l4.5 4.5L12.5 6"/></svg>
       </summary>
       <nav aria-label="Report sections">
-        <ul class="-mx-3 grid grid-cols-2 gap-x-2 pb-2">${navItems(report)}</ul>
+        <ul data-nav class="-mx-3 grid grid-cols-2 gap-x-2 pb-2"></ul>
       </nav>
       <div class="border-t border-rule-soft py-4">${legend()}</div>
     </details>
 
     <div class="gutter mx-auto grid w-full max-w-[104rem] flex-1 gap-x-12 pb-16 pt-7 lg:grid-cols-[14.5rem_minmax(0,1fr)] lg:pt-9">
       <aside class="hidden lg:sticky lg:top-8 lg:block lg:max-h-[calc(100dvh-4rem)] lg:self-start lg:overflow-y-auto">
-        <nav aria-label="Report sections"><ul class="-ml-0.5 space-y-px">${navItems(report)}</ul></nav>
+        <nav aria-label="Report sections"><ul data-nav class="-ml-0.5 space-y-px"></ul></nav>
         <div class="mt-7 border-t border-rule-soft pt-4">${legend()}</div>
         ${quotaBlock}
       </aside>
@@ -334,14 +476,11 @@ function mountDossier(report: Report): void {
   byId("dl-report")?.addEventListener("click", (event) =>
     void rendered(event.currentTarget as HTMLButtonElement, "md"),
   );
-  for (const button of document.querySelectorAll<HTMLButtonElement>("[data-section]")) {
-    button.addEventListener("click", () =>
-      showSection(button.dataset["section"] ?? "summary", narrow.matches),
-    );
-  }
+  drawNav(report);
 
   const fromHash = window.location.hash.slice(1);
   showSection(SECTIONS.some((s) => s.key === fromHash) ? fromHash : "summary", false);
+  void loadChanges(report);
 }
 
 /** Swaps the pane only, so keyboard focus and scroll position survive. */
@@ -349,9 +488,12 @@ function showSection(key: string, moveFocus: boolean): void {
   const report = state.report;
   const pane = byId("pane");
   if (!report || !pane) return;
+  // Asked for before the comparison has arrived, or when there is none.
+  if (key === CHANGES && !hasChanges()) key = "summary";
   state.section = key;
-  const section = sectionByKey(key);
-  const rows = section.count(report);
+  const comparing = key === CHANGES;
+  const section = comparing ? { key: CHANGES, title: "Changes", count: changedParts } : sectionByKey(key);
+  const rows = comparing ? 0 : section.count(report);
 
   const tools =
     rows > 8 || section.csv
@@ -365,7 +507,7 @@ function showSection(key: string, moveFocus: boolean): void {
          </div>`
       : "";
 
-  const html = renderSection(key, report, layout());
+  const html = comparing ? changesPane() : renderSection(key, report, layout());
   const split = html.indexOf("</header>");
   pane.innerHTML =
     split > 0 && tools
@@ -608,6 +750,7 @@ async function scanInSteps(target: string, token: string): Promise<Report> {
         ...(report.warnings ?? []),
         {
           collector: name,
+          kind: "gap",
           message: `this part of the scan did not return (${reason}), so anything it would have added is missing`,
           at: new Date().toISOString(),
         },
@@ -649,9 +792,8 @@ narrow.addEventListener("change", () => {
 // and a link someone pasted, all land on the right one.
 window.addEventListener("hashchange", () => {
   const key = window.location.hash.slice(1) || "summary";
-  if (state.report && byId("pane") && key !== state.section && SECTIONS.some((s) => s.key === key)) {
-    showSection(key, false);
-  }
+  const known = SECTIONS.some((s) => s.key === key) || (key === CHANGES && hasChanges());
+  if (state.report && byId("pane") && key !== state.section && known) showSection(key, false);
 });
 
 void boot();

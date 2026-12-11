@@ -271,6 +271,95 @@
     font-weight: 600;
   }
 
+  /* A stored scan on the cover: the account on the left, when on the right. */
+  .stored-run {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 1rem;
+    width: 100%;
+    min-height: 2.75rem;
+    padding: 0.5rem 0.25rem;
+    text-align: left;
+    font-size: 0.9375rem;
+    cursor: pointer;
+  }
+  .stored-run:hover {
+    background: var(--color-paper-raised);
+  }
+  .stored-run:disabled {
+    cursor: progress;
+    opacity: 0.6;
+  }
+
+  /* The written comparison of two scans. Its markup comes from one small
+     renderer, so these few elements are all there is to style. */
+  .changes {
+    font-size: 0.9375rem;
+    line-height: 1.6;
+  }
+  .changes h2,
+  .changes h3 {
+    margin: 2.25rem 0 0.75rem;
+    font-size: 1.0625rem;
+    font-weight: 600;
+    line-height: 1.3;
+  }
+  .changes h4 {
+    margin: 1.5rem 0 0.5rem;
+    font-weight: 600;
+  }
+  .changes > :first-child {
+    margin-top: 0;
+  }
+  .changes p {
+    margin: 0.75rem 0;
+    max-width: 72ch;
+  }
+  .changes ul {
+    margin: 0.5rem 0 1rem;
+    padding-left: 1.1rem;
+    list-style: disc;
+  }
+  .changes ul ul {
+    margin: 0.25rem 0 0.5rem;
+    list-style: circle;
+    color: var(--color-ink-soft);
+  }
+  .changes li {
+    margin: 0.3rem 0;
+    overflow-wrap: anywhere;
+  }
+  .changes li::marker {
+    color: var(--color-ink-faint);
+  }
+  .changes code {
+    font-family: var(--font-mono);
+    font-size: 0.875em;
+    background: var(--color-paper-sunk);
+    padding: 0.05rem 0.3rem;
+    border-radius: 2px;
+  }
+  .changes hr {
+    margin: 2rem 0 1rem;
+    border: 0;
+    border-top: 1px solid var(--color-rule-soft);
+  }
+  .changes hr ~ p {
+    font-size: 0.8125rem;
+    color: var(--color-ink-soft);
+  }
+  /* A table wider than a phone scrolls inside its own box, so the page does
+     not scroll sideways. */
+  .table-scroll {
+    margin: 0.75rem 0 1.25rem;
+    overflow-x: auto;
+  }
+  .table-scroll .ledger {
+    width: auto;
+    min-width: 60%;
+  }
+
   /* Wide screens: the records are a table. */
   .ledger {
     width: 100%;
@@ -494,9 +583,15 @@
     border-radius: 2px;
     background: var(--color-paper-sunk);
   }
-  .heat-cell:hover {
+  /* Ink, not the page's blue focus ring: the cells are blue themselves, and
+     a blue ring around a blue cell cannot be seen. Raised so the ring is
+     drawn over the neighbouring cells and not under them. */
+  .heat-cell:hover,
+  .heat-cell:focus-visible {
     outline: 2px solid var(--color-ink);
     outline-offset: 1px;
+    position: relative;
+    z-index: 1;
   }
   .heat-cell[data-l="1"],
   .heat-key[data-l="1"] {

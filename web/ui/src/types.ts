@@ -80,7 +80,8 @@ export interface Commit {
   author_name?: string;
   author_email?: string;
   authored_at: string;
-  gpg_verified: boolean;
+  /** Absent when the signature was not checked, which is not the same as unsigned. */
+  gpg_verified?: boolean;
   co_authors?: string[];
   url?: string;
   _prov: Provenance;
@@ -209,10 +210,56 @@ export interface Stat {
   collector?: string;
 }
 
+/**
+ * What a remark from the scan means for the section it is about.
+ *   gap       the scan fell short there, so the section may be missing data
+ *   note      the scan did what it meant to and is explaining the result
+ *   withheld  something was found and deliberately kept out of the report
+ */
+export type WarningKind = "gap" | "note" | "withheld";
+
 export interface Warning {
   collector: string;
+  /** Absent only on a report from a server that predates the field. */
+  kind?: WarningKind;
   message: string;
   at: string;
+}
+
+/** One scan in the local store. */
+export interface RunInfo {
+  id: number;
+  target: string;
+  started_at: string;
+  finished_at: string;
+  complete: boolean;
+}
+
+/** One verdict of a comparison: a part that was looked at, and how it came out. */
+export interface ChangeSection {
+  id: string;
+  label: string;
+  status: "changed" | "identical" | "not_compared";
+  note?: string;
+}
+
+/**
+ * What changed between a stored scan and the one before it. `previous` is
+ * null when the account has only been scanned once. `markdown` is the written
+ * account, worded by the same code the command line prints.
+ */
+export interface Changes {
+  previous: RunInfo | null;
+  diff?: { sections: ChangeSection[]; caveats: { text: string }[] };
+  markdown?: string;
+}
+
+/** How a scan was asked to run. Absent on a report that predates the field. */
+export interface Plan {
+  collectors: string[];
+  skipped?: string[];
+  anonymous?: boolean;
+  options?: Record<string, number | boolean>;
 }
 
 export interface SocialAccount {
@@ -229,6 +276,11 @@ export interface Gist {
 }
 
 export interface Report {
+  /** The version of the report format. Absent before the field existed. */
+  schema?: number;
+  /** The id the scan is stored under on the machine that ran it. */
+  run_id?: number;
+  plan?: Plan;
   target: string;
   started_at: string;
   finished_at: string;

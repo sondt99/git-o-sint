@@ -17,17 +17,28 @@ const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"] as const;
 const DAY_NAMES = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"] as const;
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"] as const;
 
+/** GitHub opened in 2008. A date before that was never read, whatever it says. */
+const FIRST_YEAR = 2008;
+/** The most months the star timeline draws: twenty years. */
+const MAX_MONTHS = 240;
+
 function tip(value: string, label: string): string {
   return ` data-tip-value="${escapeHtml(value)}" data-tip-label="${escapeHtml(label)}"`;
 }
 
-/** Rounds up to 1, 2 or 5 times a power of ten, so axis ticks are clean numbers. */
+/**
+ * Rounds up to 1, 2 or 5 times a power of ten, so axis ticks are clean
+ * numbers, and then to an even number, so the line drawn at half height has a
+ * whole number to be labelled with. An axis topping at 5 used to label its
+ * middle line 3, and one topping at 1 labelled it 1.
+ */
 function niceMax(value: number): number {
-  if (value <= 0) return 1;
+  if (value <= 0) return 2;
   const power = 10 ** Math.floor(Math.log10(value));
   const lead = value / power;
   const step = lead <= 1 ? 1 : lead <= 2 ? 2 : lead <= 5 ? 5 : 10;
-  return step * power;
+  const top = step * power;
+  return top % 2 === 0 ? top : top + 1;
 }
 
 function compact(value: number): string {
@@ -65,19 +76,20 @@ export function rhythm(report: Report): string {
 
   const grid: number[][] = Array.from({ length: 7 }, () => new Array<number>(24).fill(0));
   const zones = new Map<string, number>();
+  let placed = 0;
   for (const c of local) {
-    // Read the wall clock straight out of the text. Going through Date would
-    // convert it to the viewer's own time zone, which is the one clock that
-    // has nothing to do with the author.
-    const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):\d{2}:\d{2}(?:\.\d+)?(Z|[+-]\d{2}:\d{2})$/.exec(c.authored_at);
-    if (!m) continue;
-    const [, y, mo, d, h, zone] = m;
-    const weekday = (new Date(Date.UTC(Number(y), Number(mo) - 1, Number(d))).getUTCDay() + 6) % 7;
-    const row = grid[weekday];
-    if (row) row[Number(h)] = (row[Number(h)] ?? 0) + 1;
-    const name = zone === "Z" ? "UTC+00:00" : `UTC${zone}`;
-    zones.set(name, (zones.get(name) ?? 0) + 1);
+    const at = wallClock(c.authored_at);
+    if (!at) continue;
+    const row = grid[at.weekday];
+    if (!row) continue;
+    row[at.hour] = (row[at.hour] ?? 0) + 1;
+    zones.set(at.zone, (zones.get(at.zone) ?? 0) + 1);
+    placed++;
   }
+  // Decided on the commits that could be placed. Decided on the commits that
+  // were read, a batch with no usable dates still drew a chart, and the chart
+  // named a busiest hour found in no data.
+  if (placed < 5) return "";
 
   const peak = Math.max(1, ...grid.flat());
   // Four steps by share of the busiest cell. Zero is its own, quieter state.
@@ -102,7 +114,11 @@ export function rhythm(report: Report): string {
         row
           .map(
             (n, h) =>
-              `<div class="heat-cell" data-l="${level(n)}"${tip(
+              // One cell can be tabbed to, the busiest, and the arrow keys
+              // reach the rest from there: see wireCharts.
+              `<div class="heat-cell" data-l="${level(n)}" tabindex="${
+                d === busiest.day && h === busiest.hour ? 0 : -1
+              }"${tip(
                 `${num(n)} ${n === 1 ? "commit" : "commits"}`,
                 `${DAY_NAMES[d]}, ${hourLabel(h)} to ${hourLabel((h + 1) % 24)}`,
               )}></div>`,
@@ -142,8 +158,35 @@ export function rhythm(report: Report): string {
   return figure(
     "When this account commits",
     `Each commit is placed at the hour on its author's own clock, read from the offset the commit itself records: ${zoneText}. Based on the ${num(total)} newest commits found by search.`,
-    `<div class="heat" role="img" aria-label="Commits by weekday and hour in the author's local time. Busiest hour ${DAY_NAMES[busiest.day]} ${hourLabel(busiest.hour)}, busiest day ${DAY_NAMES[topDay]}.">${axis}${cells}</div>${legend}${table}`,
+    // A group and not an image: what is inside an image is hidden from a
+    // screen reader, and these cells can take focus.
+    `<div class="heat" role="group" aria-label="Commits by weekday and hour in the author's local time. Busiest hour ${DAY_NAMES[busiest.day]} ${hourLabel(busiest.hour)}, busiest day ${DAY_NAMES[topDay]}. The arrow keys move between hours.">${axis}${cells}</div>${legend}${table}`,
   );
+}
+
+/**
+ * Reads a commit's moment off its author's own clock: the weekday, the hour
+ * and the offset as the timestamp states them.
+ *
+ * The wall clock is read straight out of the text. Going through Date would
+ * convert it to the viewer's time zone, the one clock that has nothing to do
+ * with the author. Only the weekday needs a date calculation, and it is done
+ * in UTC on the calendar date as written.
+ *
+ * Null for anything that is not a real moment: hour 24, February 30, or the
+ * year 1 that stands for a date that was never read. Each of those used to
+ * be counted, in a column that does not exist or on the wrong weekday.
+ */
+function wallClock(stamp: string | undefined): { weekday: number; hour: number; zone: string } | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(Z|[+-]\d{2}:\d{2})$/.exec(stamp ?? "");
+  if (!m) return null;
+  const [y, mo, d, h, mi, s] = m.slice(1, 7).map(Number) as [number, number, number, number, number, number];
+  if (y < FIRST_YEAR || h > 23 || mi > 59 || s > 60) return null;
+  const date = new Date(Date.UTC(y, mo - 1, d));
+  // A date that does not exist rolls over into one that does.
+  if (date.getUTCFullYear() !== y || date.getUTCMonth() !== mo - 1 || date.getUTCDate() !== d) return null;
+  const zone = m[7] === "Z" ? "UTC+00:00" : `UTC${m[7]}`;
+  return { weekday: (date.getUTCDay() + 6) % 7, hour: h, zone };
 }
 
 /* ----------------------------------------------------------- columns --- */
@@ -162,7 +205,13 @@ interface Series {
   paint: string;
 }
 
-function columns(cols: Column[], series: Series[], unit: string, focusable: boolean): string {
+/** What a column counts, for one of them and for any other number. */
+interface Unit {
+  one: string;
+  many: string;
+}
+
+function columns(cols: Column[], series: Series[], unit: Unit, focusable: boolean): string {
   const totals = cols.map((c) => c.values.reduce((a, b) => a + b, 0));
   const top = niceMax(Math.max(1, ...totals));
   const peakAt = totals.indexOf(Math.max(...totals));
@@ -190,7 +239,7 @@ function columns(cols: Column[], series: Series[], unit: string, focusable: bool
       // The one direct label: the tallest column says its value.
       const direct = i === peakAt && total > 0 ? `<span class="col-value">${compact(total)}</span>` : "";
       return `<div class="col"${focusable ? ' tabindex="0"' : ""}${tip(
-        `${num(total)} ${unit}`,
+        `${num(total)} ${total === 1 ? unit.one : unit.many}`,
         series.length > 1 ? `${c.label}: ${detail}` : c.label,
       )}>${direct}${segs}</div>`;
     })
@@ -242,13 +291,23 @@ export function yearly(report: Report): string {
   const publicChart = figure(
     "Public activity by year",
     "Commits, pull requests, reviews and issues together. This is the part anyone can inspect.",
-    columns(open, [{ name: "Public contributions", paint: "paint-a" }], "public contributions", true),
+    columns(
+      open,
+      [{ name: "Public contributions", paint: "paint-a" }],
+      { one: "public contribution", many: "public contributions" },
+      true,
+    ),
   );
   if (!hidden) return publicChart;
   const privateChart = figure(
     "Private activity by year",
     "A count and nothing more. GitHub never says which repositories these belong to, so the chart has its own scale and is drawn hatched.",
-    columns(closed, [{ name: "Private contributions", paint: "paint-hidden" }], "private contributions", true),
+    columns(
+      closed,
+      [{ name: "Private contributions", paint: "paint-hidden" }],
+      { one: "private contribution", many: "private contributions" },
+      true,
+    ),
   );
   return `<div class="grid gap-x-10 xl:grid-cols-2">${publicChart}${privateChart}</div>`;
 }
@@ -259,38 +318,56 @@ export function starTimeline(report: Report): string {
   if (stars.length < 8) return "";
   const counts = new Map<string, number>();
   for (const s of stars) {
-    const key = s.starred_at.slice(0, 7);
-    if (/^\d{4}-\d{2}$/.test(key)) counts.set(key, (counts.get(key) ?? 0) + 1);
+    // A real month of a real year. A star whose date was never read arrives
+    // as year 1, and taken as the start of the span it made the chart two
+    // hundred and forty empty columns that never reached a real star.
+    const m = /^(\d{4})-(0[1-9]|1[0-2])/.exec(s.starred_at ?? "");
+    if (!m || Number(m[1]) < FIRST_YEAR) continue;
+    const key = `${m[1]}-${m[2]}`;
+    counts.set(key, (counts.get(key) ?? 0) + 1);
   }
   const keys = [...counts.keys()].sort();
   const first = keys[0];
   const last = keys.at(-1);
   if (!first || !last) return "";
 
-  const cols: Column[] = [];
+  let cols: Column[] = [];
   let [y, m] = first.split("-").map(Number) as [number, number];
   const [ly, lm] = last.split("-").map(Number) as [number, number];
   // Every month in the span gets a column, so a quiet stretch reads as a gap
   // and not as two busy months sitting next to each other.
   while (y < ly || (y === ly && m <= lm)) {
     const key = `${y}-${String(m).padStart(2, "0")}`;
-    cols.push({
-      label: `${MONTHS[m - 1]} ${y}`,
-      tick: m === 1 || cols.length === 0 ? String(y) : "",
-      values: [counts.get(key) ?? 0],
-    });
+    cols.push({ label: `${MONTHS[m - 1]} ${y}`, tick: m === 1 ? String(y) : "", values: [counts.get(key) ?? 0] });
     m++;
     if (m > 12) {
       m = 1;
       y++;
     }
-    if (cols.length > 240) break;
   }
+  // More months than can be drawn: the newest are kept, since recent
+  // interest is what the chart is read for, and the caption says so. It used
+  // to keep the oldest and drop the newest without a word.
+  const cut = cols.length > MAX_MONTHS;
+  if (cut) cols = cols.slice(-MAX_MONTHS);
+  const opening = cols[0];
+  if (opening && !opening.tick) opening.tick = opening.label.slice(-4);
   if (cols.length < 3) return "";
+
+  // The caption counts the stars that are drawn, not the stars that were
+  // read: the two differ when a star has no date or falls before the cut.
+  const drawn = cols.reduce((sum, c) => sum + (c.values[0] ?? 0), 0);
+  const undrawn = stars.length - drawn;
+  const left =
+    undrawn > 0
+      ? ` ${num(undrawn)} more ${undrawn === 1 ? "is" : "are"} not drawn, ${
+          cut ? `being older than the ${MAX_MONTHS} months shown or undated` : "having no date"
+        }.`
+      : "";
   return figure(
     "Stars given, month by month",
-    `The ${num(stars.length)} stars that were read, by the month each was given. A burst usually means the account was exploring something new.`,
-    columns(cols, [{ name: "Stars", paint: "paint-a" }], "stars", false),
+    `The ${num(drawn)} ${drawn === 1 ? "star" : "stars"} that were read, by the month each was given. A burst usually means the account was exploring something new.${left}`,
+    columns(cols, [{ name: "Stars", paint: "paint-a" }], { one: "star", many: "stars" }, false),
   );
 }
 
@@ -308,8 +385,11 @@ export function languages(report: Report): string {
   if (ranked.length < 2) return "";
 
   // Past eight the tail is folded together rather than given more rows.
-  const shown = ranked.slice(0, 8);
-  const rest = ranked.slice(8);
+  // A tail of one is shown as itself: folding a single language into a row
+  // called "1 others" saves no room and hides its name.
+  const fold = ranked.length > 9;
+  const shown = fold ? ranked.slice(0, 8) : ranked;
+  const rest = fold ? ranked.slice(8) : [];
   if (rest.length) shown.push([`${rest.length} others`, rest.reduce((a, [, n]) => a + n, 0)]);
   const top = Math.max(...shown.map(([, n]) => n));
   const total = ranked.reduce((a, [, n]) => a + n, 0);
@@ -330,9 +410,49 @@ export function languages(report: Report): string {
   );
 }
 
+/* ------------------------------------------------------ grid movement --- */
+
+/** Hours across the rhythm grid: one row of cells per weekday. */
+const GRID_WIDTH = 24;
+
+/**
+ * Where a key moves focus in a grid of cells laid out row by row. Returns the
+ * index to move to, or null when the grid does not answer that key and the
+ * browser should do what it normally does with it.
+ *
+ * Movement stops at an edge. Wrapping would carry the reader from Sunday
+ * night to Monday morning, or from the end of one day to the start of the
+ * next, without their asking: a jump across the chart that looks like a bug.
+ */
+export function gridStep(at: number, key: string, width: number, count: number): number | null {
+  if (at < 0 || at >= count || width <= 0) return null;
+  const rowStart = at - (at % width);
+  switch (key) {
+    case "ArrowRight":
+      return at % width < width - 1 && at + 1 < count ? at + 1 : at;
+    case "ArrowLeft":
+      return at % width > 0 ? at - 1 : at;
+    case "ArrowDown":
+      return at + width < count ? at + width : at;
+    case "ArrowUp":
+      return at - width >= 0 ? at - width : at;
+    case "Home":
+      return rowStart;
+    case "End":
+      return Math.min(count - 1, rowStart + width - 1);
+    default:
+      return null;
+  }
+}
+
 /* ------------------------------------------------------------ tooltip --- */
 
 let bubble: HTMLDivElement | null = null;
+
+/** The cells of the grid a cell belongs to, in reading order. */
+function gridCells(cell: HTMLElement): HTMLElement[] {
+  return Array.from(cell.parentElement?.querySelectorAll<HTMLElement>(".heat-cell") ?? []);
+}
 
 function show(target: HTMLElement, x: number, y: number): void {
   if (!bubble) {
@@ -379,7 +499,28 @@ export function wireCharts(root: HTMLElement): void {
     if (!target) return;
     const box = target.getBoundingClientRect();
     show(target, box.left + box.width / 2, box.top);
+    // Whichever cell holds focus is the one Tab comes back to, so leaving
+    // the grid and returning does not lose the reader's place.
+    if (target.classList.contains("heat-cell")) {
+      for (const cell of gridCells(target)) cell.tabIndex = cell === target ? 0 : -1;
+    }
   });
   root.addEventListener("focusout", hide);
+
+  // The rhythm grid has 168 cells. As 168 tab stops they would sit between
+  // the reader and the rest of the page, so the grid is one stop and the
+  // arrow keys move inside it, which is how a grid is expected to behave.
+  root.addEventListener("keydown", (event) => {
+    const cell = event.target;
+    if (!(cell instanceof HTMLElement) || !cell.classList.contains("heat-cell")) return;
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
+    const cells = gridCells(cell);
+    const next = gridStep(cells.indexOf(cell), event.key, GRID_WIDTH, cells.length);
+    if (next === null) return;
+    // Handled even when focus stays put at an edge: otherwise the same key
+    // would move the grid at one moment and scroll the page at the next.
+    event.preventDefault();
+    cells[next]?.focus();
+  });
   window.addEventListener("scroll", hide, { passive: true });
 }

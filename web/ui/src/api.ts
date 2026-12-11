@@ -1,4 +1,4 @@
-import type { Meta, QuotaBucket, Report } from "./types";
+import type { Changes, Meta, QuotaBucket, Report, RunInfo } from "./types";
 
 export interface ScanProgress {
   collector: string;
@@ -200,6 +200,79 @@ export class StepError extends Error {
   }
 }
 
+/* -------------------------------------------------------- stored scans -- */
+
+/** Scans kept in the local store, newest first. A hosted server keeps none. */
+export async function fetchRuns(): Promise<RunInfo[]> {
+  try {
+    const res = await fetch("/api/runs");
+    if (!res.ok) return [];
+    const runs = (await res.json()) as RunInfo[] | null;
+    return Array.isArray(runs) ? runs : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Opens one stored scan. */
+export async function fetchRun(id: number): Promise<Report> {
+  const res = await fetch(`/api/run?id=${encodeURIComponent(String(id))}`);
+  const body = (await res.json()) as Report & { error?: string };
+  if (!res.ok) throw new Error(body.error ?? `the server answered ${res.status}`);
+  return body;
+}
+
+/**
+ * What changed between a stored scan and the one before it. Null means the
+ * question could not be answered, which the page treats as nothing to show.
+ */
+export async function fetchChanges(runId: number): Promise<Changes | null> {
+  try {
+    const res = await fetch(`/api/diff?to=${encodeURIComponent(String(runId))}`);
+    if (!res.ok) return null;
+    return (await res.json()) as Changes;
+  } catch {
+    return null;
+  }
+}
+
+/* ------------------------------------------------------ request bodies -- */
+
+/** Below this a body goes as it is: gzip has a fixed cost and nothing to win. */
+const COMPRESS_FROM = 2048;
+
+interface PackedBody {
+  body: BodyInit;
+  headers: Record<string, string>;
+}
+
+/**
+ * Prepares a JSON body for posting, gzipped when the browser can do it.
+ *
+ * The page holds the report and posts it back whole, once per step of a hosted
+ * scan and once per rendered download. Measured on a real scan that came to
+ * 4.8 MB uploaded to produce an 856 KB report, and a hosting platform refuses
+ * any single body over a few megabytes. A report is repetitive JSON and gzips
+ * to about a quarter of its size.
+ *
+ * A browser without CompressionStream, or one where it fails, sends the body
+ * plain. The server tells the two apart by looking at the body itself.
+ */
+export async function packJson(value: unknown): Promise<PackedBody> {
+  const json = JSON.stringify(value);
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (json.length < COMPRESS_FROM || typeof CompressionStream === "undefined") {
+    return { body: json, headers };
+  }
+  try {
+    const packed = new Blob([json]).stream().pipeThrough(new CompressionStream("gzip"));
+    const body = await new Response(packed).blob();
+    return { body, headers: { ...headers, "Content-Encoding": "gzip" } };
+  } catch {
+    return { body: json, headers };
+  }
+}
+
 /**
  * Runs one collector on the server and returns the report so far.
  *
@@ -215,14 +288,17 @@ export async function stepHosted(
   report: Report | null,
   signal: AbortSignal,
 ): Promise<StepResult> {
-  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  const packed: PackedBody = report
+    ? await packJson({ report })
+    : { body: "", headers: { "Content-Type": "application/json" } };
+  const headers = { ...packed.headers };
   if (token) headers["X-GitHub-Token"] = token;
 
   let res: Response;
   try {
     res = await fetch(
       `/api/step?target=${encodeURIComponent(target)}&collector=${encodeURIComponent(collector)}`,
-      { method: "POST", headers, body: report ? JSON.stringify({ report }) : "", signal },
+      { method: "POST", headers, body: packed.body, signal },
     );
   } catch (error) {
     if (signal.aborted) throw new ScanCancelled();
@@ -236,14 +312,25 @@ export async function stepHosted(
   try {
     body = (await res.json()) as Partial<StepResult> & { error?: string };
   } catch {
-    throw new StepError(
-      res.status === 504 ? "it ran past the server's time limit" : `the server answered ${res.status}`,
-      res.status,
-    );
+    // No JSON means the answer came from the platform in front of the server,
+    // not from the server, so the status is all there is to go on.
+    throw new StepError(platformReason(res.status), res.status);
   }
   if (!res.ok) throw new StepError(body.error ?? `the server answered ${res.status}`, res.status);
   if (!body.report) throw new StepError("the server returned no report", res.status);
   return body as StepResult;
+}
+
+/** Explains a refusal that came from the hosting platform itself. */
+function platformReason(status: number): string {
+  switch (status) {
+    case 504:
+      return "it ran past the server's time limit";
+    case 413:
+      return "the report is too large for the hosting platform to accept in one request";
+    default:
+      return `the server answered ${status}`;
+  }
 }
 
 /* ----------------------------------------------------------- downloads -- */
@@ -277,13 +364,14 @@ export async function downloadRendered(
 ): Promise<void> {
   const query = new URLSearchParams({ format });
   if (section) query.set("section", section);
+  const packed = await packJson(report);
   const res = await fetch(`/api/render?${query.toString()}`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(report),
+    headers: packed.headers,
+    body: packed.body,
   });
   if (!res.ok) {
-    let reason = `the server answered ${res.status}`;
+    let reason = platformReason(res.status);
     try {
       const body = (await res.json()) as { error?: string };
       if (body.error) reason = body.error;

@@ -9,7 +9,7 @@ import {
   uniq,
 } from "./format";
 import { languages, rhythm, starTimeline, yearly } from "./charts";
-import type { Provenance, Relation, Report } from "./types";
+import type { Provenance, Relation, Report, Warning, WarningKind } from "./types";
 
 /**
  * The same records are set two ways. On a wide screen they are a table. On a
@@ -36,13 +36,13 @@ export const SECTIONS: Section[] = [
   { key: "contributions", title: "Contributions", count: (r) => r.contributions?.length ?? 0, csv: "contribs" },
   { key: "commits", title: "Commits", count: (r) => r.commits?.length ?? 0, csv: "commits" },
   { key: "prs", title: "Pull requests", count: (r) => r.pull_requests?.length ?? 0, csv: "prs" },
-  { key: "releases", title: "Releases", count: (r) => r.releases?.length ?? 0 },
+  { key: "releases", title: "Releases", count: (r) => r.releases?.length ?? 0, csv: "releases" },
   { key: "starred", title: "Starred", count: (r) => r.starred?.length ?? 0, csv: "starred" },
   { key: "activity", title: "Recent activity", count: (r) => r.recent_activity?.length ?? 0, csv: "activity" },
   { key: "emails", title: "Email addresses", count: (r) => r.emails?.length ?? 0, csv: "emails" },
-  { key: "identities", title: "Other accounts", count: (r) => r.identities?.length ?? 0 },
-  { key: "keys", title: "Published keys", count: (r) => r.keys?.length ?? 0 },
-  { key: "warnings", title: "Gaps", count: (r) => r.warnings?.length ?? 0 },
+  { key: "identities", title: "Other accounts", count: (r) => r.identities?.length ?? 0, csv: "identities" },
+  { key: "keys", title: "Published keys", count: (r) => r.keys?.length ?? 0, csv: "keys" },
+  { key: "warnings", title: "Gaps", count: gapCount, csv: "warnings" },
 ];
 
 export function sectionByKey(key: string): Section {
@@ -267,6 +267,20 @@ function signalCounts(r: Relation): Record<string, number> {
   return out;
 }
 
+/**
+ * The kind of a remark. One with no kind, or with a kind this page does not
+ * know, is read as a gap: mistaking a note for a gap only makes a reader more
+ * careful, and the other mistake has them trust an empty section.
+ */
+export function kindOf(w: Warning): WarningKind {
+  return w.kind === "note" || w.kind === "withheld" ? w.kind : "gap";
+}
+
+/** How many remarks mean a section may be missing data. */
+export function gapCount(r: Report): number {
+  return (r.warnings ?? []).filter((w) => kindOf(w) === "gap").length;
+}
+
 function sentence(value: string): string {
   return value ? value.charAt(0).toUpperCase() + value.slice(1) : value;
 }
@@ -380,7 +394,7 @@ function advisories(r: Report, layout: Layout): string {
   const rows: Row[] = (r.advisories ?? []).map((a) => ({
     prov: a._prov,
     cells: [
-      raw(link(a.url ?? `https://github.com/advisories/${a.ghsa_id}`, a.ghsa_id, "data")),
+      raw(link(a.url ?? `https://github.com/advisories/${encodeURIComponent(a.ghsa_id)}`, a.ghsa_id, "data")),
       severityHtml(a.severity),
       code(a.cve_id),
       raw(a.repository ? link(a.repository, repoPath(a.repository)) : "", !a.repository),
@@ -731,7 +745,12 @@ function activity(r: Report, layout: Layout): string {
   const last = list[0];
   const span =
     first && last
-      ? ` These ${num(list.length)} events run from ${day(first.at)} to ${day(last.at)}.`
+      ? // Escaped like every other value from the report. A heading note is
+        // written as markup, and these two dates were the one place a value
+        // went into it as it came.
+        ` ${list.length === 1 ? "This one event is from" : `These ${num(list.length)} events run from`} ${escapeHtml(day(first.at))}${
+          list.length === 1 ? "" : ` to ${escapeHtml(day(last.at))}`
+        }.`
       : "";
   return (
     heading(
@@ -842,26 +861,68 @@ function keys(r: Report, layout: Layout): string {
   );
 }
 
+/**
+ * The three kinds of remark, in the order they matter to a reader, with the
+ * words that say what each one means for the rest of the report. Only a gap
+ * carries the hatched mark: it is the only kind that says something could
+ * not be read.
+ */
+const REMARKS: { kind: WarningKind; title: string; meaning: string; mark: string }[] = [
+  {
+    kind: "gap",
+    title: "Gaps",
+    meaning:
+      "Where this scan fell short. A section named here may be missing data, so an empty one is not evidence that there is nothing.",
+    mark: "mark mark-blocked",
+  },
+  {
+    kind: "withheld",
+    title: "Left out on purpose",
+    meaning:
+      "Found and deliberately kept out of this report. The sections are as complete as they are meant to be.",
+    mark: "mark",
+  },
+  {
+    kind: "note",
+    title: "Notes",
+    meaning: "Explanations of results that are complete as they stand.",
+    mark: "mark",
+  },
+];
+
 function gaps(r: Report): string {
   const warnings = r.warnings ?? [];
-  if (warnings.length === 0) {
-    return (
-      heading("Gaps") +
-      `<p class="mark mark-verified max-w-[60ch] py-0.5 text-[0.9375rem] leading-relaxed">Every collector finished without being cut short. Nothing was skipped, capped or blocked.</p>`
-    );
-  }
+  const clean = `<p class="mark mark-verified max-w-[60ch] py-0.5 text-[0.9375rem] leading-relaxed">Every collector finished without being cut short. Nothing was skipped, capped or blocked.</p>`;
+  if (warnings.length === 0) return heading("Gaps") + clean;
+
+  const groups = REMARKS.map((group) => ({
+    ...group,
+    items: warnings.filter((w) => kindOf(w) === group.kind),
+  })).filter((group) => group.items.length > 0);
+
   return (
     heading(
       "Gaps",
-      "Everywhere this scan fell short. An empty section elsewhere may be a limit rather than an absence, and this is where the difference is written down.",
+      "What the scan has to say about its own result. Only the first kind means a section may be missing data.",
     ) +
-    `<ul class="max-w-[70ch] space-y-4">${warnings
+    // With no gaps the reader is told so before anything else, so the notes
+    // below are not mistaken for shortfalls.
+    (gapCount(r) === 0 ? `<div class="mb-8">${clean}</div>` : "") +
+    groups
       .map(
-        (w) => `<li class="mark mark-blocked" data-row>
-          <div class="text-sm font-medium">${escapeHtml(sentence(w.collector))}</div>
-          <p class="mt-0.5 text-[0.9375rem] leading-relaxed text-ink-soft">${escapeHtml(w.message)}</p>
-        </li>`,
+        (group) => `<section class="mb-9 max-w-[70ch]">
+          <h3 class="text-base font-semibold">${group.title} <span class="data text-sm font-normal text-ink-soft">${num(group.items.length)}</span></h3>
+          <p class="mt-1 mb-4 text-sm leading-relaxed text-ink-soft">${group.meaning}</p>
+          <ul class="space-y-4">${group.items
+            .map(
+              (w) => `<li class="${group.mark}" data-row>
+                <div class="text-sm font-medium">${escapeHtml(sentence(w.collector))}</div>
+                <p class="mt-0.5 text-[0.9375rem] leading-relaxed text-ink-soft">${escapeHtml(w.message)}</p>
+              </li>`,
+            )
+            .join("")}</ul>
+        </section>`,
       )
-      .join("")}</ul>`
+      .join("")
   );
 }

@@ -5,13 +5,16 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
   },
   "devDependencies": {
     "@tailwindcss/vite": "4.1.14",
+    "happy-dom": "21.0.4",
     "tailwindcss": "4.1.14",
     "typescript": "5.7.3",
-    "vite": "6.0.11"
+    "vite": "6.0.11",
+    "vitest": "3.2.7"
   },
   "dependencies": {
     "@fontsource/ibm-plex-mono": "5.1.1",
