@@ -15,8 +15,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/sondt99/gosint/internal/ghclient"
@@ -93,16 +95,47 @@ func Open(path string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, fmt.Errorf("store: create dir: %w", err)
 	}
-	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)")
-	if err != nil {
-		return nil, fmt.Errorf("store: open: %w", err)
-	}
-	db.SetMaxOpenConns(1)
-	if _, err := db.Exec(schema); err != nil {
+	// Two processes opening a new database at the same moment both try to
+	// switch it to write ahead logging, and SQLite answers the loser "busy"
+	// at once, without consulting the busy timeout. It is a matter of
+	// milliseconds, so the open is tried again a few times before the
+	// command is failed for it.
+	var lastErr error
+	for attempt := 0; attempt < 40; attempt++ {
+		db, err := sql.Open("sqlite", dsn(path))
+		if err != nil {
+			return nil, fmt.Errorf("store: open: %w", err)
+		}
+		db.SetMaxOpenConns(1)
+		if _, err = db.Exec(schema); err == nil {
+			return &Store{db: db, path: path}, nil
+		}
 		db.Close()
-		return nil, fmt.Errorf("store: schema: %w", err)
+		lastErr = err
+		if !strings.Contains(err.Error(), "SQLITE_BUSY") && !strings.Contains(err.Error(), "database is locked") {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
-	return &Store{db: db, path: path}, nil
+	return nil, fmt.Errorf("store: schema: %w", lastErr)
+}
+
+// dsn is how the driver is told which file to open and with what settings.
+//
+// The settings ride behind a question mark, so the file has to be given as
+// an escaped address. Given raw, a path containing a question mark was cut
+// there: the data went to a different file than Path reports, and the
+// settings, the busy timeout among them, were not applied at all.
+func dsn(path string) string {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		abs = path
+	}
+	slashed := filepath.ToSlash(abs)
+	if !strings.HasPrefix(slashed, "/") {
+		slashed = "/" + slashed // a Windows path with a drive letter
+	}
+	return (&url.URL{Scheme: "file", Path: slashed}).String() + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
 }
 
 // Path reports where the database lives, for display.
@@ -110,6 +143,13 @@ func (s *Store) Path() string { return s.path }
 
 // Close releases the database handle.
 func (s *Store) Close() error { return s.db.Close() }
+
+// ErrNoRun is returned for a run id that is not in the store.
+var ErrNoRun = errors.New("store: no such run")
+
+// ErrUnfinished is returned for a run that was started and never finished,
+// which holds no report.
+var ErrUnfinished = errors.New("store: the run never finished and holds no report")
 
 // ErrMiss is returned when a URL has never been fetched.
 var ErrMiss = errors.New("store: cache miss")
@@ -134,12 +174,18 @@ func (s *Store) GetCache(url string) (*ghclient.CacheEntry, error) {
 
 // PutCache stores or replaces a response.
 func (s *Store) PutCache(e *ghclient.CacheEntry) error {
+	// A body that was never set is an empty body, and is stored as one. The
+	// column does not take a missing value.
+	body := e.Body
+	if body == nil {
+		body = []byte{}
+	}
 	_, err := s.db.Exec(
 		`INSERT INTO http_cache (url, etag, last_mod, status, body, fetched_at)
 		 VALUES (?,?,?,?,?,?)
 		 ON CONFLICT(url) DO UPDATE SET etag=excluded.etag, last_mod=excluded.last_mod,
 		   status=excluded.status, body=excluded.body, fetched_at=excluded.fetched_at`,
-		e.URL, e.ETag, e.LastMod, e.Status, e.Body, time.Now().Unix())
+		e.URL, e.ETag, e.LastMod, e.Status, body, time.Now().Unix())
 	return err
 }
 
@@ -161,7 +207,18 @@ func (s *Store) PurgeCache(maxAge time.Duration) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	return res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil || n == 0 {
+		return n, err
+	}
+	// Deleting a row only marks its pages as free. The responses stayed in
+	// the file, readable by anyone who opened it, and the file stayed the
+	// size it was. A purge that leaves the data on disk is not what the
+	// command says it does, so the file is rewritten without it. This is
+	// best effort: the rows are gone either way.
+	_, _ = s.db.Exec(`VACUUM`)
+	_, _ = s.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+	return n, nil
 }
 
 // StartRun records the beginning of a scan and returns its id.
@@ -179,8 +236,16 @@ func (s *Store) FinishRun(id int64, report any) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.db.Exec(`UPDATE runs SET finished_at = ?, report = ? WHERE id = ?`, time.Now().Unix(), blob, id)
-	return err
+	res, err := s.db.Exec(`UPDATE runs SET finished_at = ?, report = ? WHERE id = ?`, time.Now().Unix(), blob, id)
+	if err != nil {
+		return err
+	}
+	// An update that matches no row is not an error to SQL. Here it means
+	// the report was stored nowhere, and the caller has to be told.
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return fmt.Errorf("store: run %d does not exist, so its report was not stored", id)
+	}
+	return nil
 }
 
 // RunInfo summarises a stored run.
@@ -235,6 +300,12 @@ func (s *Store) listRuns(target string, limit int) ([]RunInfo, error) {
 		if err := rows.Scan(&r.ID, &r.Target, &st, &fin); err != nil {
 			return nil, err
 		}
+		// The collation SQLite matched with stops at a NUL, so two names
+		// that differ only after one were both returned. The name is
+		// compared again here, whole.
+		if target != "" && !strings.EqualFold(r.Target, target) {
+			continue
+		}
 		r.StartedAt = time.Unix(st, 0)
 		if fin > 0 {
 			r.FinishedAt = time.Unix(fin, 0)
@@ -250,7 +321,12 @@ func (s *Store) LoadRun(id int64) ([]byte, error) {
 	var blob []byte
 	err := s.db.QueryRow(`SELECT report FROM runs WHERE id = ?`, id).Scan(&blob)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, fmt.Errorf("store: run %d not found", id)
+		return nil, fmt.Errorf("%w: run %d", ErrNoRun, id)
+	}
+	if err == nil && blob == nil {
+		// Started and never finished. It used to come back as no report
+		// and no error, and the caller decoded nothing into an empty report.
+		return nil, fmt.Errorf("%w: run %d", ErrUnfinished, id)
 	}
 	return blob, err
 }
@@ -258,12 +334,29 @@ func (s *Store) LoadRun(id int64) ([]byte, error) {
 // LatestRun returns the most recent completed report for a target.
 func (s *Store) LatestRun(target string) ([]byte, error) {
 	var blob []byte
-	err := s.db.QueryRow(
-		`SELECT report FROM runs WHERE target = ? AND report IS NOT NULL ORDER BY started_at DESC LIMIT 1`, target).Scan(&blob)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, fmt.Errorf("store: no completed run for %q", target)
+	// The same matching and the same order as ListRuns: any letter case, the
+	// newest first, and the id settling two runs started in one second. The
+	// two disagreed, so `gosint show Octocat` found nothing that `gosint
+	// runs Octocat` listed.
+	rows, err := s.db.Query(
+		`SELECT target, report FROM runs WHERE target = ? COLLATE NOCASE AND report IS NOT NULL ORDER BY started_at DESC, id DESC`, target)
+	if err != nil {
+		return nil, err
 	}
-	return blob, err
+	defer rows.Close()
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name, &blob); err != nil {
+			return nil, err
+		}
+		if strings.EqualFold(name, target) {
+			return blob, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return nil, fmt.Errorf("store: no completed run for %q", target)
 }
 
 // SaveProgress persists a collector cursor so a stalled scan can resume.
