@@ -102,7 +102,7 @@ Why this beats the Search API: it returns repos the user does **not** own (the L
 | `commit.author.email` inside `search/commits` results | FULL | verified, same address, no extra call |
 | `https://github.com/{o}/{r}/commit/{sha}.patch` | FULL | verified, HTTP only, **costs zero API quota** |
 | GPG key bound emails | FULL | structured, high confidence |
-| Reverse lookup: email to other accounts | FULL | verified `search/users?q=<email> in:email` returned the account |
+| Reverse lookup: email to other accounts | PARTIAL | `search/users?q=<email> in:email` finds accounts that publish the address, but a profile address is self declared: one well known address was found on seven accounts. It is a lead, never proof. Ownership is only shown by which account GitHub attributes commits from that address to |
 | Alias discovery by real name | FULL | verified: a search by the profile's real name returned **2** accounts. A name match is a lead, never an identity: the second account may simply be another person with the same name |
 | `noreply@users.noreply.github.com` addresses | FULL | parse the numeric prefix, it is the immutable GitHub user ID, survives username changes |
 

@@ -31,6 +31,8 @@ gosint tui octocat                        # interactive terminal UI
 gosint serve octocat                      # local web UI on 127.0.0.1:7788
 gosint runs                               # previous runs held in the cache
 gosint show 3 --format md                 # re-render a stored run
+gosint diff octocat                       # what changed since the previous scan
+gosint scan octocat --resume              # continue a scan that was cut short
 ```
 
 `gosint` reads `GITHUB_TOKEN`, `GH_TOKEN` or `GITOSINT_TOKEN`, and falls back to `gh auth token`. It also runs with no token at all, described below.
@@ -47,8 +49,16 @@ gosint show 3 --format md                 # re-render a stored run
 | `commits` | Commit detail across repositories, counted once per hash |
 | `prs` | Pull requests authored anywhere public, with merge state and exact totals |
 | `advisories` | Security advisories that credit the account, with the affected repository and the credit role |
-| `emails` | Addresses read from commits, GPG keys and the profile, plus matches to possible other accounts |
+| `emails` | Addresses read from commits, GPG keys and the profile, plus leads to possible other accounts |
+| `stars` | What the account starred, each with the date it was starred |
+| `activity` | Recent public events: a window of days or weeks, never a history |
 | `relations` | Ranked interaction strength with every other account the scan touched |
+
+The web report also draws four charts from that data: when the account commits by weekday and hour, public and private activity by year, the languages it writes in, and stars given month by month.
+
+### The time zone is in the commits
+
+A commit records the UTC offset of the machine that made it, and the commit search returns that offset untouched. The ordinary commits endpoint rewrites every time to UTC, which is why this is easy to miss. So a report states which offsets the account's commits carry (for example `UTC+07:00` on 299 of 300), and the weekday and hour chart places each commit at the hour on its author's own clock. It is where the clock was set, stated by the data; what that says about where the person was is the reader's call.
 
 ## Public data only, whoever runs the scan
 
@@ -104,10 +114,14 @@ When the allowance runs out mid scan the collectors stop asking, record what the
 | co-author on a commit | 12 | Near proof of direct collaboration |
 | following each other | 10 | Both sides opted in |
 | pull request into their repository | 6 | Deliberate contribution into someone's own work |
+| reviewed their pull request | 6 | Read and judged their code |
 | shared repository | 5 | Both committed to the same codebase |
 | shared organization | 4 | Institutional link |
 | one way follow | 3 | Interest, not interaction |
-| starred their repository | 1 | Cheapest possible action, only meaningful in volume |
+| commented on a thread they opened | 2 | Took part in a conversation they started |
+| a star, in either direction | 1 | Cheapest possible action, only meaningful in volume |
+
+A co-author named by a real address rather than a GitHub privacy address is resolved by asking which account GitHub attributes commits from that address to. GitHub only attributes a commit to an account that has verified the address, so that is evidence of ownership.
 
 Strength is read straight off the score and is **absolute**: 40 or more is strong, 20 moderate, 10 weak. It is deliberately not relative to the strongest relation in the report. The first version was, and one outlier wrecked it: an account with dozens of pull requests into a single repository pushed two accounts that follow each other and share a repository down to the lowest band.
 
@@ -122,6 +136,7 @@ Each was measured against the live API, not read in documentation.
 3. **The events window.** `users/{u}/events/public` caps at 300 records, roughly five days for an active account. It is a live feed, not an archive.
 4. **Attribution by patch.** Reading a commit's `.patch` looks like a free way to get an author address. For a merge commit it returns the patch series, and the address in it belongs to whoever wrote the merged commits. Addresses here come only from commits GitHub itself attributes to the account.
 5. **People are not organizations.** Not every repository owner an account commits into is an organization. An owner GitHub types as a user is a person, and is never listed as a hidden membership.
+6. **A profile address proves nothing.** The address on a profile is whatever its owner typed. Searching profiles for one well known address returned seven different accounts publishing it. An account that publishes the same address as the target is reported as a lead, never as the same person.
 
 See [docs/FEASIBILITY.md](docs/FEASIBILITY.md) for the measured capability matrix, including what is permanently blocked.
 
@@ -135,7 +150,11 @@ npx vercel deploy --prod
 
 The repository ships `vercel.json` and three Go functions under `api/`.
 
-**A hosted deployment is not equivalent to the CLI, by design.** A serverless function has a wall clock limit (300 seconds on Vercel's Hobby plan), a read only filesystem and no cache between invocations. So the hosted path runs a bounded scan: commit and pull request history come from the search sample rather than a full walk, and the report says so in its own warnings.
+**A hosted deployment is not equivalent to the CLI, by design.** A serverless function has a wall clock limit (300 seconds on Vercel's Hobby plan), a read only filesystem, no cache between invocations, and it cannot stream. So the hosted path runs a bounded scan: commit and pull request history come from the search sample rather than a full walk, and the report says so in its own warnings.
+
+A hosted scan runs **one collector per request**. The page holds the report so far and posts it back with each step, which is what lets it show a real log line as each collector returns, and gives every collector the platform's full time limit to itself. The server keeps no state, so the report it is handed is untrusted input: before a collector can build a request from it, every repository name and login in it is checked against the shape GitHub allows and anything else is dropped.
+
+`gosint serve --hosted` runs that same stateless interface on your own machine, for testing it without deploying.
 
 Token handling on a hosted deployment: the visitor may paste their own token, which travels with each request in `X-GitHub-Token`, is never stored on the server and never logged. In the browser it is kept for the tab's lifetime unless the visitor ticks "Keep it on this device". With no token the scan still runs, on the anonymous plan above. Set `GITHUB_TOKEN` on the deployment only if you intend everyone who can reach the URL to spend your allowance.
 
