@@ -54,6 +54,10 @@ var toolAccounts = map[string]struct {
 	"claude": {"Claude", "noreply@anthropic.com"},
 	// 3,058,823 public commits attributed.
 	"cursoragent": {"Cursor Agent", "cursoragent@cursor.com"},
+	// Measured differently, and by GitHub's own word: the account with this
+	// id answers with type "Bot". Its login is the one app login that
+	// carries no "[bot]", so the check below would take it for a person.
+	"copilot": {"Copilot", "198982749+copilot@users.noreply.github.com"},
 }
 
 // toolByAddress is toolAccounts by the address the tool commits under, so a

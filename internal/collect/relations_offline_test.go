@@ -2169,6 +2169,8 @@ func TestRelationsToolsAreNotCollaborators(t *testing.T) {
 		relCoAuthored("target/app", "Cursor <other-domain@example.com>"),
 		relCoAuthored("target/app", "an app <123+deploy-helper[bot]@users.noreply.github.com>"),
 		relCoAuthored("target/app", "A Friend <1+a-friend@users.noreply.github.com>"),
+		// The one app whose login has no "[bot]" on it.
+		relCoAuthored("target/app", "Copilot <198982749+Copilot@users.noreply.github.com>"),
 	)
 	task := NewTask(tokenClient(t, gh), "target", DefaultOptions())
 	task.SetCommits(commits)
@@ -2183,11 +2185,11 @@ func TestRelationsToolsAreNotCollaborators(t *testing.T) {
 			tools[s.Text] = s.Value
 		}
 	}
-	want := map[string]int{"Claude": 40, "Cursor Agent": 2, "deploy-helper[bot]": 1}
+	want := map[string]int{"Claude": 40, "Copilot": 1, "Cursor Agent": 2, "deploy-helper[bot]": 1}
 	if !reflect.DeepEqual(tools, want) {
 		t.Errorf("tools = %v, want %v", tools, want)
 	}
-	if !hasNote(report, "relations", "43 commit(s) name a tool as co-author (Claude, Cursor Agent, deploy-helper[bot])") {
+	if !hasNote(report, "relations", "44 commit(s) name a tool as co-author (Claude, Cursor Agent, Copilot, deploy-helper[bot])") {
 		t.Errorf("the report does not say tools were counted apart: %v", report.Warnings)
 	}
 	// The two addresses a known tool commits under cost no lookup. Only the
@@ -2206,7 +2208,7 @@ func TestRelationsToolsAreNotCollaborators(t *testing.T) {
 // like one.
 func TestToolAccountsAreRecognisedExactly(t *testing.T) {
 	for login, want := range map[string]string{
-		"claude": "Claude", "Claude": "Claude", "CURSORAGENT": "Cursor Agent",
+		"claude": "Claude", "Claude": "Claude", "CURSORAGENT": "Cursor Agent", "Copilot": "Copilot",
 		"dependabot[bot]": "dependabot[bot]",
 	} {
 		if got, ok := toolName(login); !ok || got != want {
