@@ -3,7 +3,7 @@ import { ScanCancelled, StepError } from "./api";
 import type { ScanProgress, StepResult } from "./api";
 import { USERNAME, found, isUsername, scanInSteps } from "./scan";
 import type { Step, StepScan } from "./scan";
-import type { Profile, QuotaBucket, Report, Warning } from "./types";
+import type { Basis, Presence, Profile, QuotaBucket, Report, Warning } from "./types";
 
 /* ----------------------------------------------------------- fixtures --- */
 
@@ -26,6 +26,12 @@ const NAMES: readonly string[] = Object.freeze([
   "activity",
   "mentions",
   "discussions",
+  "issues",
+  "removed",
+  "declared",
+  "elsewhere",
+  "packages",
+  "web",
   "relations",
 ]);
 const TOTAL = NAMES.length;
@@ -751,6 +757,16 @@ describe("an answer the loop does not expect", () => {
 /* --------------------------------------------------------------- found --- */
 
 /** A report with this many records in every list a collector fills. */
+/** One row of the accounts-elsewhere list, on the basis given. */
+function presence(basis: Basis, i: number): Presence {
+  return {
+    platform: "example",
+    handle: `${basis}-${i}`,
+    basis,
+    _prov: { source: "a test", fetched_at: NOW, confidence: "verified" },
+  };
+}
+
 function reportWith(count: (index: number) => number): Report {
   return {
     ...EMPTY,
@@ -767,7 +783,17 @@ function reportWith(count: (index: number) => number): Report {
     recent_activity: some(count(9)),
     mentions: some(count(10)),
     discussions: some(count(11)),
-    relations: some(count(12)),
+    issues: some(count(12)),
+    removed_commits: some(count(13)),
+    // Three collectors add to the one list of accounts elsewhere, so the
+    // line for each counts only the rows its own basis covers.
+    elsewhere: [
+      ...some(count(14)).map((_, i) => presence("declared", i)),
+      ...some(count(15)).map((_, i) => presence("proof", i)),
+    ],
+    packages: some(count(16)),
+    web_mentions: some(count(17)),
+    relations: some(count(18)),
   };
 }
 
@@ -791,7 +817,13 @@ const LINES: [collector: string, empty: string, one: string, full: string][] = [
   ["activity", "0 recent events", "1 recent event", "11 recent events"],
   ["mentions", "0 threads naming the account", "1 thread naming the account", "12 threads naming the account"],
   ["discussions", "0 discussions", "1 discussion", "13 discussions"],
-  ["relations", "0 relationships", "1 relationship", "14 relationships"],
+  ["issues", "0 issues", "1 issue", "14 issues"],
+  ["removed", "0 removed commits", "1 removed commit", "15 removed commits"],
+  ["declared", "0 declared links", "1 declared link", "16 declared links"],
+  ["elsewhere", "0 accounts elsewhere", "2 accounts elsewhere", "33 accounts elsewhere"],
+  ["packages", "0 packages", "1 package", "18 packages"],
+  ["web", "0 pages linking to it", "1 page linking to it", "19 pages linking to it"],
+  ["relations", "0 relationships", "1 relationship", "20 relationships"],
 ];
 
 describe("what a step found", () => {

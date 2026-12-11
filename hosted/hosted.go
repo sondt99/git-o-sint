@@ -100,6 +100,13 @@ func Options() scan.Options {
 	c.ReviewYears = 2
 	c.CommentPages = 1
 	c.CoAuthorLookups = 4
+	// The new collectors, turned down for a function's budget. Each lookup
+	// past the first few buys little and the clock is the scarce thing
+	// here, not the quota.
+	c.IssuePages = 1
+	c.RemovedLookups = 10
+	c.PackageRepos = 10
+	c.ArchiveSnapshots = 3
 	o.Collect = c
 	return o
 }

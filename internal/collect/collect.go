@@ -760,6 +760,21 @@ func Pipeline() []Collector {
 		Activity{},
 		Mentions{},
 		Discussions{},
+		Issues{},
+		// After Activity, so the events feed is served from the cache, and
+		// after Repos, whose inventory says which repositories are public.
+		Removed{},
+		// After Profile and Repos: it restates what they found.
+		Declared{},
+		// After Profile, for the account id, and after Emails, for the
+		// addresses Gravatar is asked about.
+		Elsewhere{},
+		// After Repos: a package is tied to the account by the repository
+		// it says it was built from.
+		Packages{},
+		// After Profile, which says when the account was created, so an
+		// archived page older than that is not read as its own.
+		Web{},
 		Relations{},
 	}
 }
