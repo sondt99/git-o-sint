@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
@@ -26,8 +27,14 @@ import (
 	"github.com/sondt99/gosint/web"
 )
 
-// version is overridden at build time with -ldflags "-X main.version=...".
-var version = "0.1.0-dev"
+// version is what this binary calls itself, worked out once at start from
+// what the Go toolchain recorded in the binary: see buildVersion.
+var version = buildVersion(linkedVersion, debug.ReadBuildInfo)
+
+// linkedVersion is set by a release build, with
+// -ldflags "-X main.linkedVersion=1.2.3". It has to be its own variable: the
+// linker can only write to a string that is not computed, and version is.
+var linkedVersion = ""
 
 func main() {
 	if err := run(); err != nil {
@@ -462,8 +469,8 @@ func cmdShow(args []string) error {
 	if err != nil {
 		return err
 	}
-	var report model.Report
-	if err := unmarshalReport(blob, &report); err != nil {
+	report, err := model.Decode(blob)
+	if err != nil {
 		return err
 	}
 	return writeReport(&report, *format, *section, *outPath)

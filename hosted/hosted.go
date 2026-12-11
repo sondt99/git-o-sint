@@ -31,6 +31,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -40,6 +41,7 @@ import (
 	"github.com/sondt99/gosint/internal/ghclient"
 	"github.com/sondt99/gosint/internal/limiter"
 	"github.com/sondt99/gosint/internal/model"
+	"github.com/sondt99/gosint/internal/reqbody"
 	"github.com/sondt99/gosint/internal/scan"
 )
 
@@ -259,9 +261,19 @@ func Scan(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, Envelope{Mode: "hosted", Report: report})
 }
 
-// maxStepBody bounds the report a client posts back between steps. A hosted
-// report has no full commit walk in it, so it stays well under this.
-const maxStepBody = 4 << 20
+// The report a client posts back between steps is bounded twice.
+//
+// maxStepWire is what may arrive on the connection. The platform itself
+// refuses a request body over 4.5 MB, so there is nothing to gain by
+// accepting more. maxStepReport is the report once inflated, which is what
+// the function has to hold in memory. The page gzips the report, about four
+// times smaller on a real one, so the second limit is the first times that
+// with room to spare, and it is what stops a small body inflating into a
+// large one.
+const (
+	maxStepWire   = 4 << 20
+	maxStepReport = 32 << 20
+)
 
 // StepResult is the answer to one step.
 type StepResult struct {
@@ -316,7 +328,21 @@ func Step(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Report *model.Report `json:"report"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxStepBody)).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+	posted, err := reqbody.Open(w, r, maxStepWire, maxStepReport)
+	if err != nil {
+		fail(w, http.StatusBadRequest, "the report sent with this step could not be read: "+err.Error())
+		return
+	}
+	defer posted.Close()
+	if err := json.NewDecoder(posted).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+		if reqbody.TooLarge(err) {
+			// Said plainly, because the way out is not to retry: this
+			// account has outgrown what a hosted scan can carry between
+			// steps, and the command line has no such limit.
+			fail(w, http.StatusRequestEntityTooLarge,
+				"the report for this account has grown too large to carry between the steps of a hosted scan; run gosint from the command line for this account")
+			return
+		}
 		fail(w, http.StatusBadRequest, "the report sent with this step could not be read: "+err.Error())
 		return
 	}
@@ -406,6 +432,16 @@ func Clean(rep *model.Report) int {
 	rep.PRs = keep(rep.PRs, &dropped, func(v model.PullRequest) bool { return validRepo(v.Repo) })
 	rep.Releases = keep(rep.Releases, &dropped, func(v model.Release) bool { return validRepo(v.Repo) })
 	rep.Starred = keep(rep.Starred, &dropped, func(v model.Star) bool { return validRepo(v.Repo) && ValidTarget(v.Owner) })
+	if rep.Plan != nil {
+		// The plan is rewritten by every step from the server's own options.
+		// The one part carried over is the list of collectors, and only real
+		// collector names are carried.
+		known := scan.Names()
+		real := func(name string) bool { return slices.Contains(known, name) }
+		rep.Plan.Collectors = keep(rep.Plan.Collectors, &dropped, real)
+		rep.Plan.Skipped = keep(rep.Plan.Skipped, &dropped, real)
+		rep.Plan.Options = nil
+	}
 	return dropped
 }
 

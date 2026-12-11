@@ -192,17 +192,37 @@ type RunInfo struct {
 	Complete   bool      `json:"complete"`
 }
 
-// ListRuns returns recent runs, newest first. An empty target lists all.
+// ListRuns returns recent runs, newest first. An empty target lists all. A
+// limit of zero or less means the default of 20: for the whole history, ask
+// for AllRuns.
+//
+// The target is matched without regard to case. GitHub treats logins that
+// way, and a run is filed under whatever spelling was typed, so matching
+// exactly made `gosint runs Octocat` miss the scans of octocat.
 func (s *Store) ListRuns(target string, limit int) ([]RunInfo, error) {
 	if limit <= 0 {
 		limit = 20
 	}
+	return s.listRuns(target, limit)
+}
+
+// AllRuns returns every stored run, newest first. Picking the two most
+// recent scans of an account, or the one before a given scan, needs the
+// whole history and not a page of it.
+func (s *Store) AllRuns() ([]RunInfo, error) {
+	// SQLite reads a negative limit as no limit.
+	return s.listRuns("", -1)
+}
+
+func (s *Store) listRuns(target string, limit int) ([]RunInfo, error) {
 	var rows *sql.Rows
 	var err error
+	// The id breaks ties: start times are whole seconds, and two runs in
+	// the same second would otherwise come back in no particular order.
 	if target == "" {
-		rows, err = s.db.Query(`SELECT id, target, started_at, COALESCE(finished_at,0) FROM runs ORDER BY started_at DESC LIMIT ?`, limit)
+		rows, err = s.db.Query(`SELECT id, target, started_at, COALESCE(finished_at,0) FROM runs ORDER BY started_at DESC, id DESC LIMIT ?`, limit)
 	} else {
-		rows, err = s.db.Query(`SELECT id, target, started_at, COALESCE(finished_at,0) FROM runs WHERE target = ? ORDER BY started_at DESC LIMIT ?`, target, limit)
+		rows, err = s.db.Query(`SELECT id, target, started_at, COALESCE(finished_at,0) FROM runs WHERE target = ? COLLATE NOCASE ORDER BY started_at DESC, id DESC LIMIT ?`, target, limit)
 	}
 	if err != nil {
 		return nil, err

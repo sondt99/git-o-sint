@@ -2,6 +2,7 @@ package hosted
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -183,5 +184,60 @@ func TestStepsLive(t *testing.T) {
 		if n > 1 {
 			t.Errorf("the same gap is recorded %d times: %q", n, key)
 		}
+	}
+}
+
+// gzipped compresses a body the way the page does before posting it.
+func gzipped(t *testing.T, plain []byte) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	if _, err := zw.Write(plain); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return &buf
+}
+
+// TestStepReadsACompressedReport proves a gzipped report is inflated and
+// understood, without running a collector: the report names a different
+// account, and that refusal can only come from having read it.
+func TestStepReadsACompressedReport(t *testing.T) {
+	doc, err := json.Marshal(map[string]any{"report": model.Report{Target: "someone-else"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/step?target=octocat&collector=orgs", gzipped(t, doc))
+	req.Header.Set("Content-Encoding", "gzip")
+	rec := httptest.NewRecorder()
+	Step(rec, req)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "different account") {
+		t.Fatalf("the compressed report was not read: status %d, body %s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestStepRefusesAReportThatInflatesTooFar posts a body that is small on the
+// wire and enormous once inflated. It has to be refused on its inflated size,
+// and the answer has to say what to do instead, because retrying cannot help.
+func TestStepRefusesAReportThatInflatesTooFar(t *testing.T) {
+	var doc bytes.Buffer
+	doc.WriteString(`{"report":{"target":"octocat","tool":"`)
+	doc.Write(bytes.Repeat([]byte("a"), maxStepReport+1024))
+	doc.WriteString(`"}}`)
+	body := gzipped(t, doc.Bytes())
+	if body.Len() > maxStepWire/8 {
+		t.Fatalf("the fixture should be small on the wire, it is %d bytes", body.Len())
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/step?target=octocat&collector=orgs", body)
+	req.Header.Set("Content-Encoding", "gzip")
+	rec := httptest.NewRecorder()
+	Step(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status %d, want 413: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "command line") {
+		t.Errorf("the refusal does not say what to do instead: %s", rec.Body.String())
 	}
 }

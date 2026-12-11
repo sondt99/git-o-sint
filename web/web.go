@@ -6,6 +6,7 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"embed"
 	"encoding/json"
@@ -14,14 +15,17 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/sondt99/gosint/hosted"
+	"github.com/sondt99/gosint/internal/diff"
 	"github.com/sondt99/gosint/internal/export"
 	"github.com/sondt99/gosint/internal/ghclient"
+	"github.com/sondt99/gosint/internal/history"
 	"github.com/sondt99/gosint/internal/model"
 	"github.com/sondt99/gosint/internal/scan"
 	"github.com/sondt99/gosint/internal/store"
@@ -55,20 +59,17 @@ type server struct {
 	running bool
 }
 
-// Serve starts the HTTP server and blocks until ctx is cancelled.
-func Serve(ctx context.Context, cfg Config) error {
-	if cfg.Addr == "" {
-		cfg.Addr = "127.0.0.1:7788"
-	}
-	s := &server{cfg: cfg}
-
+// routes builds the handler: the page, the API behind it, and the check that
+// keeps both to this machine. It is apart from Serve so that it can be
+// exercised without opening a port.
+func (s *server) routes() (http.Handler, error) {
 	sub, err := fs.Sub(assets, "assets")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	mux := http.NewServeMux()
 	mux.Handle("/", http.FileServer(http.FS(sub)))
-	if cfg.Hosted {
+	if s.cfg.Hosted {
 		// Exactly the handlers the serverless entrypoints under api/ call.
 		mux.HandleFunc("/api/meta", hosted.Meta)
 		mux.HandleFunc("/api/scan", hosted.Scan)
@@ -82,20 +83,34 @@ func Serve(ctx context.Context, cfg Config) error {
 		mux.HandleFunc("/api/render", export.ServeRendered)
 		mux.HandleFunc("/api/runs", s.handleRuns)
 		mux.HandleFunc("/api/run", s.handleRun)
+		mux.HandleFunc("/api/diff", s.handleDiff)
 		mux.HandleFunc("/api/quota", s.handleQuota)
+	}
+	return localOnly(mux), nil
+}
+
+// Serve starts the HTTP server and blocks until ctx is cancelled.
+func Serve(ctx context.Context, cfg Config) error {
+	if cfg.Addr == "" {
+		cfg.Addr = "127.0.0.1:7788"
+	}
+	s := &server{cfg: cfg}
+	handler, err := s.routes()
+	if err != nil {
+		return err
 	}
 
 	ln, err := net.Listen("tcp", cfg.Addr)
 	if err != nil {
 		return fmt.Errorf("web: listen on %s: %w", cfg.Addr, err)
 	}
-	srv := &http.Server{Handler: localOnly(mux), ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second}
 
-	url := "http://" + ln.Addr().String()
+	address := "http://" + ln.Addr().String()
 	if cfg.Announce {
-		fmt.Printf("\n  gosint web UI\n  %s\n\n", url)
+		fmt.Printf("\n  gosint web UI\n  %s\n\n", address)
 	} else {
-		fmt.Printf("gosint listening on %s\n", url)
+		fmt.Printf("gosint listening on %s\n", address)
 	}
 
 	errCh := make(chan error, 1)
@@ -116,6 +131,20 @@ func Serve(ctx context.Context, cfg Config) error {
 
 // localOnly refuses non loopback callers. This tool aggregates personal data,
 // so the default must never be a service exposed to a network.
+// localOnly keeps the server to the person sitting at this machine.
+//
+// Three checks, because "the connection came from loopback" is not enough on
+// its own. The browser on this machine is also a loopback client, and it will
+// carry a request here for any page it has open:
+//
+//  1. The connection must come from a loopback address.
+//  2. The Host header must name a loopback address. A hostile page can point
+//     a domain of its own at 127.0.0.1 and then read this server's answers as
+//     if they were its own (DNS rebinding). Such a request arrives over
+//     loopback with the attacker's domain in Host, and is refused here.
+//  3. A request to the API must not come from another site. Without this a
+//     page could start scans on the visitor's GitHub allowance, or post to
+//     the renderer, without being able to read the answer.
 func localOnly(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host, _, err := net.SplitHostPort(r.RemoteAddr)
@@ -124,6 +153,14 @@ func localOnly(next http.Handler) http.Handler {
 				http.Error(w, "gosint only serves loopback clients", http.StatusForbidden)
 				return
 			}
+		}
+		if !loopbackName(r.Host) {
+			http.Error(w, "gosint only answers to a loopback address", http.StatusForbidden)
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/api/") && crossSite(r) {
+			http.Error(w, "gosint does not take requests from other sites", http.StatusForbidden)
+			return
 		}
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
@@ -134,6 +171,38 @@ func localOnly(next http.Handler) http.Handler {
 		w.Header().Set("Content-Security-Policy", contentSecurityPolicy)
 		next.ServeHTTP(w, r)
 	})
+}
+
+// loopbackName reports whether a Host header names this machine: localhost
+// or a loopback address, on any port. The port is not checked, so the page
+// still works through a forwarded port.
+func loopbackName(hostport string) bool {
+	host := hostport
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		host = h
+	}
+	host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// crossSite reports whether a browser says the request was made by a page
+// from somewhere else. A request with neither header is not from a browser
+// page at all (curl, a script), and is let through: the checks above already
+// tie it to this machine.
+func crossSite(r *http.Request) bool {
+	// "none" is a person typing the address or following a bookmark.
+	if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" && site != "none" {
+		return true
+	}
+	if origin := r.Header.Get("Origin"); origin != "" {
+		u, err := url.Parse(origin)
+		return err != nil || !strings.EqualFold(u.Host, r.Host)
+	}
+	return false
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -280,20 +349,76 @@ func (s *server) handleRun(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "id must be an integer"})
 		return
 	}
-	blob, err := s.cfg.Store.LoadRun(id)
+	rep, err := history.Load(s.cfg.Store, id)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
 		return
 	}
-	var rep model.Report
-	if err := json.Unmarshal(blob, &rep); err != nil {
+	s.mu.Lock()
+	s.last = rep
+	s.mu.Unlock()
+	writeJSON(w, http.StatusOK, rep)
+}
+
+// handleDiff serves GET /api/diff?to=<run>[&from=<run>]: what changed up to
+// one stored scan. With no "from" it is compared against the scan before it,
+// which is the question the page asks: what is new since last time.
+//
+// The answer is the same result `gosint diff` prints as JSON, from the same
+// code, so the page and the command line cannot tell two stories.
+func (s *server) handleDiff(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Store == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "the cache is off, so no earlier scan is stored"})
+		return
+	}
+	toID, err := strconv.ParseInt(r.URL.Query().Get("to"), 10, 64)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "to must be a run id"})
+		return
+	}
+	runs, err := s.cfg.Store.AllRuns()
+	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	s.mu.Lock()
-	s.last = &rep
-	s.mu.Unlock()
-	writeJSON(w, http.StatusOK, rep)
+
+	var older, newer store.RunInfo
+	if raw := r.URL.Query().Get("from"); raw != "" {
+		fromID, convErr := strconv.ParseInt(raw, 10, 64)
+		if convErr != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "from must be a run id"})
+			return
+		}
+		if older, newer, err = history.Named(runs, "", fromID, toID); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+	} else {
+		var ok bool
+		if newer, ok = history.Find(runs, toID); !ok || !newer.Complete {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "that scan is not stored"})
+			return
+		}
+		if older, ok = history.Previous(runs, newer); !ok {
+			// Not an error: an account scanned once has nothing before it.
+			writeJSON(w, http.StatusOK, map[string]any{"previous": nil})
+			return
+		}
+	}
+	res, err := history.Compare(s.cfg.Store, older, newer)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	// The written account goes with the data. Every sentence of it, down to
+	// which changes may be claimed and which may not, is worded in one place,
+	// and the page prints that wording instead of composing its own.
+	var text bytes.Buffer
+	if err := diff.Markdown(&text, res); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"previous": older, "diff": res, "markdown": text.String()})
 }
 
 func (s *server) handleExport(w http.ResponseWriter, r *http.Request) {
@@ -321,7 +446,14 @@ func (s *server) handleExport(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Disposition", `attachment; filename="`+name+`.ndjson"`)
 		_ = export.NDJSON(w, rep)
 	case "csv":
-		w.Header().Set("Content-Type", "text/csv")
+		// The section comes from the request and goes into a file name, and
+		// an unknown one used to answer 200 with an empty file, which reads
+		// as "that section held nothing".
+		if !export.KnownSection(export.CSVSection(section)) {
+			http.Error(w, "unknown table: "+section, http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 		w.Header().Set("Content-Disposition", `attachment; filename="`+name+`-`+section+`.csv"`)
 		_ = export.CSV(w, rep, export.CSVSection(section))
 	default:

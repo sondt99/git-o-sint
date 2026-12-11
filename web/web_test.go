@@ -1,0 +1,240 @@
+package web
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/sondt99/gosint/internal/model"
+	"github.com/sondt99/gosint/internal/store"
+)
+
+// fixture is the local server over a store in a temporary directory.
+type fixture struct {
+	t       *testing.T
+	st      *store.Store
+	handler http.Handler
+}
+
+func newFixture(t *testing.T) *fixture {
+	t.Helper()
+	st, err := store.Open(filepath.Join(t.TempDir(), "cache.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	handler, err := (&server{cfg: Config{Store: st}}).routes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &fixture{t: t, st: st, handler: handler}
+}
+
+// stored files a finished scan holding the named repositories.
+func (f *fixture) stored(target string, repos ...string) int64 {
+	f.t.Helper()
+	id, err := f.st.StartRun(target)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	rep := model.Report{Schema: model.SchemaVersion, Target: target, Profile: &model.Profile{Login: target, ID: 7}}
+	for _, name := range repos {
+		rep.Repos = append(rep.Repos, model.Repo{FullName: name, Relation: "owned"})
+	}
+	if err := f.st.FinishRun(id, rep); err != nil {
+		f.t.Fatal(err)
+	}
+	return id
+}
+
+// get sends a request the way the page on this machine would.
+func (f *fixture) get(path string, edit ...func(*http.Request)) *httptest.ResponseRecorder {
+	f.t.Helper()
+	req := httptest.NewRequest(http.MethodGet, path, nil)
+	req.Host = "127.0.0.1:7788"
+	req.RemoteAddr = "127.0.0.1:50000"
+	for _, e := range edit {
+		e(req)
+	}
+	rec := httptest.NewRecorder()
+	f.handler.ServeHTTP(rec, req)
+	return rec
+}
+
+func decode[T any](t *testing.T, rec *httptest.ResponseRecorder) T {
+	t.Helper()
+	var v T
+	if err := json.Unmarshal(rec.Body.Bytes(), &v); err != nil {
+		t.Fatalf("not JSON (%v): %s", err, rec.Body.String())
+	}
+	return v
+}
+
+func TestStoredScansCanBeListedAndOpened(t *testing.T) {
+	f := newFixture(t)
+	first := f.stored("octocat", "octocat/one")
+	f.stored("a-friend", "a-friend/tool")
+
+	runs := decode[[]store.RunInfo](t, f.get("/api/runs"))
+	if len(runs) != 2 {
+		t.Fatalf("want both stored scans listed, got %+v", runs)
+	}
+	// The spelling a person types is not always the one the scan was filed under.
+	if runs := decode[[]store.RunInfo](t, f.get("/api/runs?target=OctoCat")); len(runs) != 1 || runs[0].ID != first {
+		t.Errorf("a different spelling of the login did not find the scan: %+v", runs)
+	}
+
+	rec := f.get("/api/run?id=" + itoa(first))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+	}
+	rep := decode[model.Report](t, rec)
+	if rep.Target != "octocat" || len(rep.Repos) != 1 {
+		t.Errorf("the stored report did not come back whole: %+v", rep)
+	}
+	if rep.RunID != first {
+		t.Errorf("the report does not know which run it is: run_id %d, want %d", rep.RunID, first)
+	}
+	if rec := f.get("/api/run?id=999"); rec.Code != http.StatusNotFound {
+		t.Errorf("a run that does not exist answered %d", rec.Code)
+	}
+	if rec := f.get("/api/run?id=abc"); rec.Code != http.StatusBadRequest {
+		t.Errorf("a malformed id answered %d", rec.Code)
+	}
+}
+
+func TestDiffAgainstTheScanBefore(t *testing.T) {
+	f := newFixture(t)
+	older := f.stored("octocat", "octocat/one")
+	f.stored("a-friend", "a-friend/tool") // another account in between must be ignored
+	newer := f.stored("OctoCat", "octocat/one", "octocat/two")
+
+	type answer struct {
+		Previous *store.RunInfo `json:"previous"`
+		Diff     struct {
+			From struct {
+				ID int64 `json:"run_id"`
+			} `json:"from"`
+			To struct {
+				ID int64 `json:"run_id"`
+			} `json:"to"`
+			Repositories struct {
+				Added []struct {
+					FullName string `json:"full_name"`
+				} `json:"added"`
+			} `json:"repositories"`
+		} `json:"diff"`
+	}
+
+	got := decode[answer](t, f.get("/api/diff?to="+itoa(newer)))
+	if got.Previous == nil || got.Previous.ID != older {
+		t.Fatalf("the scan before was not found: %+v", got.Previous)
+	}
+	if got.Diff.From.ID != older || got.Diff.To.ID != newer {
+		t.Errorf("the comparison is not labelled with the two runs: %+v", got.Diff)
+	}
+	if len(got.Diff.Repositories.Added) != 1 || got.Diff.Repositories.Added[0].FullName != "octocat/two" {
+		t.Errorf("the new repository was not reported: %+v", got.Diff.Repositories)
+	}
+
+	// An account scanned once has nothing before it, and that is not an error.
+	rec := f.get("/api/diff?to=" + itoa(older))
+	if first := decode[answer](t, rec); rec.Code != http.StatusOK || first.Previous != nil {
+		t.Errorf("the first scan of an account should answer 200 with no previous scan: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Two named runs, and a pair that cannot be compared.
+	if rec := f.get("/api/diff?from=" + itoa(older) + "&to=" + itoa(newer)); rec.Code != http.StatusOK {
+		t.Errorf("two named runs answered %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := f.get("/api/diff?from=" + itoa(newer) + "&to=" + itoa(older)); rec.Code != http.StatusBadRequest {
+		t.Errorf("runs given the wrong way round answered %d", rec.Code)
+	}
+	if rec := f.get("/api/diff?to=999"); rec.Code != http.StatusNotFound {
+		t.Errorf("a run that does not exist answered %d", rec.Code)
+	}
+	if rec := f.get("/api/diff"); rec.Code != http.StatusBadRequest {
+		t.Errorf("no run id answered %d", rec.Code)
+	}
+}
+
+func TestExportRefusesAnUnknownTable(t *testing.T) {
+	f := newFixture(t)
+	id := f.stored("octocat", "octocat/one")
+	f.get("/api/run?id=" + itoa(id)) // makes it the report the server holds
+
+	if rec := f.get("/api/export?format=csv&section=repos"); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "octocat/one") {
+		t.Errorf("a known table answered %d: %s", rec.Code, rec.Body.String())
+	}
+	rec := f.get(`/api/export?format=csv&section=nope"x`)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("an unknown table answered %d with %q, which reads as an empty section", rec.Code, rec.Body.String())
+	}
+	if d := rec.Header().Get("Content-Disposition"); d != "" {
+		t.Errorf("the requested name reached a response header: %q", d)
+	}
+}
+
+// TestOnlyThisMachineIsServed covers the three ways a request can be from
+// somewhere it should not be. Each of the refused cases arrives over
+// loopback, which is why the address of the connection is not enough.
+func TestOnlyThisMachineIsServed(t *testing.T) {
+	f := newFixture(t)
+	f.stored("octocat", "octocat/one")
+
+	cases := []struct {
+		name string
+		path string
+		edit func(*http.Request)
+		want int
+	}{
+		{"the page on this machine", "/api/runs", func(r *http.Request) {}, http.StatusOK},
+		{"localhost by name, on a forwarded port", "/api/runs", func(r *http.Request) { r.Host = "localhost:9000" }, http.StatusOK},
+		{"the IPv6 loopback", "/api/runs", func(r *http.Request) { r.Host = "[::1]:7788" }, http.StatusOK},
+		{"a script with no browser headers", "/api/runs", func(r *http.Request) {}, http.StatusOK},
+		{"the page's own fetch", "/api/runs", func(r *http.Request) {
+			r.Header.Set("Sec-Fetch-Site", "same-origin")
+			r.Header.Set("Origin", "http://127.0.0.1:7788")
+		}, http.StatusOK},
+		{"an address typed into the browser", "/api/runs", func(r *http.Request) { r.Header.Set("Sec-Fetch-Site", "none") }, http.StatusOK},
+
+		{"a connection from another machine", "/api/runs", func(r *http.Request) { r.RemoteAddr = "192.0.2.10:40000" }, http.StatusForbidden},
+		// DNS rebinding: a domain the attacker controls, pointed at loopback.
+		{"a foreign name pointed at this machine", "/api/runs", func(r *http.Request) { r.Host = "evil.example:7788" }, http.StatusForbidden},
+		{"a foreign name for the page itself", "/", func(r *http.Request) { r.Host = "evil.example:7788" }, http.StatusForbidden},
+		{"a page on another site", "/api/runs", func(r *http.Request) { r.Header.Set("Sec-Fetch-Site", "cross-site") }, http.StatusForbidden},
+		{"another server on this machine", "/api/runs", func(r *http.Request) { r.Header.Set("Sec-Fetch-Site", "same-site") }, http.StatusForbidden},
+		{"an origin that is not this server", "/api/runs", func(r *http.Request) { r.Header.Set("Origin", "https://evil.example") }, http.StatusForbidden},
+		{"an origin that cannot be read", "/api/runs", func(r *http.Request) { r.Header.Set("Origin", "null") }, http.StatusForbidden},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if rec := f.get(c.path, c.edit); rec.Code != c.want {
+				t.Errorf("answered %d, want %d: %s", rec.Code, c.want, strings.TrimSpace(rec.Body.String()))
+			}
+		})
+	}
+
+	// A link to the page from another site still opens it: only the API is
+	// closed to other sites, and the page holds nothing until it asks.
+	if rec := f.get("/", func(r *http.Request) { r.Header.Set("Sec-Fetch-Site", "cross-site") }); rec.Code != http.StatusOK {
+		t.Errorf("following a link to the page answered %d", rec.Code)
+	}
+}
+
+func TestEveryAnswerCarriesTheSecurityHeaders(t *testing.T) {
+	f := newFixture(t)
+	// /api/meta is left out: it asks GitHub who the token belongs to.
+	for _, path := range []string{"/", "/api/runs", "/api/report", "/api/no-such-route"} {
+		h := f.get(path).Header()
+		if h.Get("Content-Security-Policy") == "" || h.Get("X-Content-Type-Options") != "nosniff" || h.Get("X-Frame-Options") != "DENY" {
+			t.Errorf("%s is missing a security header: %v", path, h)
+		}
+	}
+}
+
+func itoa(v int64) string { return strconv.FormatInt(v, 10) }

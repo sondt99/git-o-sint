@@ -1,11 +1,8 @@
 package main
 
 import (
-	"encoding/json"
 	"flag"
 	"strconv"
-
-	"github.com/sondt99/gosint/internal/model"
 )
 
 // parsePositional parses args allowing flags to appear after positional
@@ -28,5 +25,3 @@ func parsePositional(fs *flag.FlagSet, args []string) ([]string, error) {
 }
 
 func parseInt64(s string) (int64, error) { return strconv.ParseInt(s, 10, 64) }
-
-func unmarshalReport(blob []byte, r *model.Report) error { return json.Unmarshal(blob, r) }
