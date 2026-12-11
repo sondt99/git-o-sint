@@ -68,6 +68,50 @@ var ErrPaginationCapped = errors.New("ghclient: endpoint pagination limit reache
 // ErrNotFound is returned for a 404.
 var ErrNotFound = errors.New("ghclient: not found")
 
+// NotFound carries what GitHub said along with the 404. The same status
+// covers answers that mean different things: a repository that is gone or
+// private, and a comparison GitHub cannot make because the two commits share
+// no history at all. Only the message tells them apart, and a caller that
+// acts on the difference needs it. It wraps ErrNotFound, so errors.Is still
+// matches for every caller that only wants to know there was nothing there.
+type NotFound struct {
+	// Message is GitHub's own wording, cut to a line.
+	Message string
+	URL     string
+}
+
+func (e *NotFound) Error() string {
+	if e.Message == "" {
+		return fmt.Sprintf("%s: %s", ErrNotFound.Error(), e.URL)
+	}
+	return fmt.Sprintf("%s: %s: %s", ErrNotFound.Error(), e.URL, e.Message)
+}
+
+func (e *NotFound) Unwrap() error { return ErrNotFound }
+
+// NotFoundMessage returns what GitHub said with a 404, and whether the error
+// is a 404 at all.
+func NotFoundMessage(err error) (string, bool) {
+	var nf *NotFound
+	if errors.As(err, &nf) {
+		return nf.Message, true
+	}
+	return "", errors.Is(err, ErrNotFound)
+}
+
+// errorMessage pulls the "message" field out of an error body. GitHub sends
+// one on every REST error. Anything else, including HTML from a proxy, gives
+// nothing rather than a line of markup.
+func errorMessage(b []byte) string {
+	var body struct {
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(b, &body); err != nil {
+		return ""
+	}
+	return snippet([]byte(body.Message))
+}
+
 // ErrForbidden is a 403 that is a refusal and not a rate limit: a list too
 // large to serve, an organization behind SAML, a repository under a block.
 // Asking again gets the same answer, so it is returned at once and says
@@ -320,7 +364,7 @@ func (c *Client) do(ctx context.Context, method, rawURL string, body []byte, acc
 			return &rawResponse{Status: http.StatusOK, Body: cached.Body, Header: resp.Header, Cached: true}, nil
 
 		case resp.StatusCode == http.StatusNotFound:
-			return nil, fmt.Errorf("%w: %s", ErrNotFound, rawURL)
+			return nil, &NotFound{Message: errorMessage(data), URL: rawURL}
 
 		case resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests:
 			if !rateLimited(resp.StatusCode, resp.Header, data) {

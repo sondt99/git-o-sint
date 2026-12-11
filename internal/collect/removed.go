@@ -66,6 +66,17 @@ const (
 	// removedNamed is how many pushes that could not be compared are named
 	// in the gap. They are leads to follow by hand, not a list.
 	removedNamed = 5
+	// removedWipedSource is where a wiped branch's commits are read from.
+	removedWipedSource = "GET /repos/{repo}/commits?sha={before}, for a push GitHub cannot compare because the two sides share no commit"
+	// removedWipedPage is how many commits of a wiped branch are listed,
+	// one page. The branch may be years deep, and the newest hundred say
+	// what was there; the count is not known at all, so nothing is claimed
+	// about the rest beyond that it existed.
+	removedWipedPage = 100
+	// removedNoAncestor is GitHub's wording when the two sides of a
+	// comparison share no commit at all. Measured on live pushes: of 381
+	// compared, 26 answered 404 and every body read said this.
+	removedNoAncestor = "No common ancestor"
 )
 
 // removedEvent is one entry of the events feed. The payload is kept raw:
@@ -157,9 +168,14 @@ func (r Removed) Collect(ctx context.Context, t *Task) error {
 		// othersAddresses counts the addresses that were not recorded.
 		othersAddresses int
 		unserved        []removedPush
-		private         int
-		failed          int
-		firstFailure    error
+		// wiped counts pushes that replaced a branch with an unrelated
+		// history, and wipedFailed those whose commits could not be read.
+		wiped, wipedFailed int
+		// wipedCapped counts wiped branches that held more than one page.
+		wipedCapped  int
+		private      int
+		failed       int
+		firstFailure error
 		// stopped is how many pushes were left when the allowance ran out.
 		stopped int
 	)
@@ -185,8 +201,45 @@ pushes:
 		case state == removedRepoPrivate:
 			private++
 			continue
-		case state == removedRepoGone, errors.Is(err, ghclient.ErrNotFound):
+		case state == removedRepoGone:
 			unserved = append(unserved, p)
+			continue
+		case errors.Is(err, ghclient.ErrNotFound):
+			// A 404 here covers two different things, and only GitHub's
+			// own message tells them apart. "No common ancestor" is not a
+			// missing repository: it is a push that replaced the branch
+			// with a history sharing no commit with the old one, so the
+			// push removed everything the branch held. That is the most
+			// thorough rewrite there is, and leaving it as a failed
+			// comparison hid it.
+			if msg, _ := ghclient.NotFoundMessage(err); !strings.Contains(msg, removedNoAncestor) {
+				unserved = append(unserved, p)
+				continue
+			}
+			wiped++
+			n, full, perr := r.readWiped(ctx, t, p, &out, &broken, &othersAddresses)
+			if perr != nil {
+				if ctx.Err() != nil {
+					break pushes
+				}
+				if errors.Is(perr, limiter.ErrExhausted) {
+					stopped = len(todo) - i
+					break pushes
+				}
+				wipedFailed++
+				if firstFailure == nil {
+					firstFailure = perr
+				}
+				continue
+			}
+			checked++
+			if n > 0 {
+				removing++
+				total += n
+			}
+			if full {
+				wipedCapped++
+			}
 			continue
 		case errors.Is(err, limiter.ErrExhausted):
 			// Every later request would be refused the same way.
@@ -235,8 +288,17 @@ pushes:
 	}
 
 	if len(unserved) > 0 {
-		t.Warn(r.Name(), "%d push(es) could not be compared: GitHub answered 404. Wherever the reason was read on live pushes, it was a push that replaced the branch with a history sharing no commit with the old one, which removes everything the branch held, and none of that is listed here. A repository that is gone or private now, or a commit GitHub no longer keeps, answers the same way, and the answer does not say which. To check by hand: %s",
+		t.Warn(r.Name(), "%d push(es) could not be compared: GitHub answered 404 without saying the two sides share no commit, so the repository is gone or private now, or GitHub no longer keeps one of the commits. The answer does not say which, and commits they removed are missing from this report. To check by hand: %s",
 			len(unserved), removedNames(unserved))
+	}
+	if wiped > 0 {
+		t.Note(r.Name(), "%d push(es) replaced a branch with a history sharing no commit with the old one, which removes every commit the branch held. GitHub cannot compare the two sides, so what they removed was read from the old tip instead, newest first", wiped)
+	}
+	if wipedCapped > 0 {
+		t.Warn(r.Name(), "%d branch(es) that a push replaced outright held more than the newest %d commits listed here. GitHub does not say how many, so the rest are missing and uncounted", wipedCapped, removedWipedPage)
+	}
+	if wipedFailed > 0 {
+		t.Warn(r.Name(), "%d push(es) replaced a branch outright, but the commits it held could not be read, so none of them are in this report", wipedFailed)
 	}
 	if private > 0 {
 		t.Withheld(r.Name(), "%d push(es) to repositories that are private now were not compared: only the scanning token can see them", private)
@@ -491,6 +553,42 @@ func removedRecord(p removedPush, c commitJSON, target string) (rec model.Remove
 		withheld = true
 	}
 	return rec, true, withheld
+}
+
+// readWiped lists what a push removed when GitHub refuses to compare the two
+// sides because they share no commit. Everything the branch held is gone, so
+// the removed commits are simply the ones reachable from where the branch
+// stood before the push. One page of them: a branch can be years deep, and
+// the newest hundred say what was there.
+//
+// It appends to out and returns how many commits were listed, and whether
+// the page came back full, which is the only sign that the branch held more.
+func (r Removed) readWiped(ctx context.Context, t *Task, p removedPush, out *[]model.RemovedCommit, broken, othersAddresses *int) (listed int, full bool, err error) {
+	var page []commitJSON
+	path := fmt.Sprintf("/repos/%s/commits?sha=%s&per_page=%d", p.repo, p.before, removedWipedPage)
+	if err := t.Client.GetJSON(ctx, path, &page); err != nil {
+		return 0, false, err
+	}
+	for _, c := range page {
+		rec, ok, withheld := removedRecord(p, c, t.Target)
+		if !ok {
+			*broken++
+			continue
+		}
+		if withheld {
+			*othersAddresses++
+		}
+		// Not the comparison's provenance: this commit was reachable from
+		// the old tip, which is a different measurement and a different
+		// caveat.
+		rec.Prov = Prov(removedWipedSource, model.Verified,
+			"the push replaced this branch with a history sharing no commit with the old one, so every commit the branch held was removed. This is one of them, read from the old tip of the branch. It may have been rewritten and pushed again under another id")
+		*out = append(*out, rec)
+		listed++
+	}
+	// GitHub never says how deep the branch was. A full page is the only
+	// sign that there was more, and the caller turns it into a gap.
+	return listed, len(page) >= removedWipedPage, nil
 }
 
 // removedMessage caps a message at removedMessageMax characters, the

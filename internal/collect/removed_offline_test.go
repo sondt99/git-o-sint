@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -333,7 +334,7 @@ func TestRemovedNotServedIsCountedOnce(t *testing.T) {
 		before, head := commitID(day*10), commitID(day*10+1)
 		events = append(events, pushEvent("acme-corp/platform", "main", before, head, fmt.Sprintf("2026-11-%02dT10:00:00Z", day)))
 		gh.rest(comparePath("acme-corp/platform", before, head)).reply(http.StatusNotFound,
-			`{"message":"No common ancestor between `+head+` and `+before+`.","status":"404"}`)
+			`{"message":"Not Found","status":"404"}`)
 	}
 	events = append(events, pushEvent("target/app", "main", commitID(1), commitID(2), "2026-11-08T10:00:00Z"))
 	gh.rest(comparePath("target/app", commitID(1), commitID(2))).reply(http.StatusOK, compareBody(t, 1,
@@ -359,7 +360,7 @@ func TestRemovedNotServedIsCountedOnce(t *testing.T) {
 		"7 push(es) could not be compared", "GitHub answered 404",
 		"acme-corp/platform main on 2026-11-07", "acme-corp/platform main on 2026-11-03", "and 2 more",
 		// What the answer can mean is said in full: it does not say which.
-		"sharing no commit with the old one", "gone or private now", "no longer keeps",
+		"gone or private now", "no longer keeps",
 	} {
 		if !strings.Contains(gap, want) {
 			t.Errorf("the gap does not say %q: %s", want, gap)
@@ -946,5 +947,160 @@ func TestRemovedCancelledBeforeTheFeedPublishesNothing(t *testing.T) {
 	report := task.Report()
 	if len(gh.requests()) != 0 || len(report.Stats) != 0 || len(warningsOf(report, "removed")) != 0 {
 		t.Errorf("requests = %d, stats = %v, warnings = %v, want nothing", len(gh.requests()), report.Stats, report.Warnings)
+	}
+}
+
+// TestRemovedBranchReplacedOutright: the heaviest rewrite there is. A push
+// whose two sides share no commit removed everything the branch held, and
+// GitHub answers the comparison with a 404 that reads exactly like a missing
+// repository. Only its message tells them apart, and what was removed is then
+// read from the old tip of the branch instead.
+func TestRemovedBranchReplacedOutright(t *testing.T) {
+	gh := newFakeGitHub(t)
+	before, head := commitID(10), commitID(11)
+	gh.rest(eventsPath).reply(http.StatusOK, toJSON(t, []any{
+		pushEvent("target/app", "main", before, head, "2026-11-07T10:00:00Z"),
+	}))
+	gh.rest(comparePath("target/app", before, head)).reply(http.StatusNotFound,
+		`{"message":"No common ancestor between `+head+` and `+before+`.","status":"404"}`)
+	gh.rest("/repos/target/app/commits").whereContains("sha", before).reply(http.StatusOK, toJSON(t, []any{
+		goneCommit(commitID(90), "target", "T. Arget", "user@example.com", "the second thing\n\nwith a body"),
+		goneCommit(commitID(91), "a-friend", "A Friend", "friend@example.com", "the first thing"),
+	}))
+
+	task := anonymousRemoved(t, gh, 30)
+	if err := runCollector(task, Removed{}); err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	report := task.Report()
+	if got := removedIDs(report); !reflect.DeepEqual(got, []string{commitID(90), commitID(91)}) {
+		t.Fatalf("removed = %v, want the two commits the branch held", got)
+	}
+	rec := report.Removed[0]
+	if rec.Repo != "target/app" || rec.Ref != "main" || rec.ReplacedBy != head {
+		t.Errorf("the record does not say where it was removed from: %+v", rec)
+	}
+	// The address rule is the comparison's rule: the target's own only.
+	if rec.AuthorEmail != "user@example.com" || report.Removed[1].AuthorEmail != "" {
+		t.Errorf("addresses = %q and %q, want only the target's own", rec.AuthorEmail, report.Removed[1].AuthorEmail)
+	}
+	// Its provenance must not name the comparison endpoint, which refused
+	// to answer at all.
+	if strings.Contains(rec.Prov.Source, "/compare/") {
+		t.Errorf("provenance claims a comparison that was never served: %q", rec.Prov.Source)
+	}
+	if !strings.Contains(rec.Prov.Source, "/commits?sha=") {
+		t.Errorf("provenance does not say where the commit was read: %q", rec.Prov.Source)
+	}
+	if !strings.Contains(rec.Prov.Note, "sharing no commit") {
+		t.Errorf("provenance does not say what happened: %q", rec.Prov.Note)
+	}
+	// It is a note and not a gap: nothing is missing, it was read another
+	// way.
+	if !hasNote(report, "removed", "replaced a branch with a history sharing no commit") {
+		t.Errorf("the report does not say how these were read: %v", report.Warnings)
+	}
+	for _, gap := range gapsOf(report, "removed") {
+		if strings.Contains(gap, "could not be compared") {
+			t.Errorf("a wiped branch is still counted as a comparison that failed: %s", gap)
+		}
+	}
+	if s, _ := statOf(report, "Removed commits"); s.Value != 2 {
+		t.Errorf("removed commits = %d, want 2", s.Value)
+	}
+	if s, _ := statOf(report, "Pushes that removed commits"); s.Value != 1 {
+		t.Errorf("pushes that removed commits = %d, want 1", s.Value)
+	}
+}
+
+// TestRemovedWipedBranchDeeperThanOnePage: GitHub never says how deep a
+// branch was, so a full page is the only sign that there was more, and the
+// report must not let the hundred it listed pass for all of it.
+func TestRemovedWipedBranchDeeperThanOnePage(t *testing.T) {
+	gh := newFakeGitHub(t)
+	before, head := commitID(10), commitID(11)
+	gh.rest(eventsPath).reply(http.StatusOK, toJSON(t, []any{
+		pushEvent("target/app", "main", before, head, "2026-11-07T10:00:00Z"),
+	}))
+	gh.rest(comparePath("target/app", before, head)).reply(http.StatusNotFound,
+		`{"message":"No common ancestor between a and b."}`)
+	full := make([]any, 0, 100)
+	for i := 0; i < 100; i++ {
+		full = append(full, goneCommit(commitID(1000+i), "target", "T. Arget", "user@example.com", "one of many"))
+	}
+	gh.rest("/repos/target/app/commits").whereContains("sha", before).reply(http.StatusOK, toJSON(t, full))
+
+	task := anonymousRemoved(t, gh, 30)
+	if err := runCollector(task, Removed{}); err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	report := task.Report()
+	if len(report.Removed) != 100 {
+		t.Fatalf("%d commits listed, want the full page", len(report.Removed))
+	}
+	if !hasGap(report, "removed", "held more than the newest 100 commits listed here") {
+		t.Errorf("the report lets one page pass for the whole branch: %v", gapsOf(report, "removed"))
+	}
+	// One request each: the comparison, then the listing. A branch whose
+	// depth is unknown must not be paged through.
+	if n := len(gh.requestsTo("/repos/target/app/commits")); n != 1 {
+		t.Errorf("%d listings, want 1", n)
+	}
+}
+
+// TestRemovedWipedBranchThatCannotBeRead: the comparison said what happened,
+// the listing then failed. That is a gap of its own, and it must not be
+// silently folded into the pushes GitHub would not compare.
+func TestRemovedWipedBranchThatCannotBeRead(t *testing.T) {
+	gh := newFakeGitHub(t)
+	before, head := commitID(10), commitID(11)
+	gh.rest(eventsPath).reply(http.StatusOK, toJSON(t, []any{
+		pushEvent("target/app", "main", before, head, "2026-11-07T10:00:00Z"),
+	}))
+	gh.rest(comparePath("target/app", before, head)).reply(http.StatusNotFound,
+		`{"message":"No common ancestor between a and b."}`)
+	gh.rest("/repos/target/app/commits").whereContains("sha", before).reply(http.StatusInternalServerError, `{"message":"boom"}`)
+
+	task := anonymousRemoved(t, gh, 30)
+	if err := runCollector(task, Removed{}); err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	report := task.Report()
+	if len(report.Removed) != 0 {
+		t.Errorf("commits were recorded from a listing that failed: %v", removedIDs(report))
+	}
+	if !hasGap(report, "removed", "replaced a branch outright, but the commits it held could not be read") {
+		t.Errorf("the failure is not recorded: %v", gapsOf(report, "removed"))
+	}
+	if s, _ := statOf(report, "Pushes checked"); s.Value != 0 {
+		t.Errorf("pushes checked = %d, want 0: nothing was read", s.Value)
+	}
+}
+
+// TestRemoved404WithoutAMessageIsNotTakenForAWipe: a 404 whose body says
+// nothing usable must stay a push that could not be compared. Reading it as a
+// wipe would invent a rewrite that was never measured, and spend a request
+// per push proving it.
+func TestRemoved404WithoutAMessageIsNotTakenForAWipe(t *testing.T) {
+	for _, body := range []string{``, `<html>404</html>`, `{"message":"Not Found"}`, `{}`, `{"message":"Repository access blocked"}`} {
+		gh := newFakeGitHub(t)
+		before, head := commitID(10), commitID(11)
+		gh.rest(eventsPath).reply(http.StatusOK, toJSON(t, []any{
+			pushEvent("target/app", "main", before, head, "2026-11-07T10:00:00Z"),
+		}))
+		gh.rest(comparePath("target/app", before, head)).reply(http.StatusNotFound, body)
+
+		task := anonymousRemoved(t, gh, 30)
+		if err := runCollector(task, Removed{}); err != nil {
+			t.Fatalf("Collect: %v", err)
+		}
+		report := task.Report()
+		if !hasGap(report, "removed", "could not be compared") {
+			t.Errorf("body %q: the push is not counted as one that could not be compared: %v", body, gapsOf(report, "removed"))
+		}
+		// No listing was asked for: that is the point of the distinction.
+		if n := len(gh.requestsTo("/repos/target/app/commits")); n != 0 {
+			t.Errorf("body %q: %d listings were asked for a 404 that said nothing", body, n)
+		}
 	}
 }

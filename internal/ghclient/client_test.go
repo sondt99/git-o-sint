@@ -2133,3 +2133,87 @@ func TestOnlyGitHubAddressesAreRequested(t *testing.T) {
 		}
 	}
 }
+
+// TestNotFoundKeepsWhatGitHubSaid: a 404 covers answers that mean different
+// things, and only GitHub's message tells them apart. A caller that acts on
+// the difference needs it, and every caller that only wants to know there was
+// nothing there must keep working.
+func TestNotFoundKeepsWhatGitHubSaid(t *testing.T) {
+	const path = "/repos/acme-corp/app/compare/aaa...bbb"
+	h := newHarness(t, New(WithToken(testToken)))
+	h.gh.on(http.MethodGet, api(path), respond(http.StatusNotFound,
+		`{"message":"No common ancestor between aaa and bbb.","documentation_url":"https://docs.github.com"}`))
+
+	err := h.c.GetJSON(context.Background(), path, &struct{}{})
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("a 404 no longer matches ErrNotFound: %v", err)
+	}
+	msg, ok := NotFoundMessage(err)
+	if !ok || msg != "No common ancestor between aaa and bbb." {
+		t.Errorf("NotFoundMessage = %q, %v", msg, ok)
+	}
+	// The address stays in the error, so a log line still says what was
+	// asked for.
+	if !strings.Contains(err.Error(), "compare/aaa...bbb") {
+		t.Errorf("the error does not say what was asked: %v", err)
+	}
+}
+
+// TestNotFoundWithoutAUsableMessage: anything that is not GitHub's own JSON
+// yields no message, rather than a line of somebody else's markup.
+func TestNotFoundWithoutAUsableMessage(t *testing.T) {
+	for _, body := range []string{
+		`<html><body>404 not found</body></html>`,
+		``,
+		`null`,
+		`[1,2]`,
+		`{"message":null}`,
+		`{"message":123}`,
+		`{"documentation_url":"https://docs.github.com"}`,
+	} {
+		h := newHarness(t, New(WithToken(testToken)))
+		h.gh.on(http.MethodGet, api("/users/octocat"), respond(http.StatusNotFound, body))
+		err := h.c.GetJSON(context.Background(), "/users/octocat", &struct{}{})
+		if !errors.Is(err, ErrNotFound) {
+			t.Errorf("body %q is no longer a 404: %v", body, err)
+		}
+		if msg, ok := NotFoundMessage(err); !ok || msg != "" {
+			t.Errorf("body %q gave the message %q", body, msg)
+		}
+	}
+
+	// A long message is cut, so an error stays one line.
+	h := newHarness(t, New(WithToken(testToken)))
+	h.gh.on(http.MethodGet, api("/users/octocat"), respond(http.StatusNotFound,
+		`{"message":"`+strings.Repeat("x", 500)+`"}`))
+	err := h.c.GetJSON(context.Background(), "/users/octocat", &struct{}{})
+	if msg, _ := NotFoundMessage(err); len(msg) > 210 {
+		t.Errorf("a 500 character message was kept whole (%d characters)", len(msg))
+	}
+}
+
+// TestNotFoundMessageRefusesEverythingElse: nothing but a 404 may be read as
+// one, whatever its body happens to say.
+func TestNotFoundMessageRefusesEverythingElse(t *testing.T) {
+	h := newHarness(t, New(WithToken(testToken)))
+	h.gh.on(http.MethodGet, api("/users/octocat"), respond(http.StatusForbidden,
+		`{"message":"No common ancestor between aaa and bbb."}`))
+	err := h.c.GetJSON(context.Background(), "/users/octocat", &struct{}{})
+	if _, ok := NotFoundMessage(err); ok {
+		t.Errorf("a 403 is read as a 404: %v", err)
+	}
+	if msg, ok := NotFoundMessage(errors.New("something else")); ok || msg != "" {
+		t.Errorf("an unrelated error = %q, %v", msg, ok)
+	}
+	if msg, ok := NotFoundMessage(nil); ok || msg != "" {
+		t.Errorf("no error at all = %q, %v", msg, ok)
+	}
+	// An error wrapping a 404 still answers, which is how a collector sees
+	// one after a helper has added context.
+	h2 := newHarness(t, New(WithToken(testToken)))
+	h2.gh.on(http.MethodGet, api("/users/octocat"), respond(http.StatusNotFound, `{"message":"Not Found"}`))
+	inner := h2.c.GetJSON(context.Background(), "/users/octocat", &struct{}{})
+	if msg, ok := NotFoundMessage(fmt.Errorf("reading the profile: %w", inner)); !ok || msg != "Not Found" {
+		t.Errorf("a wrapped 404 = %q, %v", msg, ok)
+	}
+}
