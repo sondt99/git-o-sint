@@ -39,3 +39,9 @@ public/
 # Scratch working copies of this repository, made while several changes are
 # written side by side. Each is a checkout of the repository itself.
 .claude/worktrees/
+
+# Every form of a local environment file. The database credential lives in
+# one of these and in the deployment's own environment, and nowhere else:
+# the pattern is wide on purpose, because a file named .env.production.local
+# holds the same secret as .env does.
+.env*
