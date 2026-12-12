@@ -30,6 +30,11 @@ type prHit struct {
 	Labels   []string
 	// Issue drops the pull_request object, as for a plain issue.
 	Issue bool
+	// Association is author_association, the author's standing in the
+	// repository, and Author the login of whoever opened it. A row carries
+	// each only when it is set here.
+	Association string
+	Author      string
 }
 
 func (h prHit) fixture() map[string]any {
@@ -65,6 +70,12 @@ func (h prHit) fixture() map[string]any {
 	}
 	if !h.Issue {
 		item["pull_request"] = map[string]any{"merged_at": nullable(h.MergedAt)}
+	}
+	if h.Association != "" {
+		item["author_association"] = h.Association
+	}
+	if h.Author != "" {
+		item["user"] = map[string]any{"login": h.Author}
 	}
 	return item
 }
@@ -299,6 +310,131 @@ func TestPRsAnonymousScanReadsTheSample(t *testing.T) {
 	}
 	if len(task.Report().PRs) != 1 {
 		t.Errorf("pull requests = %v", prKeys(task.Report()))
+	}
+}
+
+// prStandings lists the standing each pull request in the report carries.
+func prStandings(report model.Report) map[string]string {
+	out := make(map[string]string, len(report.PRs))
+	for _, p := range report.PRs {
+		out[p.Repo+"#"+strconv.Itoa(p.Number)] = p.Association
+	}
+	return out
+}
+
+// TestPRKeepsTheStandingOfItsAuthor: the search stamps every row with its
+// author's standing in the repository, and the collector used to drop it. It
+// is kept when it is the account's, and only then.
+func TestPRKeepsTheStandingOfItsAuthor(t *testing.T) {
+	gh := newFakeGitHub(t)
+	gh.rest(prSearchPath).whereContains("q", "is:merged").reply(http.StatusOK, prSearchBody(t, 0))
+	gh.rest(prSearchPath).reply(http.StatusOK, prSearchBody(t, 9,
+		prHit{Repo: "acme-corp/platform", Number: 1, Association: "COLLABORATOR", Author: "target"},
+		// A login is the same account in any case.
+		prHit{Repo: "octo-labs/engine", Number: 2, Association: "CONTRIBUTOR", Author: "Target"},
+		prHit{Repo: "target/app", Number: 3, Association: "OWNER", Author: "target"},
+		prHit{Repo: "open-org/site", Number: 4, Association: "MEMBER", Author: "target"},
+		// A row that names no author cannot be checked, and is left to the
+		// query that asked for the account's own.
+		prHit{Repo: "octo-labs/engine", Number: 5, Association: "FIRST_TIME_CONTRIBUTOR"},
+		// Rows that name somebody else carry somebody else's standing.
+		prHit{Repo: "acme-corp/platform", Number: 6, Association: "MEMBER", Author: "target-bot"},
+		prHit{Repo: "acme-corp/platform", Number: 7, Association: "COLLABORATOR", Author: "a-friend"},
+		// Not a standing at all.
+		prHit{Repo: "acme-corp/platform", Number: 8, Association: "not one of GitHub's words", Author: "target"},
+		prHit{Repo: "acme-corp/platform", Number: 9, Author: "target"},
+	))
+
+	// With no token, which is how the field was measured to be served too.
+	task := NewTask(anonymousClient(t, gh), "target", DefaultOptions().Anonymous())
+	task.AddOrgs(model.Org{Login: "open-org", Membership: "public"})
+	if err := runCollector(task, PullRequests{}); err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	report := task.Report()
+
+	want := map[string]string{
+		"acme-corp/platform#1": "COLLABORATOR",
+		"octo-labs/engine#2":   "CONTRIBUTOR",
+		"target/app#3":         "OWNER",
+		"open-org/site#4":      "MEMBER",
+		"octo-labs/engine#5":   "FIRST_TIME_CONTRIBUTOR",
+		"acme-corp/platform#6": "",
+		"acme-corp/platform#7": "",
+		"acme-corp/platform#8": "",
+		"acme-corp/platform#9": "",
+	}
+	if got := prStandings(report); !reflect.DeepEqual(got, want) {
+		t.Errorf("standings = %v, want %v", got, want)
+	}
+	// Nothing was replaced, so nothing is said: the row by target-bot was
+	// not the account's standing to begin with.
+	if len(report.Warnings) != 0 {
+		t.Errorf("warnings = %v, want none", report.Warnings)
+	}
+}
+
+// TestPRMembershipOnlyTheTokenSeesIsNotRecorded: GitHub shows MEMBER to a
+// token inside the organization and COLLABORATOR to everybody else. Kept as
+// it arrived, the pull requests of a scan run from inside would publish a
+// membership the account does not show. Both scans below have to leave the
+// same rows.
+func TestPRMembershipOnlyTheTokenSeesIsNotRecorded(t *testing.T) {
+	scan := func(word string) model.Report {
+		gh := newFakeGitHub(t)
+		gh.rest(prSearchPath).whereContains("q", "is:merged").reply(http.StatusOK, prSearchBody(t, 0))
+		gh.rest(prSearchPath).reply(http.StatusOK, prSearchBody(t, 5,
+			prHit{Repo: "acme-corp/platform", Number: 1, Association: word, Author: "target"},
+			prHit{Repo: "acme-corp/platform", Number: 2, Association: word, Author: "target"},
+			prHit{Repo: "acme-corp/internal-tools", Number: 3, Association: word, Author: "target"},
+			prHit{Repo: "open-org/site", Number: 4, Association: "MEMBER", Author: "target"},
+			prHit{Repo: "target/app", Number: 5, Association: "OWNER", Author: "target"},
+		))
+		task := NewTask(tokenClient(t, gh), "target", sampleOptions())
+		task.AddOrgs(
+			model.Org{Login: "open-org", Membership: "public"},
+			// Inferred from where the account commits: not a membership it
+			// shows, and not a reason to keep the word.
+			model.Org{Login: "acme-corp", Membership: "inferred"},
+		)
+		if err := runCollector(task, PullRequests{}); err != nil {
+			t.Fatalf("Collect: %v", err)
+		}
+		return task.Report()
+	}
+	inside, outside := scan("MEMBER"), scan("COLLABORATOR")
+
+	want := map[string]string{
+		"acme-corp/platform#1":       "COLLABORATOR",
+		"acme-corp/platform#2":       "COLLABORATOR",
+		"acme-corp/internal-tools#3": "COLLABORATOR",
+		"open-org/site#4":            "MEMBER",
+		"target/app#5":               "OWNER",
+	}
+	if got := prStandings(inside); !reflect.DeepEqual(got, want) {
+		t.Errorf("standings = %v, want %v", got, want)
+	}
+	strip := func(prs []model.PullRequest) []model.PullRequest {
+		out := append([]model.PullRequest(nil), prs...)
+		for i := range out {
+			out[i].Prov.FetchedAt = time.Time{}
+		}
+		return out
+	}
+	if !reflect.DeepEqual(strip(inside.PRs), strip(outside.PRs)) {
+		t.Errorf("the rows differ with what the token was shown:\n inside: %+v\noutside: %+v", strip(inside.PRs), strip(outside.PRs))
+	}
+	if !hasWithheld(inside, "prs", "in 2 repository/repositories the pull requests carried a standing held through the organization that owns the repository") ||
+		!hasWithheld(inside, "prs", "recorded as COLLABORATOR, which is what an outside observer is shown when the membership is not") {
+		t.Errorf("the replaced standing is not on record: %v", inside.Warnings)
+	}
+	for _, w := range inside.Warnings {
+		if strings.Contains(w.Message, "acme-corp") {
+			t.Errorf("the notice names the organization: %q", w.Message)
+		}
+	}
+	if len(outside.Warnings) != 0 {
+		t.Errorf("a scan from outside the organization replaced nothing, yet says: %v", outside.Warnings)
 	}
 }
 
@@ -714,5 +850,44 @@ func TestPRHistoryLaterWindowFailure(t *testing.T) {
 	}
 	if !hasGap(report, "prs", "page 2 failed") || !hasGap(report, "prs", "incomplete") {
 		t.Errorf("a slice that broke off must be recorded as incomplete, got %v", warningsOf(report, "prs"))
+	}
+}
+
+// TestPRHistoryRecordsTheStandingAsThePublicSeesIt: the complete walk keeps
+// the standing by the same rule as the sample, and what it replaced is said
+// once, counted by repository and not by pull request.
+func TestPRHistoryRecordsTheStandingAsThePublicSeesIt(t *testing.T) {
+	gh := newFakeGitHub(t)
+	gh.rest(prSearchPath).where("per_page", "1").reply(http.StatusOK, prSearchBody(t, 4))
+	gh.rest(prSearchPath).where("per_page", "100").reply(http.StatusOK, prSearchBody(t, 4,
+		prHit{Repo: "acme-corp/platform", Number: 41, Association: "MEMBER", Author: "target"},
+		prHit{Repo: "acme-corp/platform", Number: 42, Association: "MEMBER", Author: "target"},
+		prHit{Repo: "open-org/site", Number: 3, Association: "MEMBER", Author: "target"},
+		prHit{Repo: "octo-labs/engine", Number: 7, Association: "CONTRIBUTOR", Author: "target"},
+	))
+
+	task := NewTask(tokenClient(t, gh), "target", DefaultOptions())
+	accountAge(task, 30)
+	task.AddOrgs(model.Org{Login: "open-org", Membership: "public"})
+	if err := runCollector(task, PullRequests{}); err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	report := task.Report()
+	// The walk that was meant to run: one count, one page.
+	if n := len(gh.requestsTo(prSearchPath)); n != 2 {
+		t.Fatalf("%d searches were spent, want 2", n)
+	}
+
+	want := map[string]string{
+		"acme-corp/platform#41": "COLLABORATOR",
+		"acme-corp/platform#42": "COLLABORATOR",
+		"open-org/site#3":       "MEMBER",
+		"octo-labs/engine#7":    "CONTRIBUTOR",
+	}
+	if got := prStandings(report); !reflect.DeepEqual(got, want) {
+		t.Errorf("standings = %v, want %v", got, want)
+	}
+	if !hasWithheld(report, "prs", "in 1 repository/repositories the pull requests carried a standing held through the organization") {
+		t.Errorf("the replaced standing is not on record once, for the one repository: %v", warningsOf(report, "prs"))
 	}
 }

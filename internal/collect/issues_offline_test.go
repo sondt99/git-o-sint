@@ -628,3 +628,167 @@ func TestIssuesCancelledMidWayKeepsWhatWasRead(t *testing.T) {
 		t.Errorf("%d requests were made, want 1: nothing is sent once the scan is stopped", n)
 	}
 }
+
+// issueHitAs is an issue row that carries author_association: the standing,
+// in the repository, of whoever opened the issue.
+func issueHitAs(repo string, number int, author, standing string) map[string]any {
+	hit := issueHit(repo, number, author)
+	hit["author_association"] = standing
+	return hit
+}
+
+// assertIssueStandings checks the standing each listed issue carries, by
+// "role repo#number".
+func assertIssueStandings(t *testing.T, report model.Report, want map[string]string) {
+	t.Helper()
+	got := issuesByRole(report)
+	if len(got) != len(want) {
+		t.Errorf("issues = %v, want exactly %v", got, want)
+	}
+	for key, standing := range want {
+		is, ok := got[key]
+		if !ok {
+			t.Errorf("%s is missing from the report", key)
+			continue
+		}
+		if is.Association != standing {
+			t.Errorf("%s carries the standing %q, want %q", key, is.Association, standing)
+		}
+	}
+}
+
+// TestIssuesKeepTheStandingOfWhoeverOpenedThem: the search stamps every row
+// with the standing of whoever opened the issue, and the collector used to
+// drop it. Read with no token, it is what the public is shown and is kept as
+// it came: the account's own on an issue it opened, somebody else's on one
+// it commented in.
+func TestIssuesKeepTheStandingOfWhoeverOpenedThem(t *testing.T) {
+	gh := newFakeGitHub(t)
+	opened, commented := issueRoutes(gh)
+	opened.reply(http.StatusOK, issueSearchBody(t, 5,
+		issueHitAs("acme-corp/platform", 1, "target", "COLLABORATOR"),
+		issueHitAs("open-org/site", 2, "target", "MEMBER"),
+		issueHitAs("octo-labs/engine", 3, "target", "NONE"),
+		issueHitAs("target/app", 4, "target", "OWNER"),
+		// A row with no standing, and one whose standing is no word of
+		// GitHub's: an issue all the same, with nothing recorded for it.
+		issueHit("octo-labs/engine", 5, "target"),
+	))
+	commented.reply(http.StatusOK, issueSearchBody(t, 3,
+		issueHitAs("acme-corp/platform", 6, "a-friend", "MEMBER"),
+		issueHitAs("octocat/hello", 7, "octocat", "OWNER"),
+		issueHitAs("octo-labs/engine", 8, "a-friend", "<script>alert(1)</script>"),
+	))
+
+	task := NewTask(anonymousClient(t, gh), "target", DefaultOptions().Anonymous())
+	task.AddOrgs(model.Org{Login: "open-org", Membership: "public"})
+	if err := runCollector(task, Issues{}); err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	report := task.Report()
+
+	assertIssueStandings(t, report, map[string]string{
+		"opened acme-corp/platform#1":    "COLLABORATOR",
+		"opened open-org/site#2":         "MEMBER",
+		"opened octo-labs/engine#3":      "NONE",
+		"opened target/app#4":            "OWNER",
+		"opened octo-labs/engine#5":      "",
+		"commented acme-corp/platform#6": "MEMBER",
+		"commented octocat/hello#7":      "OWNER",
+		"commented octo-labs/engine#8":   "",
+	})
+	if strings.Contains(reportText(t, report), "script") {
+		t.Error("a standing that is no word of GitHub's reached the report as it came")
+	}
+	if len(warningsOf(report, "issues")) != 0 {
+		t.Errorf("nothing was replaced or left out, yet something was said: %v", warningsOf(report, "issues"))
+	}
+}
+
+// TestIssuesMembershipOnlyTheTokenSeesIsNotRecorded: with a token the
+// standing may be one the public is not shown. The account's own MEMBER is
+// kept only for an organization it lists publicly. Somebody else's cannot be
+// checked at all, so it is never kept. Both are said, by count and with no
+// name.
+func TestIssuesMembershipOnlyTheTokenSeesIsNotRecorded(t *testing.T) {
+	gh := newFakeGitHub(t)
+	opened, commented := issueRoutes(gh)
+	opened.replyFunc(func(r fakeRequest) fakeReply {
+		if r.param("page") == "2" {
+			// Number 100 was already on page 1: it must not count twice.
+			return fakeReply{Status: http.StatusOK, Body: issueSearchBody(t, 103,
+				issueHitAs("acme-corp/platform", 100, "target", "MEMBER"),
+				issueHitAs("acme-corp/internal-tools", 101, "target", "MEMBER"),
+				issueHitAs("open-org/site", 102, "target", "MEMBER"),
+				issueHitAs("target-bot/app", 103, "target", "OWNER"),
+			)}
+		}
+		hits := make([]map[string]any, 0, 100)
+		for n := 1; n <= 100; n++ {
+			hits = append(hits, issueHitAs("acme-corp/platform", n, "target", "MEMBER"))
+		}
+		return fakeReply{Status: http.StatusOK, Body: issueSearchBody(t, 103, hits...)}
+	})
+	commented.reply(http.StatusOK, issueSearchBody(t, 5,
+		issueHitAs("acme-corp/platform", 200, "a-friend", "MEMBER"),
+		issueHitAs("open-org/site", 201, "a-friend", "MEMBER"),
+		// The owner of a repository under their own name: the name says so.
+		issueHitAs("octocat/hello", 202, "octocat", "OWNER"),
+		// OWNER of a repository under another name is a standing held
+		// through whoever owns it, like MEMBER.
+		issueHitAs("acme-corp/platform", 203, "octocat", "OWNER"),
+		issueHitAs("acme-corp/platform", 204, "a-friend", "CONTRIBUTOR"),
+	))
+
+	task := NewTask(tokenClient(t, gh), "target", DefaultOptions())
+	task.AddOrgs(
+		model.Org{Login: "open-org", Membership: "public"},
+		model.Org{Login: "acme-corp", Membership: "inferred"},
+	)
+	if err := runCollector(task, Issues{}); err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	report := task.Report()
+
+	got := issuesByRole(report)
+	for key, want := range map[string]string{
+		"opened acme-corp/platform#1":         "COLLABORATOR",
+		"opened acme-corp/platform#100":       "COLLABORATOR",
+		"opened acme-corp/internal-tools#101": "COLLABORATOR",
+		"opened open-org/site#102":            "MEMBER",
+		"opened target-bot/app#103":           "COLLABORATOR",
+		"commented acme-corp/platform#200":    "COLLABORATOR",
+		// Listed publicly for the account, which says nothing about a-friend.
+		"commented open-org/site#201":      "COLLABORATOR",
+		"commented octocat/hello#202":      "OWNER",
+		"commented acme-corp/platform#203": "COLLABORATOR",
+		"commented acme-corp/platform#204": "CONTRIBUTOR",
+	} {
+		if is, ok := got[key]; !ok || is.Association != want {
+			t.Errorf("%s carries the standing %q (listed %v), want %q", key, is.Association, ok, want)
+		}
+	}
+	for _, is := range report.Issues {
+		if is.Association == "MEMBER" && is.Repo != "open-org/site" {
+			t.Errorf("%s#%d kept a membership the public is not shown", is.Repo, is.Number)
+		}
+	}
+
+	// Three repositories of the account's own issues, counted once each
+	// however many issues they hold, and three issues of somebody else's.
+	if !hasWithheld(report, "issues", "in 3 repository/repositories the issues the account opened carried a standing held through the organization") {
+		t.Errorf("the account's replaced standing is not on record: %v", warningsOf(report, "issues"))
+	}
+	if !hasWithheld(report, "issues", "3 thread(s) somebody else opened carried a standing held through the organization") ||
+		!hasWithheld(report, "issues", "Whether that membership is public cannot be checked from here") {
+		t.Errorf("the replaced standing of other people is not on record: %v", warningsOf(report, "issues"))
+	}
+	for _, w := range report.Warnings {
+		if w.Kind == model.KindWithheld && (strings.Contains(w.Message, "acme-corp") || strings.Contains(w.Message, "a-friend")) {
+			t.Errorf("a notice names who it is about: %q", w.Message)
+		}
+	}
+	if len(gapsOf(report, "issues")) != 0 {
+		t.Errorf("nothing is missing from the section, yet gaps were recorded: %v", gapsOf(report, "issues"))
+	}
+}
