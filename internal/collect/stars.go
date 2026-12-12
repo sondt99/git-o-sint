@@ -23,6 +23,9 @@ import (
 // is also why the transport keys its cache on the media type as well as the
 // URL: otherwise a cached default response would be served to this collector
 // with every date missing.
+//
+// It also reads the named lists the account sorts its stars into, which are
+// on a page and not in the API: see starlists.go.
 type Stars struct{}
 
 // Name implements Collector.
@@ -48,6 +51,17 @@ func (s Stars) Collect(ctx context.Context, t *Task) error {
 		t.Warn(s.Name(), "what this account starred was not read in this scan")
 		return nil
 	}
+	err := s.starred(ctx, t, pages)
+	// The lists the stars are sorted into are a page of their own, read here
+	// so that they add no step to the pipeline. They do not wait on the list
+	// above: an account whose starred list failed, or is empty, can still
+	// have them.
+	s.lists(ctx, t)
+	return err
+}
+
+// starred reads the starred list itself.
+func (s Stars) starred(ctx context.Context, t *Task, pages int) error {
 	path := fmt.Sprintf("/users/%s/starred?sort=created&direction=desc&per_page=100", t.Target)
 	source := "GET /users/{login}/starred"
 

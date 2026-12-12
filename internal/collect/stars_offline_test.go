@@ -38,6 +38,16 @@ func fullStarPage() []any {
 	return page
 }
 
+// starsFake is the fake GitHub of a test about the starred list alone. Once
+// that list is read the collector reads the stars tab for the account's
+// lists, so the tab is routed here and answers as it does for an account
+// with none: an answer, which leaves no warning behind.
+func starsFake(t *testing.T) *fakeGitHub {
+	gh := newFakeGitHub(t)
+	routeStarsTab(gh, "target", http.StatusOK, starsTab("target"))
+	return gh
+}
+
 func starredRepos(report model.Report) []string {
 	out := make([]string, 0, len(report.Starred))
 	for _, s := range report.Starred {
@@ -47,7 +57,7 @@ func starredRepos(report model.Report) []string {
 }
 
 func TestStarsReadsDatedStars(t *testing.T) {
-	gh := newFakeGitHub(t)
+	gh := starsFake(t)
 	gh.rest(starredPath).reply(http.StatusOK, toJSON(t, []any{
 		starFixture("acme-corp/platform", "2026-11-02T10:00:00Z", false),
 		starFixture("a-friend/side-project", "2026-11-05T10:00:00Z", false),
@@ -97,7 +107,7 @@ func TestStarsReadsDatedStars(t *testing.T) {
 }
 
 func TestStarsPageCapIsRecorded(t *testing.T) {
-	gh := newFakeGitHub(t)
+	gh := starsFake(t)
 	gh.rest(starredPath).replyWith(http.StatusOK,
 		linkNext("https://api.github.com/user/1/starred?sort=created&direction=desc&per_page=100&page=2"),
 		toJSON(t, fullStarPage()))
@@ -122,7 +132,7 @@ func TestStarsPageCapIsRecorded(t *testing.T) {
 func TestStarsPageCapWithARowLeftOutIsRecorded(t *testing.T) {
 	page := fullStarPage()
 	page[40] = starFixture("acme-corp/unreleased-product", "2026-10-02T16:30:00Z", true)
-	gh := newFakeGitHub(t)
+	gh := starsFake(t)
 	gh.rest(starredPath).replyWith(http.StatusOK,
 		linkNext("https://api.github.com/user/1/starred?sort=created&direction=desc&per_page=100&page=2"),
 		toJSON(t, page))
@@ -168,7 +178,7 @@ func TestStarsFailedListing(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			gh := newFakeGitHub(t)
+			gh := starsFake(t)
 			gh.rest(starredPath).replyWith(tc.status, tc.header, `{"message":"no"}`)
 
 			task := NewTask(tokenClient(t, gh), "target", DefaultOptions())
@@ -192,7 +202,7 @@ func TestStarsFailedListing(t *testing.T) {
 }
 
 func TestStarsLaterPageFailureKeepsWhatWasRead(t *testing.T) {
-	gh := newFakeGitHub(t)
+	gh := starsFake(t)
 	gh.rest(starredPath).where("page", "2").reply(http.StatusInternalServerError, `{"message":"Server Error"}`)
 	gh.rest(starredPath).replyWith(http.StatusOK,
 		linkNext("https://api.github.com/users/target/starred?sort=created&direction=desc&per_page=100&page=2"),
