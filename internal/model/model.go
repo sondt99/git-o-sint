@@ -158,7 +158,18 @@ type Commit struct {
 	// Verified is GitHub's verdict on the commit's signature. Nil means it
 	// was not measured: a commit found by search comes without it, and that
 	// is not the same as a commit GitHub looked at and found unsigned.
-	Verified  *bool      `json:"gpg_verified,omitempty"`
+	Verified *bool `json:"gpg_verified,omitempty"`
+	// SigKind is how a signed commit was signed: "pgp", "ssh" or "x509".
+	// Empty for an unsigned commit and for one whose signature was not read.
+	SigKind string `json:"sig_kind,omitempty"`
+	// SigKey names the key the signature itself carries: for pgp the issuer
+	// key id in upper case hex (sixteen characters, or the forty of a
+	// fingerprint when the signature has one), for ssh the "SHA256:..."
+	// fingerprint of the public key inside the signature.
+	SigKey string `json:"sig_key,omitempty"`
+	// SigReason is GitHub's own word for its verdict: valid, unsigned,
+	// unknown_key, expired_key, unverified_email and so on.
+	SigReason string     `json:"sig_reason,omitempty"`
 	CoAuthors []string   `json:"co_authors,omitempty"`
 	URL       string     `json:"url,omitempty"`
 	Prov      Provenance `json:"_prov"`
@@ -177,7 +188,12 @@ type PullRequest struct {
 	URL       string     `json:"url"`
 	Labels    []string   `json:"labels,omitempty"`
 	Comments  int        `json:"comments"`
-	Prov      Provenance `json:"_prov"`
+	// Association is GitHub's word for the author's standing in the
+	// repository when the thread was read: OWNER, MEMBER, COLLABORATOR,
+	// CONTRIBUTOR, FIRST_TIME_CONTRIBUTOR, FIRST_TIMER, NONE. It is the
+	// caller's view: see Access.
+	Association string     `json:"author_association,omitempty"`
+	Prov        Provenance `json:"_prov"`
 }
 
 // Release is a tag or release cut by the target.
@@ -363,14 +379,18 @@ type Issue struct {
 	Number int    `json:"number"`
 	Title  string `json:"title,omitempty"`
 	// Role is "opened" or "commented".
-	Role      string     `json:"role"`
-	Author    string     `json:"author,omitempty"`
-	State     string     `json:"state,omitempty"`
-	Comments  int        `json:"comments,omitempty"`
-	CreatedAt time.Time  `json:"created_at"`
-	UpdatedAt time.Time  `json:"updated_at"`
-	URL       string     `json:"url"`
-	Prov      Provenance `json:"_prov"`
+	Role      string    `json:"role"`
+	Author    string    `json:"author,omitempty"`
+	State     string    `json:"state,omitempty"`
+	Comments  int       `json:"comments,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+	URL       string    `json:"url"`
+	// Association is the standing of whoever opened the issue, as on a
+	// pull request. It says something about the account only on an issue
+	// the account itself opened.
+	Association string     `json:"author_association,omitempty"`
+	Prov        Provenance `json:"_prov"`
 }
 
 // The reasons a Presence is tied to the account, strongest first. They are
@@ -500,6 +520,154 @@ type Extras struct {
 	SponsoringTotal int        `json:"sponsoring_total,omitempty"`
 	Watching        int        `json:"watching,omitempty"`
 	Prov            Provenance `json:"_prov"`
+}
+
+// The standings an Access row can record, weakest first. They are part of
+// the report format.
+const (
+	// StandingCollaborator: the account was given access to the repository.
+	// Measured: this is also what an outsider is shown for a member of the
+	// owning organization whose membership is not public, so on an
+	// organization's repository it reads "has access here", not "is an
+	// outside collaborator".
+	StandingCollaborator = "collaborator"
+	// StandingMember: a member of the organization that owns it, publicly.
+	StandingMember = "member"
+	// StandingOwner: the account owns the repository.
+	StandingOwner = "owner"
+)
+
+// Access is a repository where the account stands above a contributor:
+// GitHub marks every thread and comment with its author's standing in that
+// repository, and that mark is public.
+//
+// It is the most direct evidence there is of where an account works. Listed
+// organizations are the ones a person chose to show; this is where GitHub
+// says they have been let in.
+type Access struct {
+	Repo  string `json:"repo"`
+	Owner string `json:"owner"`
+	// Standing is one of the Standing constants.
+	Standing string `json:"standing"`
+	// Threads is how many threads or comments carried the mark.
+	Threads   int       `json:"threads"`
+	FirstSeen time.Time `json:"first_seen"`
+	LastSeen  time.Time `json:"last_seen"`
+	// OrgPublic says whether the account is in the owner's public member
+	// list. Nil when the owner is not an organization or it was not
+	// checked. False beside a standing of collaborator is the finding:
+	// access to an organization's repositories with no public membership.
+	OrgPublic *bool      `json:"org_public,omitempty"`
+	Prov      Provenance `json:"_prov"`
+}
+
+// UnlinkedAuthor is a name and address that committed to one of the
+// account's repositories and is tied to no GitHub account at all: GitHub
+// lists such authors apart, as anonymous contributors.
+//
+// In a person's own repository they are very often the person, committing
+// from a machine whose git was set up with another address.
+type UnlinkedAuthor struct {
+	Repo string `json:"repo"`
+	Name string `json:"name,omitempty"`
+	// Email is recorded only when the row is taken for the account itself.
+	Email   string `json:"email,omitempty"`
+	Commits int    `json:"commits"`
+	// Match says why the row is taken for the account: "name" when it
+	// carries a name the account commits under, "address" when the address
+	// is one already tied to it. Empty when nothing ties it, which leaves
+	// it somebody else or unknown.
+	Match string     `json:"match,omitempty"`
+	Prov  Provenance `json:"_prov"`
+}
+
+// SigningKey is one key the account's commits were signed with, read out of
+// the signatures themselves.
+type SigningKey struct {
+	// Kind is "pgp", "ssh", "x509", or "web" for GitHub's own key, which
+	// signs what is committed in the browser.
+	Kind string `json:"kind"`
+	Key  string `json:"key"`
+	// Commits is how many of the commits read carry it.
+	Commits   int       `json:"commits"`
+	FirstUsed time.Time `json:"first_used"`
+	LastUsed  time.Time `json:"last_used"`
+	// Listed says whether the account's profile lists the key now. Nil
+	// when that could not be checked. False is a key the account signed
+	// with and no longer shows: rotated, removed, or never uploaded.
+	Listed *bool      `json:"listed,omitempty"`
+	Prov   Provenance `json:"_prov"`
+}
+
+// CalendarDay is one day of the contribution calendar. The count is
+// GitHub's, and includes private contributions when the account shows them.
+type CalendarDay struct {
+	// Date is the day as GitHub names it, YYYY-MM-DD.
+	Date  string `json:"date"`
+	Count int    `json:"count"`
+}
+
+// Tally is one value and how many times it was seen.
+type Tally struct {
+	Value string `json:"value"`
+	Count int    `json:"count"`
+}
+
+// Circle is what the accounts around this one say about themselves, added
+// up: where the accounts it follows say they are and who they say they work
+// for, and the same for the accounts that follow it. No account is named.
+//
+// It is a lead about the account's own place and employer, and only that: a
+// person follows colleagues and neighbours more than strangers.
+type Circle struct {
+	FollowingTotal     int        `json:"following_total"`
+	FollowingRead      int        `json:"following_read"`
+	FollowersTotal     int        `json:"followers_total"`
+	FollowersRead      int        `json:"followers_read"`
+	FollowingLocations []Tally    `json:"following_locations,omitempty"`
+	FollowingCompanies []Tally    `json:"following_companies,omitempty"`
+	FollowerLocations  []Tally    `json:"follower_locations,omitempty"`
+	FollowerCompanies  []Tally    `json:"follower_companies,omitempty"`
+	Prov               Provenance `json:"_prov"`
+}
+
+// Deployment is where one of the account's repositories is deployed to, as
+// GitHub's own deployment records say.
+type Deployment struct {
+	Repo        string `json:"repo"`
+	Environment string `json:"environment"`
+	// Host is the host of the address the deployment was served at.
+	Host string `json:"host,omitempty"`
+	// By is the account or app that made the deployments.
+	By     string     `json:"by,omitempty"`
+	Count  int        `json:"count"`
+	LastAt time.Time  `json:"last_at"`
+	Prov   Provenance `json:"_prov"`
+}
+
+// StarList is one of the named lists the account sorts its stars into.
+type StarList struct {
+	Name        string     `json:"name"`
+	Slug        string     `json:"slug"`
+	URL         string     `json:"url"`
+	Description string     `json:"description,omitempty"`
+	Repos       int        `json:"repos,omitempty"`
+	Prov        Provenance `json:"_prov"`
+}
+
+// CodeMention is a file in somebody else's repository that names the
+// account or carries one of its addresses.
+type CodeMention struct {
+	Repo  string `json:"repo"`
+	Owner string `json:"owner"`
+	Path  string `json:"path"`
+	URL   string `json:"url"`
+	// Kind is what was searched for: "codeowners" for the login in a
+	// CODEOWNERS file, "address" for one of its commit addresses, "login"
+	// for the login in an authors or manifest file.
+	Kind    string     `json:"kind"`
+	Excerpt string     `json:"excerpt,omitempty"`
+	Prov    Provenance `json:"_prov"`
 }
 
 // RelationSignal is one measurable interaction channel between the target and
@@ -751,6 +919,14 @@ type Report struct {
 	Removed      []RemovedCommit    `json:"removed_commits,omitempty"`
 	Snapshots    []Snapshot         `json:"snapshots,omitempty"`
 	WebMentions  []WebMention       `json:"web_mentions,omitempty"`
+	Access       []Access           `json:"access,omitempty"`
+	Unlinked     []UnlinkedAuthor   `json:"unlinked_authors,omitempty"`
+	Signing      []SigningKey       `json:"signing_keys,omitempty"`
+	Calendar     []CalendarDay      `json:"calendar,omitempty"`
+	Circle       *Circle            `json:"circle,omitempty"`
+	Deployments  []Deployment       `json:"deployments,omitempty"`
+	StarLists    []StarList         `json:"star_lists,omitempty"`
+	CodeMentions []CodeMention      `json:"code_mentions,omitempty"`
 	Gists        []Gist             `json:"gists,omitempty"`
 	Stats        []Stat             `json:"stats,omitempty"`
 	Warnings     []Warning          `json:"warnings,omitempty"`

@@ -80,6 +80,19 @@ var ndjsonKinds = []struct {
 	{"removed_commit", func(r *model.Report) []any { return ndjsonRows(r.Removed) }},
 	{"snapshot", func(r *model.Report) []any { return ndjsonRows(r.Snapshots) }},
 	{"web_mention", func(r *model.Report) []any { return ndjsonRows(r.WebMentions) }},
+	{"access", func(r *model.Report) []any { return ndjsonRows(r.Access) }},
+	{"unlinked_author", func(r *model.Report) []any { return ndjsonRows(r.Unlinked) }},
+	{"signing_key", func(r *model.Report) []any { return ndjsonRows(r.Signing) }},
+	{"calendar_day", func(r *model.Report) []any { return ndjsonRows(r.Calendar) }},
+	{"circle", func(r *model.Report) []any {
+		if r.Circle == nil {
+			return nil
+		}
+		return []any{r.Circle}
+	}},
+	{"deployment", func(r *model.Report) []any { return ndjsonRows(r.Deployments) }},
+	{"star_list", func(r *model.Report) []any { return ndjsonRows(r.StarLists) }},
+	{"code_mention", func(r *model.Report) []any { return ndjsonRows(r.CodeMentions) }},
 	{"gist", func(r *model.Report) []any { return ndjsonRows(r.Gists) }},
 	{"stat", func(r *model.Report) []any { return ndjsonRows(r.Stats) }},
 	{"warning", func(r *model.Report) []any { return ndjsonRows(r.Warnings) }},

@@ -110,6 +110,26 @@ type Options struct {
 	// ArchiveSnapshots caps how many archived copies of the profile page
 	// are fetched and read, one a year at most.
 	ArchiveSnapshots int `json:"archive_snapshots"`
+	// AccessCommentPages caps pages of 100 of the account's own comments
+	// read for the standing each one carries. GraphQL, so a scan with no
+	// token reads none; the threads it opened are read either way.
+	AccessCommentPages int `json:"access_comment_pages"`
+	// UnlinkedRepos caps how many of the account's repositories are asked
+	// for their anonymous contributors, one core call each. 0 turns the
+	// collector off.
+	UnlinkedRepos int `json:"unlinked_repos"`
+	// FootprintRepos caps how many of the account's repositories are asked
+	// for their Pages record and their deployments. 0 turns it off.
+	FootprintRepos int `json:"footprint_repos"`
+	// CirclePages caps pages of 100 read from each of the following and
+	// followers lists for what those accounts say about themselves.
+	// GraphQL only. 0 turns it off.
+	CirclePages int `json:"circle_pages"`
+	// CodeSearches caps code searches, which need a token and are allowed
+	// ten a minute. 0 turns the collector off.
+	CodeSearches int `json:"code_searches"`
+	// StarLists reads the named lists the account sorts its stars into.
+	StarLists bool `json:"star_lists"`
 }
 
 // Anonymous returns the options clamped to what GitHub allows a caller with
@@ -152,6 +172,15 @@ func (o Options) Anonymous() Options {
 	clamp(&o.IssuePages, 1)
 	// One core call each, out of sixty an hour.
 	clamp(&o.RemovedLookups, 5)
+	// One core call, out of sixty an hour that every visitor of a
+	// deployment shares: measured, a scan already spends about 28 of them.
+	clamp(&o.UnlinkedRepos, 1)
+	// Each needs a token: the Pages record refuses an anonymous caller,
+	// and GraphQL and code search have no anonymous allowance at all.
+	o.FootprintRepos = 0
+	o.AccessCommentPages = 0
+	o.CirclePages = 0
+	o.CodeSearches = 0
 	// Reviews are GraphQL only, which an anonymous caller does not have.
 	o.ReviewYears = 0
 	return o
@@ -191,6 +220,13 @@ func DefaultOptions() Options {
 		External:         true,
 		PackageRepos:     20,
 		ArchiveSnapshots: 5,
+
+		AccessCommentPages: 2,
+		UnlinkedRepos:      15,
+		FootprintRepos:     15,
+		CirclePages:        2,
+		CodeSearches:       6,
+		StarLists:          true,
 	}
 }
 
@@ -632,6 +668,82 @@ func (t *Task) Answered(key string, v any) {
 		t.answers = map[string]any{}
 	}
 	t.answers[key] = v
+}
+
+func (t *Task) SetAccess(v []model.Access) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.report.Access = v
+}
+
+func (t *Task) SetUnlinked(v []model.UnlinkedAuthor) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.report.Unlinked = v
+}
+
+func (t *Task) SetSigning(v []model.SigningKey) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.report.Signing = v
+}
+
+func (t *Task) SetCalendar(v []model.CalendarDay) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.report.Calendar = v
+}
+
+func (t *Task) SnapshotCalendar() []model.CalendarDay {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return append([]model.CalendarDay(nil), t.report.Calendar...)
+}
+
+func (t *Task) SetCircle(v model.Circle) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.report.Circle = &v
+}
+
+func (t *Task) SetDeployments(v []model.Deployment) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.report.Deployments = v
+}
+
+func (t *Task) SetStarLists(v []model.StarList) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.report.StarLists = v
+}
+
+func (t *Task) SetCodeMentions(v []model.CodeMention) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.report.CodeMentions = v
+}
+
+// SnapshotIssues returns the issues found so far.
+func (t *Task) SnapshotIssues() []model.Issue {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return append([]model.Issue(nil), t.report.Issues...)
+}
+
+// SnapshotKeys returns the keys the profile lists.
+func (t *Task) SnapshotKeys() []model.Key {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return append([]model.Key(nil), t.report.Keys...)
+}
+
+// SnapshotIdentities returns the names and addresses the account was seen
+// committing under.
+func (t *Task) SnapshotIdentities() []model.Identity {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return append([]model.Identity(nil), t.report.Identities...)
 }
 
 // SnapshotSocial returns the social accounts the profile lists.
