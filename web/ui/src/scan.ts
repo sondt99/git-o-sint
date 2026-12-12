@@ -140,6 +140,14 @@ export function found(collector: string, r: Report, anonymous: boolean): string 
       return r.circle
         ? `${num((r.circle.following_read ?? 0) + (r.circle.followers_read ?? 0))} accounts around it read`
         : "0 accounts around it read";
+    case "forks":
+      // A count of forks would say nothing: what this step measured is how
+      // many of them hold work their parent does not.
+      return n(
+        (r.forks ?? []).filter((f) => f?.state === "ahead"),
+        "fork with work of its own",
+        "forks with work of their own",
+      );
     case "code":
       return n(r.code_mentions, "file naming it", "files naming it");
     case "declared":

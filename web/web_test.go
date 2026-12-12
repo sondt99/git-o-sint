@@ -1,7 +1,11 @@
 package web
 
 import (
+	"os"
+	"regexp"
+
 	"encoding/json"
+	"github.com/sondt99/gosint/internal/scan"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -396,5 +400,59 @@ func TestTheHostedServerServesThePageAtALogin(t *testing.T) {
 	// A path that is not a possible login falls through as it always did.
 	if rec := ask("/not--valid"); rec.Code != http.StatusNotFound {
 		t.Errorf("/not--valid answered %d, want the 404 the file server gives", rec.Code)
+	}
+}
+
+// TestThePageKnowsEveryCollectorTheServerRuns reads the page's own test
+// fixture and holds it to the pipeline.
+//
+// The page turns a collector's name into a line of its scan log, and the
+// page's test pins that list by hand. The copy drifted: six collectors were
+// registered in the pipeline while the list sat unchanged, so the test meant
+// to catch a collector with no line could not, and a visitor watching a scan
+// would have seen "done" where a sentence belonged.
+//
+// It is checked from here because only this side knows the pipeline. The
+// page's list is spread over several blocks, for collectors added at
+// different times, and all of them count: what matters is that their union
+// holds everything the server runs.
+func TestThePageKnowsEveryCollectorTheServerRuns(t *testing.T) {
+	const fixture = "ui/src/scan.test.ts"
+	raw, err := os.ReadFile(fixture)
+	if err != nil {
+		t.Fatalf("the page's test fixture could not be read: %v", err)
+	}
+	// A collector name quoted at the start of a row of one of those lists:
+	// `"name",` on its own line, or `["name", ...`. Nothing else in the
+	// file has that shape.
+	named := map[string]bool{}
+	// Two shapes, because the page's test exercises a collector either as a
+	// row of one of its lists or by calling found() for it directly, and
+	// both are a line that was written and checked.
+	for _, pattern := range []string{
+		`(?m)^\s*(?:\[\s*)?"([a-z_]+)"\s*[,\]]`,
+		`found\(\s*"([a-z_]+)"`,
+	} {
+		for _, m := range regexp.MustCompile(pattern).FindAllStringSubmatch(string(raw), -1) {
+			named[m[1]] = true
+		}
+	}
+	// If the shape of the file changes under this, the check would pass by
+	// finding nothing. These are the collectors that have been there from
+	// the start.
+	for _, anchor := range []string{"profile", "orgs", "repos", "commits", "relations"} {
+		if !named[anchor] {
+			t.Fatalf("%s no longer looks like the page's collector list: %q is not in it, so this test cannot check anything", fixture, anchor)
+		}
+	}
+
+	var missing []string
+	for _, name := range scan.Names() {
+		if !named[name] {
+			missing = append(missing, name)
+		}
+	}
+	if len(missing) > 0 {
+		t.Errorf("the page has no scan log line for %v: add each to the collector lists in %s, with the sentence its step should show", missing, fixture)
 	}
 }

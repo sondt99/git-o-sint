@@ -1247,3 +1247,33 @@ describe("the check on a repository name", () => {
     expect(isRepoName(cleanRepoName("https://github.com/acme-corp/engine/tree/main"))).toBe(false);
   });
 });
+
+/* ---------------------------------------------- forks, added last of all --- */
+
+describe("what the forks step found", () => {
+  const forks = (states: string[]): Report => ({
+    ...EMPTY,
+    forks: states.map((state, i) => ({
+      repo: `target/fork-${i}`,
+      state,
+      _prov: { source: "a test", fetched_at: NOW, confidence: "verified" },
+    })),
+  });
+
+  // A count of forks would say nothing: an account can own fifty and have
+  // touched none of them. What the step measured is how many hold work
+  // their parent does not.
+  it("counts the forks that hold work of their own, not the forks", () => {
+    for (const anonymous of [false, true]) {
+      expect(found("forks", EMPTY, anonymous)).toBe("0 forks with work of their own");
+      expect(found("forks", forks([]), anonymous)).toBe("0 forks with work of their own");
+      expect(found("forks", forks(["same", "same", "unknown"]), anonymous)).toBe("0 forks with work of their own");
+      expect(found("forks", forks(["ahead", "same"]), anonymous)).toBe("1 fork with work of its own");
+      expect(found("forks", forks(["ahead", "ahead", "unknown"]), anonymous)).toBe("2 forks with work of their own");
+    }
+  });
+
+  it("never reads as done, so a step that found nothing still says so", () => {
+    expect(found("forks", EMPTY, false)).not.toBe("done");
+  });
+});

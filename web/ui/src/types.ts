@@ -662,6 +662,7 @@ export interface Report {
   deployments?: Deployment[];
   star_lists?: StarList[];
   code_mentions?: CodeMention[];
+  forks?: Fork[];
   gists?: Gist[];
   stats?: Stat[];
   warnings?: Warning[];
@@ -728,6 +729,34 @@ export interface StoredScanList {
   mode: "stored";
   login: string;
   scans: StoredScanInfo[];
+}
+
+/** One branch of a fork, compared against the parent's default branch. */
+export interface ForkBranch {
+  name: string;
+  ahead?: number;
+  listed?: number;
+  by_target?: number;
+  unrelated?: boolean;
+}
+
+/**
+ * One fork the account owns, and whether it holds commits its parent does
+ * not. "unknown" is a third answer and never means the same as "same": a
+ * fork whose branches were not all compared cannot be called unchanged.
+ */
+export interface Fork {
+  repo: string;
+  parent?: string;
+  parent_default_branch?: string;
+  state: "ahead" | "same" | "unknown" | string;
+  reason?: string;
+  branches_seen?: number;
+  branches_checked?: number;
+  ahead?: number;
+  by_target?: number;
+  branches?: ForkBranch[];
+  _prov: Provenance;
 }
 
 export type Mode = "local" | "hosted";
