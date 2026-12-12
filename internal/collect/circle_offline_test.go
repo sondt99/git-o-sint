@@ -415,3 +415,37 @@ func TestCircleTiesAreSettledSoTwoScansAgree(t *testing.T) {
 		t.Errorf("tie order = %q, want it settled by the value", first)
 	}
 }
+
+// TestCircleWhenGitHubsOwnCountIsBehindItsList: measured on a live account,
+// GitHub answered totalCount 61 and then handed over 64 accounts. "Read 64
+// of 61" is nonsense to a reader, and quietly raising the count would hide
+// that the two disagreed.
+func TestCircleWhenGitHubsOwnCountIsBehindItsList(t *testing.T) {
+	gh := newFakeGitHub(t)
+	pairs := make([][2]string, 0, 5)
+	for i := 0; i < 5; i++ {
+		pairs = append(pairs, [2]string{"Hanoi", ""})
+	}
+	gh.graphql("following").reply(http.StatusOK, circleAnswer(t,
+		circlePageOf(3, false, "", pairs...), nil))
+
+	task := circleTask(t, gh)
+	if err := runCollector(task, Circle{}); err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	report := task.Report()
+	c := circleOf(t, report)
+	if c.FollowingRead != 5 || c.FollowingTotal != 5 {
+		t.Errorf("read %d of %d, want 5 of 5: the number actually read is the one to show", c.FollowingRead, c.FollowingTotal)
+	}
+	if !hasNote(report, "circle", "came back lower than the number of accounts it then handed over, by 2") {
+		t.Errorf("the disagreement is not recorded: %v", report.Warnings)
+	}
+	// More arrived than was claimed, so nothing is missing and no gap says
+	// the list was read in part.
+	for _, g := range gapsOf(report, "circle") {
+		if strings.Contains(g, "stopped there") {
+			t.Errorf("a list that was read whole is reported as short: %s", g)
+		}
+	}
+}

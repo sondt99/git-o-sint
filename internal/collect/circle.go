@@ -160,6 +160,12 @@ func (c Circle) Collect(ctx context.Context, t *Task) error {
 	if asked == 0 {
 		return ctx.Err()
 	}
+	// Measured on a live account: GitHub answered totalCount 61 and then
+	// handed back 64 nodes. Its count lags its own list. Printing "read 64
+	// of 61" would be nonsense to a reader, and raising the count silently
+	// would hide that the two disagreed, so the larger is shown as the
+	// total and the disagreement is said once.
+	disagreed := following.reconcile() + followers.reconcile()
 	out := model.Circle{
 		FollowingTotal: following.total, FollowingRead: following.read,
 		FollowersTotal: followers.total, FollowersRead: followers.read,
@@ -179,6 +185,9 @@ func (c Circle) Collect(ctx context.Context, t *Task) error {
 	}
 	if followers.more {
 		t.Warn(c.Name(), "read %d of the %d follower(s) and stopped there, so the counts below cover the newest part of that list and not all of it", followers.read, followers.total)
+	}
+	if disagreed > 0 {
+		t.Note(c.Name(), "GitHub's own count of these lists came back lower than the number of accounts it then handed over, by %d. Its count lags the list; the number actually read is the one shown", disagreed)
 	}
 	if n := following.place.unreadable + followers.place.unreadable + following.firm.unreadable + followers.firm.unreadable; n > 0 {
 		t.Note(c.Name(), "%d profile field(s) were too long to count and were left out", n)
@@ -205,6 +214,20 @@ func (c Circle) Collect(ctx context.Context, t *Task) error {
 		model.Stat{Label: "Distinct companies among accounts it follows", Value: following.firm.distinct()})
 	t.AddStats(stats...)
 	return ctx.Err()
+}
+
+// reconcile squares the count GitHub stated with the number of accounts it
+// actually handed over, and returns how far the two were apart.
+func (s *circleSide) reconcile() int {
+	if s.read <= s.total {
+		return 0
+	}
+	off := s.read - s.total
+	s.total = s.read
+	// Whatever the count said, the list did end: more arrived than it
+	// claimed, so nothing is missing.
+	s.more = false
+	return off
 }
 
 // take folds one page of a list into the side.
