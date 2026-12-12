@@ -290,8 +290,13 @@ func TestAccessReadsWhereTheAccountStands(t *testing.T) {
 		!hasNote(report, "access", "A repository where it wrote none of those cannot appear") {
 		t.Errorf("the report does not say what the list was read from: %v", report.Warnings)
 	}
+	// Two notes: what the list was read from, and the rule every token
+	// scan states whether or not it replaced anything.
 	if got := warningsOf(report, "access"); len(got) != 1 {
-		t.Errorf("everything was read and nothing was left out, but more than the one note was said: %v", got)
+		t.Errorf("everything was read and nothing was left out, but %d things were said: %v", len(got), got)
+	}
+	if !rowsStateThePublicViewRule(report) {
+		t.Errorf("a row does not say how its standing is to be read: %+v", report.Access)
 	}
 
 	reqs := gh.requests()
@@ -390,12 +395,18 @@ func TestAccessMembershipOnlyTheTokenSeesIsRecordedAsThePublicSeesIt(t *testing.
 		}
 	}
 
-	// What was done is on record once, as something left out on purpose,
-	// with a count and no name.
-	if !hasWithheld(inside, "access", "2 repository/repositories carried a standing held through the organization that owns them") ||
-		!hasWithheld(inside, "access", "visible only to the token running this scan") ||
-		!hasWithheld(inside, "access", "recorded as collaborator, the access the public can see") {
-		t.Errorf("the replaced membership is not on record: %v", inside.Warnings)
+	// The rule is on record, and it is worded so that its presence says
+	// nothing: a notice that fired only when a concealed membership was
+	// seen would announce one every time it appeared.
+	if !rowsStateThePublicViewRule(inside) {
+		t.Errorf("a row does not say how its standing is to be read: %+v", inside.Access)
+	}
+	for _, w := range inside.Warnings {
+		for _, leak := range []string{"only to the token", "only this token", "visible only"} {
+			if strings.Contains(w.Message, leak) {
+				t.Errorf("a notice says the token saw a membership the public cannot: %q", w.Message)
+			}
+		}
 	}
 	for _, w := range inside.Warnings {
 		if w.Kind == model.KindWithheld && (strings.Contains(w.Message, "acme-corp") || strings.Contains(w.Message, "platform")) {
@@ -489,8 +500,10 @@ func TestAccessNothingInTheReportTellsWhatOnlyTheTokenSaw(t *testing.T) {
 			}
 		}
 	}
-	if got, want := strings.Join(extra, ","), "prs,issues,issues,access"; got != want {
-		t.Errorf("standings were replaced by %q, want one notice each from %q", got, want)
+	// Nothing is withheld, because a notice that fired only when a
+	// concealed membership was seen would announce one by appearing.
+	if len(extra) != 0 {
+		t.Errorf("a notice fired only because a membership was replaced: %v", extra)
 	}
 	rest := func(r model.Report) []string {
 		var out []string
@@ -645,8 +658,14 @@ func TestAccessOtherOrgGapsLeaveTheListWhole(t *testing.T) {
 	if row.Standing != model.StandingCollaborator || orgPublicIs(row) != "not public" {
 		t.Errorf("the list was read whole, yet the row is %q, organization %s", row.Standing, orgPublicIs(row))
 	}
-	if !hasWithheld(report, "access", "visible only to the token running this scan") {
-		t.Errorf("the replaced membership is not on record: %v", warningsOf(report, "access"))
+	// The rule is stated, and nothing says a membership was actually seen.
+	if !rowsStateThePublicViewRule(report) {
+		t.Errorf("a row does not say how its standing is to be read: %+v", report.Access)
+	}
+	for _, w := range warningsOf(report, "access") {
+		if strings.Contains(w, "only to the token") || strings.Contains(w, "visible only") {
+			t.Errorf("a notice announces the concealed membership: %q", w)
+		}
 	}
 }
 
@@ -667,8 +686,8 @@ func TestAccessNoPublicOrganizationIsAListThatWasRead(t *testing.T) {
 	if row.Standing != model.StandingCollaborator || orgPublicIs(row) != "not public" {
 		t.Errorf("row = %q, organization %s, want collaborator on an organization with no public membership", row.Standing, orgPublicIs(row))
 	}
-	if !hasWithheld(report, "access", "1 repository/repositories carried a standing held through the organization") {
-		t.Errorf("the replaced membership is not on record: %v", warningsOf(report, "access"))
+	if !rowsStateThePublicViewRule(report) {
+		t.Errorf("a row does not say how its standing is to be read: %+v", report.Access)
 	}
 }
 
@@ -840,8 +859,8 @@ func TestAccessLookAlikeNames(t *testing.T) {
 			t.Errorf("%s only looks like the account's and is recorded as %q, organization %s", repo, row.Standing, orgPublicIs(row))
 		}
 	}
-	if !hasWithheld(report, "access", "7 repository/repositories carried a standing held through") {
-		t.Errorf("the 7 standings replaced are not on record: %v", warningsOf(report, "access"))
+	if !rowsStateThePublicViewRule(report) {
+		t.Errorf("a row does not say how its standing is to be read: %+v", report.Access)
 	}
 	if s, _ := statOf(report, "Organizations it has access to without a public membership"); s.Value != 3 {
 		t.Errorf("organizations without a public membership = %d, want the 3 that are organizations", s.Value)
@@ -870,8 +889,8 @@ func TestAccessOwnerOfSomebodyElsesRepository(t *testing.T) {
 	if platform := rows["acme-corp/platform"]; platform.Standing != model.StandingCollaborator || orgPublicIs(platform) != "not public" {
 		t.Errorf("OWNER in an organization the account does not show is recorded as %q, organization %s", platform.Standing, orgPublicIs(platform))
 	}
-	if !hasWithheld(report, "access", "1 repository/repositories carried a standing held through") {
-		t.Errorf("the replaced standing is not on record: %v", warningsOf(report, "access"))
+	if !rowsStateThePublicViewRule(report) {
+		t.Errorf("a row does not say how its standing is to be read: %+v", report.Access)
 	}
 }
 
@@ -1717,4 +1736,20 @@ func TestStandingsRecordWhatThePublicIsShown(t *testing.T) {
 	if len(gh.requests()) != 0 {
 		t.Errorf("%d request(s) were made", len(gh.requests()))
 	}
+}
+
+// rowsStateThePublicViewRule reports whether every access row says how its
+// standing is to be read. The rule lives on the row and not on the report:
+// a warning that fired only where a standing was replaced would appear
+// exactly when a concealed membership exists, and announce one.
+func rowsStateThePublicViewRule(report model.Report) bool {
+	if len(report.Access) == 0 {
+		return false
+	}
+	for _, row := range report.Access {
+		if !strings.Contains(row.Prov.Note, "the one an outside observer is shown") {
+			return false
+		}
+	}
+	return true
 }

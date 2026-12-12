@@ -260,7 +260,6 @@ func (p PullRequests) Collect(ctx context.Context, t *Task) error {
 	if len(out) > 0 {
 		t.AddPRs(out...)
 	}
-	shown.withheld(t, p.Name(), "pull requests")
 	t.AddStats(
 		model.Stat{Label: "Pull requests", Value: len(out), Note: "authored, deduplicated across " + strconv.Itoa(len(windows)) + " date windows"},
 		model.Stat{Label: "Merged pull requests", Value: merged, Note: "pull_request.merged_at is set"},
@@ -322,7 +321,6 @@ func (p PullRequests) sampleNewest(ctx context.Context, t *Task) error {
 	if len(out) > 0 {
 		t.AddPRs(out...)
 	}
-	shown.withheld(t, p.Name(), "pull requests")
 
 	if !answered {
 		// The search never answered, so there is no total: the failure is

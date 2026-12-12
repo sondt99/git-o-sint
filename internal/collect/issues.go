@@ -153,7 +153,6 @@ func (i Issues) Collect(ctx context.Context, t *Task) error {
 	if all := append(opened.issues, commented.issues...); len(all) > 0 {
 		t.SetIssues(all)
 	}
-	shown.withheld(t, i.Name(), "issues the account opened")
 	i.report(t, openedQ, opened, "Issues opened")
 	if opened.answered {
 		repos := make(map[string]struct{})

@@ -216,18 +216,6 @@ func (s *standings) other(repo, author, raw string) string {
 	return assocCollaborator
 }
 
-// withheld puts on record, once for a collector, that standings were
-// replaced. It names no repository and no organization: the count is all a
-// reader needs to know the rows are as the public sees them.
-func (s *standings) withheld(t *Task, collector, what string) {
-	if n := len(s.replaced); n > 0 {
-		t.Withheld(collector, "in %d repository/repositories the %s carried a standing held through the organization that owns the repository, MEMBER or OWNER, and the report does not hold that organization as publicly listed for the account. Such a standing is kept only where the membership is known to be public, so it was recorded as COLLABORATOR, which is what an outside observer is shown when the membership is not", n, what)
-	}
-	if s.others > 0 {
-		t.Withheld(collector, "%d thread(s) somebody else opened carried a standing held through the organization that owns the repository. Whether that membership is public cannot be checked from here, so it was recorded as COLLABORATOR, which is what an outside observer is shown when it is not", s.others)
-	}
-}
-
 // orgListRead reports whether the report can be relied on for which
 // organizations the account lists publicly.
 //
@@ -488,10 +476,12 @@ func (a Access) Collect(ctx context.Context, t *Task) error {
 			// public list and the threads were read at different moments
 			// and one of them has moved.
 			t.Warn(a.Name(), "%d repository/repositories carried a standing held through the organization that owns them, MEMBER or OWNER, though that organization is not in the account's public organization list as this scan read it. The two readings disagree, so the weaker one was recorded: collaborator", n)
-		} else {
-			t.Withheld(a.Name(), "%d repository/repositories carried a standing held through the organization that owns them, MEMBER or OWNER, where the account does not list that organization publicly. That membership was visible only to the token running this scan: an outside observer is shown COLLABORATOR on the same threads, so it was recorded as collaborator, the access the public can see", n)
 		}
+		// With a token, nothing is said here. See accessTokenRule: a notice
+		// that fires only when a concealed membership was seen is itself
+		// the disclosure of one.
 	}
+
 	if !listRead && collaborators > 0 {
 		also := ""
 		if n := len(unlisted); n > 0 {
@@ -825,6 +815,13 @@ func (r *accessRepo) row(kinds map[string]string, public map[string]struct{}, li
 		}
 	}
 	note += ". The dates are those of the threads read: GitHub stamps today's standing on old threads too, so they do not say when access was given"
+	// Said on the row rather than as a warning on the report. A warning
+	// that fired only where a standing was replaced would appear exactly
+	// when a concealed membership exists, and a report of this tool is
+	// published at an address of its own: the warning would then tell a
+	// reader the one thing an outside observer cannot work out. On the row
+	// it is a constant, and says only how to read the standing.
+	note += ". The standing is the one an outside observer is shown: GitHub marks a concealed organization member MEMBER to a fellow member and COLLABORATOR to everybody else, so a standing held through an organization is kept here only where the account lists that organization publicly"
 
 	source := accessSearchSource
 	switch {

@@ -776,13 +776,20 @@ func TestIssuesMembershipOnlyTheTokenSeesIsNotRecorded(t *testing.T) {
 
 	// Three repositories of the account's own issues, counted once each
 	// however many issues they hold, and three issues of somebody else's.
-	if !hasWithheld(report, "issues", "in 3 repository/repositories the issues the account opened carried a standing held through the organization") {
-		t.Errorf("the account's replaced standing is not on record: %v", warningsOf(report, "issues"))
+	for _, w := range warningsOf(report, "issues") {
+		// A notice that fired only where a standing was replaced would
+		// appear exactly when a concealed membership exists, and say so
+		// by appearing. Nothing here may mention one.
+		for _, leak := range []string{"MEMBER", "OWNER", "membership", "replaced"} {
+			if strings.Contains(w, leak) {
+				t.Errorf("a notice says a standing was replaced: %q", w)
+			}
+		}
 	}
-	if !hasWithheld(report, "issues", "3 thread(s) somebody else opened carried a standing held through the organization") ||
-		!hasWithheld(report, "issues", "Whether that membership is public cannot be checked from here") {
-		t.Errorf("the replaced standing of other people is not on record: %v", warningsOf(report, "issues"))
-	}
+	// Somebody else's standing is replaced under the same rule, and the
+	// same notice covers it: a count of those would say that a concealed
+	// membership was seen, which is the thing an outside observer cannot
+	// work out for themselves.
 	for _, w := range report.Warnings {
 		if w.Kind == model.KindWithheld && (strings.Contains(w.Message, "acme-corp") || strings.Contains(w.Message, "a-friend")) {
 			t.Errorf("a notice names who it is about: %q", w.Message)

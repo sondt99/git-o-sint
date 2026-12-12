@@ -424,9 +424,15 @@ func TestPRMembershipOnlyTheTokenSeesIsNotRecorded(t *testing.T) {
 	if !reflect.DeepEqual(strip(inside.PRs), strip(outside.PRs)) {
 		t.Errorf("the rows differ with what the token was shown:\n inside: %+v\noutside: %+v", strip(inside.PRs), strip(outside.PRs))
 	}
-	if !hasWithheld(inside, "prs", "in 2 repository/repositories the pull requests carried a standing held through the organization that owns the repository") ||
-		!hasWithheld(inside, "prs", "recorded as COLLABORATOR, which is what an outside observer is shown when the membership is not") {
-		t.Errorf("the replaced standing is not on record: %v", inside.Warnings)
+	for _, w := range warningsOf(inside, "prs") {
+		// A notice that fired only where a standing was replaced would
+		// appear exactly when a concealed membership exists, and say so
+		// by appearing. Nothing here may mention one.
+		for _, leak := range []string{"MEMBER", "OWNER", "membership", "replaced"} {
+			if strings.Contains(w, leak) {
+				t.Errorf("a notice says a standing was replaced: %q", w)
+			}
+		}
 	}
 	for _, w := range inside.Warnings {
 		if strings.Contains(w.Message, "acme-corp") {
@@ -887,7 +893,14 @@ func TestPRHistoryRecordsTheStandingAsThePublicSeesIt(t *testing.T) {
 	if got := prStandings(report); !reflect.DeepEqual(got, want) {
 		t.Errorf("standings = %v, want %v", got, want)
 	}
-	if !hasWithheld(report, "prs", "in 1 repository/repositories the pull requests carried a standing held through the organization") {
-		t.Errorf("the replaced standing is not on record once, for the one repository: %v", warningsOf(report, "prs"))
+	for _, w := range warningsOf(report, "prs") {
+		// A notice that fired only where a standing was replaced would
+		// appear exactly when a concealed membership exists, and say so
+		// by appearing. Nothing here may mention one.
+		for _, leak := range []string{"MEMBER", "OWNER", "membership", "replaced"} {
+			if strings.Contains(w, leak) {
+				t.Errorf("a notice says a standing was replaced: %q", w)
+			}
+		}
 	}
 }
