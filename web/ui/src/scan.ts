@@ -7,7 +7,7 @@
 import { ScanCancelled, StepError } from "./api";
 import type { ScanProgress, StepResult } from "./api";
 import { num } from "./format";
-import type { QuotaBucket, Report } from "./types";
+import type { QuotaBucket, Report, Warning } from "./types";
 
 /* ------------------------------------------------------------- username --- */
 
@@ -130,6 +130,43 @@ export function found(collector: string, r: Report, anonymous: boolean): string 
   }
 }
 
+/* --------------------------------------------- the gap a stopped scan leaves --- */
+
+/**
+ * The gap written when the server's limit for visitors ends a scan part way.
+ * Every later step would be refused the same way, so this one gap stands for
+ * all of them and says how far the scan got.
+ */
+export function stoppedGap(done: number, total: number, reason: string): Warning {
+  return {
+    collector: "hosted",
+    kind: "gap",
+    message: `the scan stopped after ${done} of ${total} parts, so the rest is missing. ${reason}`,
+    at: new Date().toISOString(),
+  };
+}
+
+/**
+ * Reads back how far a scan got before the limit ended it, from the gap
+ * stoppedGap wrote. Null for any other remark.
+ *
+ * The report header counts the parts a scan lost to the allowance, and a
+ * report that was kept, or downloaded and opened again, has nothing left of
+ * the stop but these words. So the reader sits beside the writer, where the
+ * two cannot drift apart without a test noticing.
+ */
+export function stoppedAt(w: Warning): { done: number; total: number } | null {
+  if (w?.collector !== "hosted" || typeof w.message !== "string") return null;
+  const said = /^the scan stopped after (\d+) of (\d+) parts, so the rest is missing\./.exec(w.message);
+  if (!said) return null;
+  const done = Number(said[1]);
+  const total = Number(said[2]);
+  // A report is text somebody may have edited. A count that cannot be one is
+  // no count, rather than a number to do arithmetic with.
+  if (!Number.isSafeInteger(done) || !Number.isSafeInteger(total) || total === 0 || done > total) return null;
+  return { done, total };
+}
+
 /* ------------------------------------------------------- a scan in steps --- */
 
 /**
@@ -215,15 +252,7 @@ export async function scanInSteps(scan: StepScan): Promise<Report> {
       // step would be refused the same way, so the scan ends here with what
       // it has, and says once why the rest is missing.
       if (error instanceof StepError && error.code === "visitor_limit") {
-        report.warnings = [
-          ...(report.warnings ?? []),
-          {
-            collector: "hosted",
-            kind: "gap",
-            message: `the scan stopped after ${step} of ${names.length} parts, so the rest is missing. ${reason}`,
-            at: new Date().toISOString(),
-          },
-        ];
+        report.warnings = [...(report.warnings ?? []), stoppedGap(step, names.length, reason)];
         onProgress({ collector: name, message: "stopped: this server's limit for visitors was reached", done: step, total: names.length, error: true });
         break;
       }
