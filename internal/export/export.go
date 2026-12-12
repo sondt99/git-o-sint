@@ -915,6 +915,158 @@ func PackagesByRegistry(in []model.Package) []model.Package {
 	return out
 }
 
+/* ------------------------------------------- what GitHub says in passing --- */
+
+// The sections below are read off records that are about something else: the
+// standing GitHub prints on a comment, the authors a repository lists apart,
+// the key inside a signature. Each has a small vocabulary that is part of the
+// report format, and the words for it live here so the Markdown report, the
+// terminal and the server that is handed a report all read the same list.
+
+// standings is every standing an access row can record, with the words a
+// reader is given for it: a phrase for a sentence, and a short form for a
+// column of a table. The words for a collaborator stop at "has been given
+// access" because that is where GitHub's mark stops: measured, an outsider is
+// shown the same mark for an outside collaborator and for a member of the
+// owning organization who does not show the membership. So nothing here ever
+// calls a collaborator a member.
+var standings = []struct{ standing, words, short string }{
+	{model.StandingCollaborator, "has been given access", "given access"},
+	{model.StandingMember, "public member of the organization that owns it", "public member"},
+	{model.StandingOwner, "owns the repository", "owner"},
+}
+
+// KnownStanding reports whether s is one of the standings the report format
+// defines.
+func KnownStanding(s string) bool {
+	for _, known := range standings {
+		if known.standing == s {
+			return true
+		}
+	}
+	return false
+}
+
+// StandingWords says in words what a standing is. One this version does not
+// know is quoted and not passed off as one it does.
+func StandingWords(s string) string {
+	for _, known := range standings {
+		if known.standing == s {
+			return known.words
+		}
+	}
+	if strings.TrimSpace(s) == "" {
+		return "standing not recorded"
+	}
+	return fmt.Sprintf("unrecognised standing %q", s)
+}
+
+// StandingShort is StandingWords cut down to fit a column.
+func StandingShort(s string) string {
+	for _, known := range standings {
+		if known.standing == s {
+			return known.short
+		}
+	}
+	if strings.TrimSpace(s) == "" {
+		return "not recorded"
+	}
+	return fmt.Sprintf("%q", s)
+}
+
+// authorMatches is every reason an unlinked author is taken for the account
+// itself, with the words a reader is given for it.
+var authorMatches = []struct{ match, words string }{
+	{"name", "carries a name the account commits under"},
+	{"address", "an address already tied to it"},
+}
+
+// KnownMatch reports whether m is one of the reasons the report format
+// defines for taking an unlinked author for the account. The empty value is
+// not one of them: it is how a row says nothing ties it to the account.
+func KnownMatch(m string) bool {
+	for _, known := range authorMatches {
+		if known.match == m {
+			return true
+		}
+	}
+	return false
+}
+
+// MatchWords says in words why an unlinked author is taken for the account.
+func MatchWords(m string) string {
+	for _, known := range authorMatches {
+		if known.match == m {
+			return known.words
+		}
+	}
+	return fmt.Sprintf("unrecognised reason %q", m)
+}
+
+// signingWeb is the kind recorded for GitHub's own key. It is no key of the
+// account's: GitHub signs with it what is committed on its website.
+const signingWeb = "web"
+
+// signingKinds is every kind of key a signature can carry, with the name a
+// reader is shown for it.
+var signingKinds = []struct{ kind, label string }{
+	{"pgp", "PGP"},
+	{"ssh", "SSH"},
+	{"x509", "X.509"},
+	{signingWeb, "GitHub's own"},
+}
+
+// KnownSigningKind reports whether kind is one the report format defines.
+func KnownSigningKind(kind string) bool {
+	for _, known := range signingKinds {
+		if known.kind == kind {
+			return true
+		}
+	}
+	return false
+}
+
+// SigningKindLabel names a kind of signing key for a reader.
+func SigningKindLabel(kind string) string {
+	for _, known := range signingKinds {
+		if known.kind == kind {
+			return known.label
+		}
+	}
+	if strings.TrimSpace(kind) == "" {
+		return "kind not recorded"
+	}
+	return fmt.Sprintf("unrecognised kind %q", kind)
+}
+
+// codeKinds is every reason a file in somebody else's repository is listed,
+// in the order the groups are shown: a role the repository itself states,
+// then what may be a second account of the same person, then a plain credit.
+// The words live here so the Markdown report and the terminal say the same
+// thing about the same group.
+var codeKinds = []struct {
+	kind, title, meaning string
+	// lead is set when no row of the kind can be read as a finding.
+	lead bool
+}{
+	{kind: "codeowners", title: "Code owner",
+		meaning: "A CODEOWNERS file names the account, which makes it a required reviewer there: a maintainer role the repository itself states."},
+	{kind: "address", title: "One of its addresses in a file", lead: true,
+		meaning: "A file in somebody else's repository carries one of the account's addresses. That is a credit, a vendored copy of its work, or another account of the same person, and it cannot be told which from here: each row is a lead to check."},
+	{kind: "login", title: "Named in a file",
+		meaning: "An authors file or a manifest in somebody else's repository names the account: a credit that repository gives it."},
+}
+
+// KnownCodeKind reports whether kind is one the report format defines.
+func KnownCodeKind(kind string) bool {
+	for _, known := range codeKinds {
+		if known.kind == kind {
+			return true
+		}
+	}
+	return false
+}
+
 // Fact is one labelled value.
 type Fact struct{ Label, Value string }
 

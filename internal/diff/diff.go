@@ -85,6 +85,9 @@ type Result struct {
 	Discussions ThreadChanges   `json:"discussions"`
 	Extras      ExtrasChanges   `json:"extras"`
 
+	Access  AccessChanges  `json:"access"`
+	Signing SigningChanges `json:"signing_keys"`
+
 	Counters []CounterChange `json:"counters,omitempty"`
 }
 
@@ -323,7 +326,7 @@ type PresenceChanges struct {
 	Added   []PresenceRef `json:"added,omitempty"`
 	Removed []PresenceRef `json:"removed,omitempty"`
 	// BasisChanged holds the rows both scans saw on a different basis. It is
-	// the strongest finding this package can produce: a row that was a shared
+	// the strongest finding this section can produce: a row that was a shared
 	// name and is now a proof means the two accounts answer for each other,
 	// which is a different statement about the world than either scan alone.
 	BasisChanged []PresenceBasisChange `json:"basis_changed,omitempty"`
@@ -503,6 +506,108 @@ type CountChange struct {
 	Change int    `json:"change"`
 }
 
+// AccessChanges lists what changed in the repositories where GitHub marks the
+// account as standing above a contributor.
+//
+// A scan reads that mark off the threads and comments it holds, so a row can
+// come or go for two reasons that mean different things: the standing
+// changed, or the two scans read different threads. The lists are split along
+// that line wherever the scans hold what it takes to tell.
+type AccessChanges struct {
+	// NewUnlisted is kept apart from Added, and is the strongest finding
+	// this package can produce: a repository of an organization the account
+	// is newly marked as a collaborator in, while the organization does not
+	// list it among its members. That is how one notices that somebody has
+	// been let into a place that does not show them, and it must not be lost
+	// in a list of the account's own repositories.
+	NewUnlisted []AccessRef `json:"new_without_public_membership,omitempty"`
+	// Added holds every other row only the newer scan has.
+	Added []AccessRef `json:"added,omitempty"`
+	// StandingChanged holds the rows both scans have, with the account
+	// standing differently in each.
+	StandingChanged []AccessStandingChange `json:"standing_changed,omitempty"`
+	// Unmarked holds the rows only the older scan has for which the newer
+	// scan did read the account's standing in the repository, off a thread
+	// the account opened there, and found it no higher than a contributor.
+	// That is the mark itself having changed.
+	Unmarked []AccessRef `json:"no_longer_marked,omitempty"`
+	// Gone holds the other rows only the older scan has. The newer scan held
+	// nothing in the repository to read the standing from, so a row here is
+	// most likely the sample moving. It is never offered as access that
+	// ended.
+	Gone []AccessRef `json:"gone,omitempty"`
+}
+
+// AccessRef is one repository and the standing a scan found the account in.
+type AccessRef struct {
+	Repo     string `json:"repo"`
+	Owner    string `json:"owner,omitempty"`
+	Standing string `json:"standing"`
+	// OrgPublic keeps three answers apart. True and false are what the
+	// owner's public member list said. Nil is a list nobody checked, or an
+	// owner that is not an organization.
+	OrgPublic *bool     `json:"org_public,omitempty"`
+	Threads   int       `json:"threads,omitempty"`
+	FirstSeen time.Time `json:"first_seen,omitzero"`
+	LastSeen  time.Time `json:"last_seen,omitzero"`
+	// WasLower is set on a new row when the older scan read a thread the
+	// account opened in the repository and GitHub marked it no higher than a
+	// contributor then. The standing is then known to have risen between the
+	// two scans. Unset, the older scan held no such thread, and the row may
+	// be new only because the newer scan read further.
+	WasLower bool `json:"marked_lower_before,omitempty"`
+}
+
+// AccessStandingChange is one repository both scans list, with the account
+// standing differently in it each time: another mark, or the collaborator
+// mark both times and a different answer from the owner's public member list.
+type AccessStandingChange struct {
+	Repo  string `json:"repo"`
+	Owner string `json:"owner,omitempty"`
+	From  string `json:"from"`
+	To    string `json:"to"`
+	// FromOrgPublic and ToOrgPublic are what the owner's public member list
+	// said in each scan, nil where it was not checked.
+	FromOrgPublic *bool `json:"from_org_public,omitempty"`
+	ToOrgPublic   *bool `json:"to_org_public,omitempty"`
+}
+
+// SigningChanges lists what changed in the keys the account's commits were
+// signed with. The keys are read out of the signatures on the commits a scan
+// read, so this list follows that sample as well as the account.
+type SigningChanges struct {
+	// Unlisted is the finding: a key both scans read, which the profile
+	// listed in the older scan and does not list in the newer one. The
+	// account stopped showing a key it signs with.
+	Unlisted []SigningKeyRef `json:"listing_dropped,omitempty"`
+	// Listed is the same change the other way round. It means the opposite,
+	// a key the account already signed with has been put on its profile, so
+	// the two are never one list.
+	Listed []SigningKeyRef `json:"listing_gained,omitempty"`
+	// Added holds the keys of the account's that only the newer scan read.
+	Added []SigningKeyRef `json:"added,omitempty"`
+	// Web holds GitHub's own key when only the newer scan read it. It is
+	// kept out of Added because it is no key of the account's: GitHub signs
+	// with it what is committed on its website.
+	Web []SigningKeyRef `json:"github_own_key,omitempty"`
+	// Gone counts the keys only the older scan read. They are counted and
+	// not listed: a key leaves the list when the commits signed with it fall
+	// outside what the newer scan read, which is not a key given up.
+	Gone int `json:"no_longer_seen,omitempty"`
+}
+
+// SigningKeyRef is one key read out of commit signatures.
+type SigningKeyRef struct {
+	Kind      string    `json:"kind"`
+	Key       string    `json:"key"`
+	Commits   int       `json:"commits,omitempty"`
+	FirstUsed time.Time `json:"first_used,omitzero"`
+	LastUsed  time.Time `json:"last_used,omitzero"`
+	// Listed says whether the account's profile lists the key. Nil means
+	// that could not be checked, which is neither answer.
+	Listed *bool `json:"listed,omitempty"`
+}
+
 // CounterChange is one summary counter with a different value in each scan.
 type CounterChange struct {
 	Collector string `json:"collector,omitempty"`
@@ -611,6 +716,20 @@ var (
 	unitDiscussions = unit{id: "discussions", label: "discussions taken part in", collector: "discussions"}
 	unitExtras      = unit{id: "extras", label: "the account's own profile extras", collector: "declared",
 		claim: "no changes are claimed for them"}
+
+	// The two below are read off records that are about something else: the
+	// standing GitHub prints on a thread, and the key inside a commit's
+	// signature. What a scan holds of them follows which threads and commits
+	// it read, and the comparison of each is built around that.
+	unitAccess = unit{id: "access", label: "repository access marks", collector: "access",
+		claim: "no arrival, departure or change of standing is claimed for them"}
+	// Signing keys are summarised by the commits collector, and the unit
+	// names no collector on purpose. Whether a scan read signatures at all is
+	// read off its commits, which is firmer evidence than any warning, and a
+	// warning from the commits collector is about which repositories were
+	// walked: see signaturesUnread.
+	unitSigning = unit{id: "signing_keys", label: "signing keys",
+		claim: "no new key and no change in what the profile lists is claimed for them"}
 )
 
 // presenceFillers are the collectors that write into the elsewhere section.
@@ -630,14 +749,29 @@ var presenceFillers = []string{"elsewhere", "declared", "packages"}
 // proof elsewhere or a rewritten branch, somewhere inside it. Both sections
 // are in each scan in full: `gosint show <run>`.
 //
+// The daily contribution calendar (calendar) and the tallies of what the
+// accounts around this one say about themselves (circle) are left out for the
+// same reason. The calendar gains a day every day, so two scans a week apart
+// differ in seven rows that say only that a week went by. A tally moves
+// whenever any followed account or follower edits its own profile, which is a
+// change in somebody else, and both lists are read in part for an account with
+// many of either.
+//
 // Pages elsewhere that link to the account (web_mentions) are not compared
-// either. Nothing was asked of them yet, and the footer of the Markdown says
-// so rather than leaving a reader to assume they were looked at.
+// either, and neither are the commit authors GitHub ties to no account
+// (unlinked_authors), deployments, star lists or the files in other people's
+// repositories that name the account (code_mentions). Nothing was asked of
+// them yet, and the footer of the Markdown says so rather than leaving a
+// reader to assume they were looked at. Each of them is a capped read as
+// well: a repository's unlinked authors and its deployments are asked of a
+// capped number of repositories, and code search returns a capped sample, so
+// a comparison of any of them has to be built around that the way the access
+// section is, and not added as a plain list of arrivals and departures.
 
 // watched lists, in pipeline order, the collectors whose warnings bear on
 // something this package compares.
 var watched = []string{"profile", "orgs", "repos", "contribs", "commits", "prs", "advisories", "emails",
-	"mentions", "discussions", "issues", "removed", "declared", "elsewhere", "packages", "web", "relations"}
+	"mentions", "discussions", "issues", "access", "removed", "declared", "elsewhere", "packages", "web", "relations"}
 
 // reducers are the warning sources that speak for a whole scan and not for
 // one collector.
@@ -693,10 +827,11 @@ type reason struct {
 func (r reason) none() bool { return r.text == "" }
 
 // why finds the reason for one collector's section. structural is a reason
-// the caller read off the data itself.
+// the caller read off the data itself. A unit that names no collector has no
+// warnings of its own to consult, so only the other reasons apply to it.
 func (s *scan) why(collector, structural string) reason {
 	switch {
-	case len(s.gaps[collector]) > 0:
+	case collector != "" && len(s.gaps[collector]) > 0:
 		return reason{text: "the " + collector + " collector reported a gap", collector: true}
 	case s.r.Profile == nil:
 		// The runner stores a scan that died in the profile collector as a
@@ -779,10 +914,12 @@ func Compare(from, to *model.Report) Result {
 	c.plans()
 	c.repos()
 	c.orgs()
+	c.access()
 	c.res.Advisories.Added, c.res.Advisories.Removed = presence(c, unitAdvisories, from.Advisories, to.Advisories, advisoryKey, advisoryRef)
 	c.res.Emails.Added, c.res.Emails.Removed = presence(c, unitEmails, from.Emails, to.Emails, emailKey, emailRef)
 	c.res.Identities.Added, c.res.Identities.Removed = presence(c, unitIdentities, from.Identities, to.Identities, identityKey, identityRef)
 	c.res.Keys.Added, c.res.Keys.Removed = presence(c, unitKeys, from.Keys, to.Keys, keyKey, keyRef)
+	c.signing()
 	c.relations()
 	c.contributions()
 	c.elsewhere()
@@ -1346,11 +1483,11 @@ func notRun(r *model.Report, collectors ...string) string {
 
 // elsewhere compares the accounts and pages outside GitHub.
 //
-// This is where the strongest finding in a comparison lives. An account that
-// was tied to this one by a shared name and is now tied to it by a proof is
-// not one more row: it is a lead that has become a fact. The reverse, a proof
-// that has stopped verifying, is worth as much and means the opposite, so the
-// two are never put in one list.
+// This is where the strongest finding about an account elsewhere lives. An
+// account that was tied to this one by a shared name and is now tied to it by
+// a proof is not one more row: it is a lead that has become a fact. The
+// reverse, a proof that has stopped verifying, is worth as much and means the
+// opposite, so the two are never put in one list.
 func (c *comparer) elsewhere() {
 	from, to := c.from.r.Presence, c.to.r.Presence
 	if len(from)+len(to) == 0 {
@@ -1669,6 +1806,230 @@ func listDiff(from, to []string) (added, removed []string) {
 		}
 	}
 	return added, removed
+}
+
+// access compares the repositories where GitHub marks the account as standing
+// above a contributor.
+//
+// The comparison rests on two things about that mark. A scan reads it off the
+// threads and comments it holds, which are capped lists, so a row can be
+// missing from a scan that only did not reach the thread. And, measured
+// before this was written, the mark is the author's standing at the moment it
+// is read and not at the moment the thread was written: threads of the same
+// month in one repository read MEMBER for an account that is a member today
+// and CONTRIBUTOR for maintainers who have left since. So a thread the
+// account opened, read by a scan, says where the account stood in that
+// repository when that scan ran.
+//
+// That settles whether a row that came or went is the standing changing or
+// the sample moving. The scan that lacks the row is asked whether it read a
+// thread the account opened in the same repository. A mark above a
+// contributor there means it saw the standing, and the row is no news. A
+// lower mark means the standing really differs. No thread at all means
+// nothing can be said beyond the row itself, and nothing is.
+func (c *comparer) access() {
+	from, to := c.from.r.Access, c.to.r.Access
+	if len(from)+len(to) == 0 {
+		// Neither scan found the account standing above a contributor
+		// anywhere, or neither looked. A line about a section neither holds
+		// would be in every comparison of scans from before the collector.
+		return
+	}
+	cov := c.cover(unitAccess, len(from), len(to), notRun(c.from.r, "access"), notRun(c.to.r, "access"))
+	if !cov.both() {
+		c.verdict(unitAccess, false, false, "")
+		return
+	}
+	a, b := keyed(from, accessKey), keyed(to, accessKey)
+	gone, fresh, kept := split(a, b)
+	before, after := threadMarks(c.from.r), threadMarks(c.to.r)
+	out := &c.res.Access
+	for _, k := range fresh {
+		ref := accessRef(b[k])
+		switch before[k] {
+		case markAbove:
+			// The older scan read the mark itself and listed no row for it,
+			// so the standing is not new, whatever kept the row out.
+			continue
+		case markBelow:
+			ref.WasLower = true
+		}
+		if unlisted(b[k]) {
+			out.NewUnlisted = append(out.NewUnlisted, ref)
+		} else {
+			out.Added = append(out.Added, ref)
+		}
+	}
+	for _, k := range gone {
+		switch after[k] {
+		case markAbove:
+			// The newer scan still reads the mark on a thread of its own, so
+			// the standing is still there and only the row is missing.
+		case markBelow:
+			out.Unmarked = append(out.Unmarked, accessRef(a[k]))
+		default:
+			out.Gone = append(out.Gone, accessRef(a[k]))
+		}
+	}
+	for _, k := range kept {
+		was, is := a[k], b[k]
+		// A standing one scan did not record is not a standing that moved.
+		if strings.TrimSpace(was.Standing) == "" || strings.TrimSpace(is.Standing) == "" {
+			continue
+		}
+		moved := !strings.EqualFold(was.Standing, is.Standing)
+		// The collaborator mark both times, with the owner's public member
+		// list answering differently, is a change as well. That answer is
+		// what makes a row access with no public membership, which the
+		// report of the newer scan leads with, so a comparison that called
+		// the two rows identical would contradict the reports it compares. A
+		// list either scan did not check is not a list that changed its
+		// answer.
+		relisted := !moved && isCollaborator(is.Standing) &&
+			was.OrgPublic != nil && is.OrgPublic != nil && *was.OrgPublic != *is.OrgPublic
+		if !moved && !relisted {
+			continue
+		}
+		out.StandingChanged = append(out.StandingChanged, AccessStandingChange{
+			Repo: is.Repo, Owner: is.Owner, From: was.Standing, To: is.Standing,
+			FromOrgPublic: copyBool(was.OrgPublic), ToOrgPublic: copyBool(is.OrgPublic),
+		})
+	}
+	c.verdict(unitAccess, true,
+		len(out.NewUnlisted)+len(out.Added)+len(out.StandingChanged)+len(out.Unmarked)+len(out.Gone) > 0, "")
+}
+
+// What a scan's own threads say about the account's standing in one
+// repository. The zero value is a scan that read nothing there.
+const (
+	markUnread = iota
+	markBelow
+	markAbove
+)
+
+// threadMarks reads, per repository, the standing GitHub printed on the
+// threads the account itself opened: its pull requests, and the issues it
+// opened. An issue it only commented in carries the standing of whoever
+// opened it, which says nothing about the account.
+//
+// One mark above a contributor settles a repository: the scan saw the account
+// standing there. Failing that, a mark at or below a contributor says the
+// scan looked and found it standing no higher.
+func threadMarks(r *model.Report) map[string]int {
+	out := make(map[string]int)
+	note := func(repo, association string) {
+		k := strings.ToLower(strings.TrimSpace(repo))
+		if level := markLevel(association); k != "" && level > out[k] {
+			out[k] = level
+		}
+	}
+	for _, p := range r.PRs {
+		note(p.Repo, p.Association)
+	}
+	for _, i := range r.Issues {
+		if strings.EqualFold(i.Role, "opened") {
+			note(i.Repo, i.Association)
+		}
+	}
+	return out
+}
+
+// markLevel sorts GitHub's words for an author's standing into the two sides
+// of the line an access row is drawn at. A thread that carries no word, or
+// one this version does not know, settles nothing: only a word GitHub is
+// known to use may be the grounds for saying a standing changed.
+func markLevel(association string) int {
+	switch strings.ToUpper(strings.TrimSpace(association)) {
+	case "OWNER", "MEMBER", "COLLABORATOR":
+		return markAbove
+	case "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER", "NONE":
+		return markBelow
+	}
+	return markUnread
+}
+
+// signing compares the keys read out of the signatures on the account's
+// commits.
+//
+// Little is claimed here, on purpose. The keys follow the commits a scan
+// read, so a key arriving or leaving is the sample as often as it is the
+// account. The one change that does not depend on the sample is what the
+// profile says about a key both scans read: listed then and not listed now is
+// the account no longer showing a key its commits are signed with.
+func (c *comparer) signing() {
+	from, to := c.from.r.Signing, c.to.r.Signing
+	if len(from)+len(to) == 0 {
+		// Most accounts sign nothing, and a scan from before signatures were
+		// read holds no key either way.
+		return
+	}
+	cov := c.cover(unitSigning, len(from), len(to), signaturesUnread(c.from.r), signaturesUnread(c.to.r))
+	if !cov.both() {
+		c.verdict(unitSigning, false, false, "")
+		return
+	}
+	a, b := keyed(from, signingKey), keyed(to, signingKey)
+	gone, fresh, kept := split(a, b)
+	out := &c.res.Signing
+	for _, k := range fresh {
+		if isWebKey(b[k]) {
+			out.Web = append(out.Web, signingRef(b[k]))
+		} else {
+			out.Added = append(out.Added, signingRef(b[k]))
+		}
+	}
+	// Counted, and offered as nothing more: see SigningChanges.Gone.
+	out.Gone = len(gone)
+	for _, k := range kept {
+		was, is := a[k], b[k]
+		// GitHub's own key is on nobody's profile, so there is no listing of
+		// it to change. And a listing either scan could not check is not a
+		// listing that changed: nil is neither answer.
+		if isWebKey(is) || was.Listed == nil || is.Listed == nil || *was.Listed == *is.Listed {
+			continue
+		}
+		if *is.Listed {
+			out.Listed = append(out.Listed, signingRef(is))
+		} else {
+			out.Unlisted = append(out.Unlisted, signingRef(is))
+		}
+	}
+	c.verdict(unitSigning, true, len(out.Unlisted)+len(out.Listed)+len(out.Added)+len(out.Web)+out.Gone > 0, "")
+}
+
+// signaturesUnread gives the reason a scan could not hold a signing key, read
+// off the scan itself.
+//
+// The plan cannot settle this the way it does for the other young sections.
+// Keys are summarised by the commits collector, which is far older than the
+// reading of signatures: a report stored before that ran the collector, names
+// it in its plan, and holds no key because nobody looked. Read as a
+// measurement, that emptiness would make every key in a newer scan a new one.
+//
+// The commits say whether anybody looked. A scan that read signatures leaves
+// a trace on them: the kind and the key on a signed commit, and GitHub's
+// verdict on every commit it examined, "unsigned" among them. A scan whose
+// commits carry none of the three never read a signature: it was stored
+// before they were read, or its commits come from search, which returns
+// neither (only the walk of a repository's own commits does). A scan with no
+// commits had nothing to read one out of.
+//
+// The warnings of the commits collector are deliberately not asked. They say
+// which repositories were walked. That bends a list of keys whether it is
+// empty or not, and drift is where the reader is shown it.
+func signaturesUnread(r *model.Report) string {
+	if why := notRun(r, "commits"); why != "" {
+		return why
+	}
+	if len(r.Commits) == 0 {
+		return "it holds no commits to read signatures out of"
+	}
+	for _, c := range r.Commits {
+		if c.SigKind != "" || c.SigKey != "" || c.SigReason != "" {
+			return ""
+		}
+	}
+	return "none of its commits records a signature or GitHub's verdict on one: it predates their reading, or its commits come from search, which returns neither"
 }
 
 // feeders looks at the sections this package never itemises but that other
@@ -2177,6 +2538,64 @@ func discussionKey(d model.Discussion) string { return threadKey(d.Repo, d.Numbe
 
 func discussionRef(d model.Discussion) ThreadRef {
 	return ThreadRef{Repo: d.Repo, Number: d.Number, Title: d.Title, Kind: d.Role, Author: d.Author}
+}
+
+// accessKey is the repository, without case, the way threadMarks names one:
+// the two are looked up in each other.
+func accessKey(a model.Access) string { return strings.ToLower(strings.TrimSpace(a.Repo)) }
+
+func accessRef(a model.Access) AccessRef {
+	return AccessRef{
+		Repo: a.Repo, Owner: a.Owner, Standing: a.Standing, OrgPublic: copyBool(a.OrgPublic),
+		Threads: a.Threads, FirstSeen: a.FirstSeen, LastSeen: a.LastSeen,
+	}
+}
+
+func isCollaborator(standing string) bool {
+	return strings.EqualFold(strings.TrimSpace(standing), model.StandingCollaborator)
+}
+
+// unlisted reports the row that is the finding: the collaborator mark in a
+// repository whose owner's public member list was checked and does not hold
+// the account. A list nobody checked is not a list the account is missing
+// from, and an owner that is not an organization has no list at all.
+func unlisted(a model.Access) bool {
+	return isCollaborator(a.Standing) && a.OrgPublic != nil && !*a.OrgPublic
+}
+
+// copyBool keeps a result from pointing into the report it was read from.
+func copyBool(v *bool) *bool {
+	if v == nil {
+		return nil
+	}
+	b := *v
+	return &b
+}
+
+// signingKey is the kind and the key. A PGP key id is hex, which is printed
+// in either case, so keys are compared without it. An SSH fingerprint is
+// base64, where case carries meaning, and it is lowered all the same: two
+// fingerprints of one account that differ only in case do not happen, and one
+// rule is easier to keep right than two.
+func signingKey(k model.SigningKey) string {
+	key := strings.ToLower(strings.TrimSpace(k.Key))
+	if key == "" {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(k.Kind)) + "\x00" + key
+}
+
+func signingRef(k model.SigningKey) SigningKeyRef {
+	return SigningKeyRef{
+		Kind: k.Kind, Key: k.Key, Commits: k.Commits,
+		FirstUsed: k.FirstUsed, LastUsed: k.LastUsed, Listed: copyBool(k.Listed),
+	}
+}
+
+// isWebKey reports GitHub's own key, which signs what is committed on its
+// website. It is recorded beside the account's keys and is not one of them.
+func isWebKey(k model.SigningKey) bool {
+	return strings.EqualFold(strings.TrimSpace(k.Kind), "web")
 }
 
 func byYear(years []model.ContribYear) map[int]model.ContribYear {
