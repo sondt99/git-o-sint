@@ -699,21 +699,8 @@ func Render(w http.ResponseWriter, r *http.Request) {
 // Meta tells the front end which mode it is talking to. The local server
 // reports "local" and streams progress over server sent events; a hosted
 // deployment reports "hosted", runs a bounded scan and returns one JSON body.
-func Meta(w http.ResponseWriter, _ *http.Request) {
-	setHeaders(w)
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"mode":         "hosted",
-		"collectors":   scan.Names(),
-		"deep":         false,
-		"server_token": os.Getenv("GITHUB_TOKEN") != "",
-		"anonymous_ok": true,
-		// The page runs the scan one collector at a time when this is set.
-		"steps": true,
-		// The page offers the repository history form when this is set.
-		"repo_history":   true,
-		"max_duration_s": int(PlatformLimit().Seconds()),
-		"notice": "Hosted scans are bounded by the server's time limit. Commit and pull request " +
-			"history come from a search sample here. Run the command line tool for a complete scan.",
-	})
+// Meta says what this deployment can do, and what it has left. The body is
+// built in allowance.go, beside the measurement it rests on.
+func Meta(w http.ResponseWriter, r *http.Request) {
+	writeMeta(w, r)
 }
