@@ -886,6 +886,81 @@ type RepoAddress struct {
 	Last    time.Time `json:"last"`
 }
 
+// The three things a fork can be, and there is no fourth. A fork that was
+// looked at and held nothing is ForkSame; a fork nothing could be read about
+// is ForkUnknown and never ForkSame, because an absent answer and an empty
+// one are the two readings this section exists to keep apart.
+const (
+	// ForkAhead means the fork holds commits its parent does not.
+	ForkAhead = "ahead"
+	// ForkSame means every branch the fork has now is already in the parent.
+	ForkSame = "same"
+	// ForkUnknown means the comparison could not be made, in whole or on some
+	// of the fork's branches. Fork.Reason says what GitHub gave as the cause.
+	ForkUnknown = "unknown"
+)
+
+// ForkBranch is one branch of a fork that holds commits the parent's default
+// branch does not.
+type ForkBranch struct {
+	Name string `json:"name"`
+	// Ahead is GitHub's own count of the commits this branch holds and the
+	// parent does not. It is a comparison and not a listing: asking a fork
+	// for its commits returns the parent's history too.
+	Ahead int `json:"ahead"`
+	// Listed is how many of those commits were read and attributed. It is
+	// below Ahead on a branch longer than one page, and then ByTarget is a
+	// floor rather than a total.
+	Listed int `json:"listed"`
+	// ByTarget is how many of the listed commits GitHub attributes to the
+	// account being scanned. The rest are other people's: a fork keeps
+	// whatever its owner pulled in, and branches the parent later deleted
+	// stay on the fork with their original authors.
+	ByTarget int `json:"by_target"`
+	// Unrelated marks a branch sharing no commit at all with the parent's
+	// default branch, which GitHub refuses to compare ("No common ancestor").
+	// Every commit on it is the fork's own; how many was not counted, so
+	// Ahead stays zero and the branch adds nothing to the fork's totals.
+	Unrelated bool `json:"unrelated,omitempty"`
+	// URL is the comparison itself, for a reader to open.
+	URL string `json:"url,omitempty"`
+}
+
+// Fork is one of the account's own forks, set against the repository it was
+// forked from.
+//
+// A fork is the one place the contribution calendar cannot see: GitHub does
+// not count a commit made in a fork until it is merged into the parent, so a
+// fork holding unmerged work has no row in the per repository contribution
+// counts, is never a candidate for the commit walk, and was until now shown
+// in the inventory with nothing beside it, which reads as a fork nobody ever
+// touched. This section says which of those readings is true.
+type Fork struct {
+	Repo   string `json:"repo"`
+	Parent string `json:"parent,omitempty"`
+	// ParentDefault is the branch of the parent every branch of the fork was
+	// compared against.
+	ParentDefault string `json:"parent_default_branch,omitempty"`
+	// State is ForkAhead, ForkSame or ForkUnknown.
+	State string `json:"state"`
+	// Reason says why, in GitHub's words where GitHub gave any. It is set
+	// only when State is ForkUnknown.
+	Reason string `json:"reason,omitempty"`
+	// BranchesSeen is how many branches the fork had when it was looked at,
+	// and BranchesChecked how many of those a comparison answered for. They
+	// differ when a cap or a failure stopped the walk, and then the fork
+	// cannot be called ForkSame.
+	BranchesSeen    int `json:"branches_seen"`
+	BranchesChecked int `json:"branches_checked"`
+	// Branches are the ones holding something the parent does not. Empty with
+	// State ForkSame is a measurement; empty with ForkUnknown is not.
+	Branches []ForkBranch `json:"branches,omitempty"`
+	// Ahead and ByTarget add up the branches above.
+	Ahead    int        `json:"ahead"`
+	ByTarget int        `json:"by_target"`
+	Prov     Provenance `json:"_prov"`
+}
+
 // Report is the complete result of one scan.
 type Report struct {
 	// Schema is the SchemaVersion the report was written at. Zero means it
@@ -932,6 +1007,7 @@ type Report struct {
 	Deployments  []Deployment       `json:"deployments,omitempty"`
 	StarLists    []StarList         `json:"star_lists,omitempty"`
 	CodeMentions []CodeMention      `json:"code_mentions,omitempty"`
+	Forks        []Fork             `json:"forks,omitempty"`
 	Gists        []Gist             `json:"gists,omitempty"`
 	Stats        []Stat             `json:"stats,omitempty"`
 	Warnings     []Warning          `json:"warnings,omitempty"`
