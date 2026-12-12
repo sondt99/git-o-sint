@@ -132,6 +132,10 @@ type Options struct {
 	// is read by the stars collector, so it does nothing while StarPages is
 	// zero and that collector is off.
 	StarLists bool `json:"star_lists"`
+	// ForkRepos caps how many of the account's own forks are compared with
+	// the repositories they were forked from. GraphQL, so a scan with no
+	// token compares none. 0 turns the collector off.
+	ForkRepos int `json:"fork_repos"`
 }
 
 // Anonymous returns the options clamped to what GitHub allows a caller with
@@ -183,6 +187,13 @@ func (o Options) Anonymous() Options {
 	o.AccessCommentPages = 0
 	o.CirclePages = 0
 	o.CodeSearches = 0
+	// Comparing a fork with its parent is GraphQL, which an anonymous caller
+	// is answered 403 for. Doing it over REST instead is one core request per
+	// branch per fork, and sixty an hour is the whole allowance a deployment
+	// shares between every visitor, of which a scan already spends about 28.
+	// Checking one branch of one fork would cost that and answer almost
+	// nothing, so the collector is off and says what it left unchecked.
+	o.ForkRepos = 0
 	// Reviews are GraphQL only, which an anonymous caller does not have.
 	o.ReviewYears = 0
 	return o
@@ -229,6 +240,7 @@ func DefaultOptions() Options {
 		CirclePages:        2,
 		CodeSearches:       6,
 		StarLists:          true,
+		ForkRepos:          25,
 	}
 }
 
@@ -724,6 +736,12 @@ func (t *Task) SetCodeMentions(v []model.CodeMention) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.report.CodeMentions = v
+}
+
+func (t *Task) SetForks(v []model.Fork) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.report.Forks = v
 }
 
 // SnapshotIssues returns the issues found so far.
