@@ -592,6 +592,26 @@ export interface StoredScanList {
 
 export type Mode = "local" | "hosted";
 
+/**
+ * What a hosted deployment has left of its own GitHub allowance, as the meta
+ * route measures it. It mirrors hosted.Allowance on the Go side.
+ *
+ * The count that matters is `scans`: a request count means nothing to a
+ * reader, so the server turns it into whole scans, rounded down.
+ */
+export interface Allowance {
+  /** How many full scans the remaining requests would cover. */
+  scans: number;
+  /** The request count that was worked out from. */
+  requests: number;
+  /** The whole allowance for the hour. */
+  limit: number;
+  /** When GitHub refills it. The year 1 when GitHub did not say. */
+  reset_at: string;
+  /** True when everybody using the deployment spends this same allowance. */
+  shared: boolean;
+}
+
 export interface Meta {
   mode: Mode;
   version?: string;
@@ -607,6 +627,13 @@ export interface Meta {
   max_duration_s?: number;
   notice?: string;
   whoami?: string;
+  /**
+   * What the deployment has left, absent when the server could not measure
+   * it. Typed as unknown on purpose: the page prints a number out of this
+   * before any scan runs, so it is read through allowanceOf in allowance.ts,
+   * which refuses anything that is not a count, and never straight from here.
+   */
+  allowance?: unknown;
 }
 
 export interface QuotaBucket {

@@ -135,16 +135,42 @@ function isMoment(value: string | undefined): boolean {
 }
 
 /**
+ * A timestamp as the server writes one, in milliseconds. Null when it is
+ * missing, is not a date, or is the year 1 that means "never": whoever counts
+ * from a moment has to be told there is none, and not handed the year 1 to
+ * count from. It takes anything, because some of what it is asked about is an
+ * answer the page has not checked yet.
+ */
+export function instant(value: unknown): number | null {
+  // Only a real timestamp. Date reads far more than that: handed "x 1" it
+  // answers with the first of January 2001.
+  if (typeof value !== "string" || !isMoment(value)) return null;
+  const ms = new Date(value).getTime();
+  return Number.isNaN(ms) ? null : ms;
+}
+
+/**
  * A moment as a date and time on the reader's own clock, for listing scans.
  * Empty when the value is missing or is not a date.
  */
 export function when(value: string | undefined): string {
-  // Only a real timestamp. Date reads far more than that: handed "x 1" it
-  // answers with the first of January 2001.
-  if (!isMoment(value)) return "";
-  const at = new Date(value as string);
+  const ms = instant(value);
+  if (ms === null) return "";
+  return new Date(ms).toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short" });
+}
+
+/**
+ * The hour and minute of a moment on the reader's own clock, written the way
+ * `when` writes them. For a moment near enough that its date goes without
+ * saying. Empty for a number that is not a moment.
+ */
+export function timeOfDay(ms: number): string {
+  if (!Number.isFinite(ms)) return "";
+  const at = new Date(ms);
   if (Number.isNaN(at.getTime())) return "";
-  return at.toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short" });
+  // The hour cycle is named outright, so that midnight reading 00:05 and not
+  // 24:05 or 12:05 does not rest on what an engine picks for the locale.
+  return at.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
 }
 
 /** Elapsed time as minutes and seconds. */

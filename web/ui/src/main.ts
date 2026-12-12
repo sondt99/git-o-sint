@@ -22,6 +22,8 @@ import {
   storeToken,
 } from "./api";
 import type { ScanProgress } from "./api";
+import { allowanceView, ranOut, ranOutNote, watchAllowance } from "./allowance";
+import type { AllowanceState, AllowanceWatch } from "./allowance";
 import { clock, duration, escapeHtml, num, when } from "./format";
 import { renderMarkdown } from "./markdown";
 import { wireCharts } from "./charts";
@@ -58,6 +60,14 @@ interface State {
   stored: StoredScan | null;
   /** The account asked for at /{login} that this deployment holds nothing for. */
   missing: string;
+  /**
+   * True when the report on screen was scanned in this browser, just now,
+   * with no token of the visitor's own. That scan spent the deployment's
+   * allowance, which is the one this page is told about, so only then can the
+   * report's header say whose allowance ran out and when it comes back. A
+   * report that was kept, or opened again later, leaves it false.
+   */
+  ranHere: boolean;
 }
 
 const state: State = {
@@ -74,6 +84,7 @@ const state: State = {
   changes: null,
   stored: null,
   missing: "",
+  ranHere: false,
 };
 
 /** The key of the pane that shows what changed. It is not a report section. */
@@ -86,6 +97,13 @@ const layout = (): Layout => (narrow.matches ? "entries" : "table");
 let cancelScan: (() => void) | null = null;
 let ticker: number | undefined;
 
+/**
+ * What the deployment has left of its own allowance, read again while it is
+ * on screen. Null on a local server, which has no allowance of its own to
+ * share out, and until the first answer of the meta route is in.
+ */
+let watch: AllowanceWatch | null = null;
+
 const byId = <T extends HTMLElement>(id: string): T | null =>
   document.getElementById(id) as T | null;
 
@@ -93,8 +111,14 @@ function hosted(): boolean {
   return state.meta.mode === "hosted";
 }
 
+/**
+ * Every hosted page offers the token field, also one whose deployment has a
+ * token of its own. That token's allowance is still one bucket for everybody,
+ * and the server tells a visitor who has used their share of it to scan with
+ * their own. Without the field that advice led nowhere.
+ */
 function asksForToken(): boolean {
-  return hosted() && !state.meta.server_token;
+  return hosted();
 }
 
 function modeLine(): string {
@@ -129,22 +153,39 @@ function mountCover(): void {
   setRobots(false);
   const saved = loadToken();
 
+  // On a hosted page the token is the ordinary way in and not an extra: the
+  // deployment's own allowance was measured at about two scans an hour for
+  // everybody together. So the field sits inside the form, ahead of the
+  // button, and what the deployment has left is said right above it, where a
+  // visitor reads it before they start and not after.
   const tokenBlock = asksForToken()
-    ? `<div class="mt-9 grid max-w-[36rem] gap-2.5">
-        <label for="pat" class="text-sm font-medium">GitHub token <span class="font-normal text-ink-soft">optional</span></label>
+    ? `<div class="mt-4 grid max-w-[36rem] gap-2.5">
+        <div id="allowance" class="mb-1.5" hidden></div>
+        <label for="pat" class="text-sm font-medium">GitHub token
+          <span class="font-normal text-ink-soft">so a scan spends your own allowance and not this deployment's</span></label>
         <input id="pat" type="password" autocomplete="off" autocapitalize="off" spellcheck="false"
+          aria-describedby="allowance token-help"
           class="field data w-full" placeholder="Paste a token for a full scan" value="${escapeHtml(saved.token)}">
         <label class="flex items-center gap-2.5 py-1 text-sm text-ink-soft">
           <input id="remember" type="checkbox" class="size-4 accent-signal"${saved.remembered ? " checked" : ""}>
           Keep it on this device
         </label>
-        <p class="text-sm leading-relaxed text-ink-soft">
-          Without one the scan still runs, on what GitHub allows anyone: 60 requests an hour and no
-          contribution history. <a class="link" target="_blank" rel="noreferrer noopener"
-          href="https://github.com/settings/tokens/new?description=gosint">Create a token with no scopes ticked</a>
-          to lift that. It travels with each request and is never stored on the server.
-        </p>
       </div>`
+    : "";
+
+  // What happens without a token, said after the button and not in place of
+  // it: that way in is still there, and it works while scans are left.
+  const tokenHelp = asksForToken()
+    ? `<p id="token-help" class="mt-6 max-w-[36rem] text-sm leading-relaxed text-ink-soft">
+        ${
+          state.meta.server_token
+            ? "Without a token of your own a scan runs on this deployment's, whose allowance everybody using this page shares."
+            : "Without a token a scan still runs while this deployment has scans left, on what GitHub allows anyone: 60 requests an hour for everybody here together, and no contribution history."
+        }
+        <a class="link" target="_blank" rel="noreferrer noopener"
+          href="https://github.com/settings/tokens/new?description=gosint">Create a token with no scopes ticked</a>
+        to scan on your own allowance. It travels with each request and is never stored on the server.
+      </p>`
     : "";
 
   const depthBlock = hosted()
@@ -204,9 +245,10 @@ function mountCover(): void {
         </div>
         <p id="target-help" class="mt-2.5 min-h-5 text-sm text-alert" role="alert"></p>
 
-        <button type="submit" class="btn btn-primary mt-3 px-5 text-[0.9375rem]">Start scan</button>
-        ${depthBlock}
         ${tokenBlock}
+        <button id="start" type="submit" class="btn btn-primary ${asksForToken() ? "mt-6" : "mt-3"} px-5 text-[0.9375rem]">Start scan</button>
+        ${depthBlock}
+        ${tokenHelp}
       </form>
 
       ${
@@ -244,12 +286,102 @@ function mountCover(): void {
       if (help) help.textContent = "";
     });
   }
+  const pat = byId<HTMLInputElement>("pat");
+  // Typing a token, or taking it out again, changes whose allowance a scan
+  // would spend, so the line above the field follows every keystroke.
+  pat?.addEventListener("input", () => drawAllowance());
+  byId("allowance")?.addEventListener("click", (event) => {
+    // The line's own words point at the field. Pressed, they take the
+    // keyboard there.
+    if ((event.target as Element | null)?.closest("[data-token-field]")) pat?.focus();
+  });
+  // Started before the line is drawn. Coming back to the cover from a report
+  // read for ten minutes, the number in hand is ten minutes old, and the
+  // watch holds it back for the moment a new reading takes.
+  watch?.start();
+  const allowance = drawAllowance();
+
   // Typing a name is the whole point of this screen, so the field takes focus
   // on a device with a keyboard. On a phone that would throw the keyboard up
-  // over the page before the visitor has read anything.
-  if (!window.matchMedia("(pointer: coarse)").matches) input?.focus();
+  // over the page before the visitor has read anything. With a name already
+  // there and the deployment out of scans, the next thing to type is a token.
+  if (!window.matchMedia("(pointer: coarse)").matches) {
+    (allowance === "out" && input?.value ? pat : input)?.focus();
+  }
   void showStored();
   void showPublished();
+}
+
+/* ------------------------------------------------------------ allowance --- */
+
+/** What `write` last put into an element, so the same words are not written twice. */
+const written = new WeakMap<HTMLElement, string>();
+
+/**
+ * Sets an element's markup, unless it already holds exactly this.
+ *
+ * The lines about the allowance are drawn again every minute, mostly with the
+ * words they already had. Writing those again would drop a selection the
+ * reader is making, and take the keyboard off a button inside them, for
+ * nothing.
+ */
+function write(box: HTMLElement, html: string): void {
+  if (written.get(box) === html) return;
+  written.set(box, html);
+  const held = box.contains(document.activeElement);
+  box.innerHTML = html;
+  box.hidden = html === "";
+  // The button the keyboard was on has been replaced by one that says the
+  // same. Focus goes to that one, not back to the top of the page.
+  if (held) box.querySelector<HTMLElement>("button")?.focus();
+}
+
+/**
+ * Draws what the deployment has left, right above the token field it points
+ * at, and returns which of its states the cover is in.
+ *
+ * Called when the cover is mounted, on every keystroke in the token field,
+ * and by the watch after each reading.
+ */
+function drawAllowance(): AllowanceState {
+  const box = byId("allowance");
+  if (!box) return "unknown";
+  const pat = byId<HTMLInputElement>("pat");
+  const view = allowanceView(watch?.current() ?? null, { token: !!pat?.value.trim(), now: Date.now() });
+  write(box, view.html);
+  // Out of scans and no token typed: the field is the one way in that works,
+  // so it is what the eye is led to, and the button steps back. It stays a
+  // button. The number can be a minute old, and the server has the last word.
+  const wanted = view.state === "out";
+  pat?.classList.toggle("field-wanted", wanted);
+  byId("start")?.classList.toggle("btn-primary", !wanted);
+  return view.state;
+}
+
+/**
+ * Draws the sentence a report's header gets when its scan ran out of
+ * allowance. The watch draws it again, because for a scan that just ran out
+ * here it names the time the allowance comes back, and that counts down.
+ */
+function drawRanOut(): void {
+  const box = byId("ran-out");
+  if (!box || !state.report) return;
+  // Hidden rather than empty, so the header's spacing does not move for a
+  // scan that finished whole.
+  box.hidden = ranOut(state.report) === null;
+  write(
+    box,
+    ranOutNote(state.report, { allowance: watch?.current() ?? null, here: state.ranHere, now: Date.now() }),
+  );
+}
+
+/**
+ * A scan or a read has just ended, whichever way it went. It may have spent
+ * from the deployment's allowance, so the number from before it is not the
+ * number now, and it is read again before the next screen is drawn.
+ */
+function allowanceMoved(): void {
+  watch?.readNow();
 }
 
 /**
@@ -319,6 +451,8 @@ async function openStored(id: number, button: HTMLButtonElement): Promise<void> 
     state.error = null;
     history.replaceState(null, "", "/");
     mountDossier(report);
+  drawRanOut();
+  allowanceMoved();
   } catch (error) {
     button.disabled = false;
     const errorEl = byId("stored-error");
@@ -542,6 +676,7 @@ function mountDossier(report: Report): void {
             }.
           </p>
           ${state.stored ? storedNote(state.stored) : ""}
+          <div id="ran-out" hidden></div>
           ${state.stored ? `<section id="earlier" class="mt-6 max-w-[36rem]" aria-labelledby="earlier-title" hidden></section>` : ""}
         </div>
         <div class="grid w-full grid-cols-2 gap-2 sm:flex sm:w-auto">
@@ -849,6 +984,7 @@ async function startScan(): Promise<void> {
   try {
     let report: Report;
     if (hosted() && state.meta.steps) {
+      state.ranHere = true;
       report = await runStepScan(target, token);
     } else if (hosted()) {
       const anonymous = !token && !state.meta.server_token;
@@ -882,6 +1018,7 @@ async function startScan(): Promise<void> {
     state.section = "summary";
     history.replaceState(null, "", "/");
     mountDossier(report);
+  drawRanOut();
   } catch (error) {
     window.clearInterval(ticker);
     state.error =
@@ -962,6 +1099,7 @@ async function openStoredPage(login: string, id: number): Promise<void> {
     state.target = scan.report.target || login;
     state.section = "summary";
     mountDossier(scan.report);
+  drawRanOut();
     // After the page is up: the list decorates a page that already works,
     // so it must never hold it back or break it.
     void showEarlierScans(login, scan.id);
@@ -996,6 +1134,18 @@ async function showEarlierScans(login: string, current: number): Promise<void> {
 async function boot(): Promise<void> {
   try {
     state.meta = await fetchMeta();
+    // Built from the first answer, and reading again only while the page is
+    // on screen: a tab left open for an hour would otherwise ask sixty
+    // times for a number nobody is looking at.
+    watch = watchAllowance({
+      first: state.meta,
+      read: fetchMeta,
+      redraw: () => {
+        drawAllowance();
+        drawRanOut();
+      },
+      page: document,
+    });
   } catch {
     state.meta = { mode: "local", collectors: [] };
   }
@@ -1013,6 +1163,7 @@ async function boot(): Promise<void> {
       state.report = existing;
       state.target = existing.target;
       mountDossier(existing);
+      drawRanOut();
       return;
     }
   }
