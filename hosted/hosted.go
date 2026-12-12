@@ -625,6 +625,174 @@ func validPackage(v model.Package) bool {
 		(v.Repo == "" || validRepo(v.Repo)) && webAddress(v.URL)
 }
 
+/* ------------------------------- what GitHub says in passing, on the way back --- */
+
+// The sections below are read off records that are about something else, and
+// they come back from the client like everything else. None of them is read
+// again by a later collector, so none can steer a request; what they can do
+// is be shown to a reader. So the rules here are about what a row claims: a
+// standing the report format does not define, a key that is not a key, a day
+// that is not a day, an address dressed up as a host name.
+const (
+	// maxCalendarDays bounds the contribution calendar. GitHub has existed
+	// since 2008, so even a complete calendar is under seven thousand days.
+	// This leaves room and still refuses an unbounded list.
+	maxCalendarDays = 8000
+	// maxCircleTallies bounds one of the four tallies. A scan writes the
+	// fifteen most common values of each.
+	maxCircleTallies = 50
+	// maxCircleValue bounds one tallied value. A scan cuts these at eighty
+	// characters, because they are free text somebody typed.
+	maxCircleValue = 200
+	// maxExcerpt bounds a passage of somebody else's file. A scan cuts them
+	// at two hundred characters.
+	maxExcerpt = 1000
+	// maxFreeText bounds a piece of text carried only to be shown: a name on
+	// a commit, an environment name, the description of a list.
+	maxFreeText = 500
+	// maxPath bounds a file path inside a repository.
+	maxPath = 1000
+)
+
+var (
+	// hostName is a host as a deployment record names one. It is deliberately
+	// not a URL: only the host of a deployment's address is kept, and a value
+	// that still carries a scheme, a path, a port or credentials is not one a
+	// collector wrote. "github.com@evil.example" shows one name and leads to
+	// another, and a reader shown it reads the wrong one.
+	hostName = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$`)
+	// signingKeyHex is a PGP key as the signature carries it: the issuer key
+	// id in upper case hex, or the fingerprint of a version 4, 5 or 6 key.
+	signingKeyHex = regexp.MustCompile(`^(?:[0-9A-F]{16}|[0-9A-F]{40}|[0-9A-F]{64})$`)
+	// signingKeySSH is the fingerprint of the public key inside an SSH
+	// signature: a SHA-256 digest in unpadded base64.
+	signingKeySSH = regexp.MustCompile(`^SHA256:[A-Za-z0-9+/]{43}=?$`)
+	// sigReasonWord is GitHub's own word for its verdict on a signature:
+	// valid, unsigned, unknown_key, expired_key, unverified_email and more.
+	// The list is open, so the shape is checked and not the word.
+	sigReasonWord = regexp.MustCompile(`^[a-z_]{1,40}$`)
+	// starListSlug is a list's name as it appears in its own address, in the
+	// shape the collector reads it in.
+	starListSlug = regexp.MustCompile(`^[A-Za-z0-9%][A-Za-z0-9%._~-]{0,199}$`)
+	// addressLike is the shape of an address. It is asked only of an address
+	// the report already holds for the account itself; nothing follows it.
+	addressLike = regexp.MustCompile(`^[^\s<>@]{1,64}@[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$`)
+)
+
+// onGitHub reports whether s is an address on GitHub's own site. The two
+// sections that carry one build it themselves, out of a repository name or a
+// login, so anything else was not written by a collector.
+func onGitHub(s string) bool {
+	u, err := url.Parse(strings.TrimSpace(s))
+	return err == nil && u.Scheme == "https" && u.Host == "github.com" && u.User == nil
+}
+
+// shown reports whether a piece of text carried only to be read is one a
+// collector could have written: bounded, and free of the control characters
+// no such text holds honestly.
+func shown(s string, limit int) bool {
+	return len(s) <= limit && copied(s)
+}
+
+// repoOwner is the owner half of a repository name that validRepo accepted.
+func repoOwner(full string) string {
+	owner, _, _ := strings.Cut(full, "/")
+	return owner
+}
+
+// validAccess keeps the owner and the repository saying the same thing. The
+// rows are grouped and read by owner, and a row whose owner is not the
+// owner of its repository would file an organization's access under another
+// name.
+func validAccess(v model.Access) bool {
+	return validRepo(v.Repo) && export.KnownStanding(v.Standing) &&
+		strings.EqualFold(v.Owner, repoOwner(v.Repo))
+}
+
+// validUnlinked holds a row to the rule the section is built on: an address
+// is kept only where something ties the row to this account. On any other row
+// it is a stranger's, and this tool does not carry other people's addresses,
+// so a row that has one did not come from a collector.
+func validUnlinked(v model.UnlinkedAuthor) bool {
+	if !validRepo(v.Repo) || v.Commits < 0 || !shown(v.Name, maxFreeText) {
+		return false
+	}
+	if v.Match == "" {
+		return v.Email == ""
+	}
+	// A name match on a row whose address GitHub did not give leaves the
+	// address empty, so empty is a shape a collector writes.
+	return export.KnownMatch(v.Match) && (v.Email == "" || addressLike.MatchString(v.Email))
+}
+
+// validSigningKeyID is a key as a signature carries it. An x509 signature
+// names no key the scan can read, so the empty value is one a collector
+// writes, and GitHub's own key is a PGP key id like any other.
+func validSigningKeyID(key string) bool {
+	return key == "" || signingKeyHex.MatchString(key) || signingKeySSH.MatchString(key)
+}
+
+func validSigningKey(v model.SigningKey) bool {
+	return export.KnownSigningKind(v.Kind) && v.Commits >= 0 && validSigningKeyID(v.Key)
+}
+
+// validCalendarDay refuses a day that is not one. time.Parse rolls a date
+// that does not exist over into the next month, so the date has to come back
+// out the way it went in.
+func validCalendarDay(v model.CalendarDay) bool {
+	if v.Count < 0 {
+		return false
+	}
+	when, err := time.Parse("2006-01-02", v.Date)
+	return err == nil && when.Format("2006-01-02") == v.Date
+}
+
+func validTally(v model.Tally) bool {
+	return v.Count >= 0 && strings.TrimSpace(v.Value) != "" && shown(v.Value, maxCircleValue)
+}
+
+// cleanCircle bounds the four tallies and the values in them. The circle is
+// one record and not a list, so what is inside it is checked rather than the
+// record thrown away, except where the record contradicts itself.
+func cleanCircle(c *model.Circle, dropped *int) *model.Circle {
+	if c == nil {
+		return nil
+	}
+	// A scan never writes a negative count here, and "read -1 of 5" is a
+	// claim about the scan rather than about the account: there is nothing in
+	// such a record worth keeping.
+	if c.FollowingTotal < 0 || c.FollowingRead < 0 || c.FollowersTotal < 0 || c.FollowersRead < 0 {
+		*dropped++
+		return nil
+	}
+	for _, list := range []*[]model.Tally{&c.FollowingLocations, &c.FollowingCompanies, &c.FollowerLocations, &c.FollowerCompanies} {
+		*list = keep(*list, dropped, validTally)
+		if len(*list) > maxCircleTallies {
+			*dropped += len(*list) - maxCircleTallies
+			*list = (*list)[:maxCircleTallies]
+		}
+	}
+	return c
+}
+
+func validDeployment(v model.Deployment) bool {
+	return validRepo(v.Repo) && v.Count >= 0 &&
+		shown(v.Environment, maxFreeText) && shown(v.By, maxFreeText) &&
+		(v.Host == "" || (len(v.Host) <= 253 && hostName.MatchString(v.Host)))
+}
+
+func validStarList(v model.StarList) bool {
+	return starListSlug.MatchString(v.Slug) && onGitHub(v.URL) &&
+		strings.TrimSpace(v.Name) != "" && shown(v.Name, maxFreeText) &&
+		shown(v.Description, maxFreeText) && v.Repos >= 0
+}
+
+func validCodeMention(v model.CodeMention) bool {
+	return validRepo(v.Repo) && export.KnownCodeKind(v.Kind) && onGitHub(v.URL) &&
+		(v.Owner == "" || strings.EqualFold(v.Owner, repoOwner(v.Repo))) &&
+		shown(v.Path, maxPath) && shown(v.Excerpt, maxExcerpt)
+}
+
 // Clean removes from a client supplied report every record a collector could
 // turn into a request and whose name is not shaped like a real one, and every
 // repository flagged private. It returns how many records it dropped.
@@ -656,6 +824,36 @@ func Clean(rep *model.Report) int {
 	rep.Packages = keep(rep.Packages, &dropped, validPackage)
 	rep.Snapshots = keep(rep.Snapshots, &dropped, func(v model.Snapshot) bool { return webAddress(v.URL) })
 	rep.WebMentions = keep(rep.WebMentions, &dropped, func(v model.WebMention) bool { return webAddress(v.URL) && copied(v.Link) })
+	rep.Access = keep(rep.Access, &dropped, validAccess)
+	rep.Unlinked = keep(rep.Unlinked, &dropped, validUnlinked)
+	rep.Signing = keep(rep.Signing, &dropped, validSigningKey)
+	rep.Calendar = keep(rep.Calendar, &dropped, validCalendarDay)
+	if len(rep.Calendar) > maxCalendarDays {
+		dropped += len(rep.Calendar) - maxCalendarDays
+		rep.Calendar = rep.Calendar[:maxCalendarDays]
+	}
+	rep.Circle = cleanCircle(rep.Circle, &dropped)
+	rep.Deployments = keep(rep.Deployments, &dropped, validDeployment)
+	rep.StarLists = keep(rep.StarLists, &dropped, validStarList)
+	rep.CodeMentions = keep(rep.CodeMentions, &dropped, validCodeMention)
+
+	// What GitHub writes on a record that is about something else. These are
+	// fields and not records: the commit or the thread is worth keeping
+	// without them, and a scan reads the field again on the next step
+	// anyway, so the field is cleared and the row stays. Cleared after the
+	// lists above are filtered, so nothing is counted for a row that went.
+	for i := range rep.Commits {
+		c := &rep.Commits[i]
+		scrub(&c.SigKind, &dropped, export.KnownSigningKind)
+		scrub(&c.SigKey, &dropped, validSigningKeyID)
+		scrub(&c.SigReason, &dropped, sigReasonWord.MatchString)
+	}
+	for i := range rep.PRs {
+		scrub(&rep.PRs[i].Association, &dropped, export.KnownAssociation)
+	}
+	for i := range rep.Issues {
+		scrub(&rep.Issues[i].Association, &dropped, export.KnownAssociation)
+	}
 	if e := rep.Extras; e != nil {
 		// One record, not a list, so it is kept and what is inside it is
 		// checked. An account it sponsors is a login. A pinned entry is a
@@ -675,6 +873,17 @@ func Clean(rep *model.Report) int {
 		rep.Plan.Options = nil
 	}
 	return dropped
+}
+
+// scrub empties a field whose value is not one a collector could have
+// written, and counts it the way a dropped row is counted. It is for the
+// fields a record is still worth having without: the alternative is throwing
+// a commit or a thread away over a word printed beside it.
+func scrub(s *string, dropped *int, ok func(string) bool) {
+	if *s != "" && !ok(*s) {
+		*s = ""
+		*dropped++
+	}
 }
 
 func keep[T any](in []T, dropped *int, ok func(T) bool) []T {

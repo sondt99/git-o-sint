@@ -182,6 +182,17 @@ func TestEverySectionWritesItsHeaderAndRows(t *testing.T) {
 		Removed:     []model.RemovedCommit{{Repo: "octocat/one", Ref: "main", SHA: "abc", RemovedAt: when}},
 		Snapshots:   []model.Snapshot{{At: when, URL: "https://web.archive.org/web/2024/https://github.com/octocat"}},
 		WebMentions: []model.WebMention{{Site: "hackernews", URL: "https://news.example.com/item?id=1", CreatedAt: when}},
+		// What GitHub says in passing, on records that are about something
+		// else. One row each, and the circle's one row is one tally: the
+		// record is a single one and the table is a row per value.
+		Access:       []model.Access{{Repo: "acme-corp/app", Owner: "acme-corp", Standing: model.StandingCollaborator, Threads: 3, FirstSeen: when, LastSeen: when}},
+		Unlinked:     []model.UnlinkedAuthor{{Repo: "octocat/one", Name: "The Octocat", Commits: 4}},
+		Signing:      []model.SigningKey{{Kind: "pgp", Key: "AAAABBBBCCCCDDDD", Commits: 9, FirstUsed: when, LastUsed: when}},
+		Calendar:     []model.CalendarDay{{Date: "2024-03-05", Count: 2}},
+		Circle:       &model.Circle{FollowingTotal: 1, FollowingRead: 1, FollowingLocations: []model.Tally{{Value: "Hanoi", Count: 1}}},
+		Deployments:  []model.Deployment{{Repo: "octocat/one", Environment: "production", Host: "one.example.com", By: "a-hosting-app", Count: 5, LastAt: when}},
+		StarLists:    []model.StarList{{Name: "Tools", Slug: "tools", URL: "https://github.com/stars/octocat/lists/tools", Repos: 7}},
+		CodeMentions: []model.CodeMention{{Repo: "acme-corp/app", Owner: "acme-corp", Path: "CODEOWNERS", Kind: "codeowners", URL: "https://github.com/acme-corp/app/blob/HEAD/CODEOWNERS"}},
 	}
 	for _, section := range Sections() {
 		for name, rep := range map[string]*model.Report{"full": full, "empty": {Target: "octocat"}} {
@@ -225,7 +236,19 @@ func TestNewTablesDefuseFormulas(t *testing.T) {
 		Snapshots:   []model.Snapshot{{Name: "=name", URL: "=u", Prov: model.Provenance{Note: "@note"}}},
 		WebMentions: []model.WebMention{{Site: "=site", Title: "+title", Author: "@author", Link: "-link", URL: "=u"}},
 	}
-	for _, section := range []CSVSection{SectionReleases, SectionIdentities, SectionWarnings, SectionIssues, SectionElsewhere, SectionPackages, SectionRemoved, SectionSnapshots, SectionWebMentions} {
+	// The sections read off records that are about something else carry text
+	// from further away again: a file in a stranger's repository, a location
+	// somebody typed into their own profile, a name on a commit.
+	rep.Access = []model.Access{{Repo: "acme-corp/app", Owner: "acme-corp", Standing: model.StandingCollaborator, Prov: model.Provenance{Note: "=n"}}}
+	rep.Unlinked = []model.UnlinkedAuthor{{Repo: "octocat/one", Name: "=name", Email: "=user@example.com", Match: "name", Prov: model.Provenance{Note: "@note"}}}
+	rep.Signing = []model.SigningKey{{Kind: "=pgp", Key: "+ABCD", Prov: model.Provenance{Note: "-note"}}}
+	rep.Calendar = []model.CalendarDay{{Date: "=2024-03-05", Count: 1}}
+	rep.Circle = &model.Circle{FollowingLocations: []model.Tally{{Value: "=HYPERLINK(\"http://example.com\")", Count: 1}}}
+	rep.Deployments = []model.Deployment{{Repo: "=r", Environment: "+production", Host: "-example.com", By: "@app", Prov: model.Provenance{Note: "=note"}}}
+	rep.StarLists = []model.StarList{{Name: "=name", Slug: "+slug", Description: "@d", URL: "=u"}}
+	rep.CodeMentions = []model.CodeMention{{Kind: "=k", Repo: "+r", Owner: "-o", Path: "@p", Excerpt: "=cmd|' /C calc'!A0", URL: "=u"}}
+	for _, section := range []CSVSection{SectionReleases, SectionIdentities, SectionWarnings, SectionIssues, SectionElsewhere, SectionPackages, SectionRemoved, SectionSnapshots, SectionWebMentions,
+		SectionAccess, SectionUnlinked, SectionSigning, SectionCalendar, SectionCircle, SectionDeployments, SectionStarLists, SectionCodeMentions} {
 		var buf bytes.Buffer
 		if err := CSV(&buf, rep, section); err != nil {
 			t.Fatal(err)
@@ -678,8 +701,9 @@ func TestExtrasSitInTheProfileBlock(t *testing.T) {
 }
 
 func TestEmptySectionsAreNotWritten(t *testing.T) {
-	out := markdown(t, &model.Report{Target: "target", Issues: []model.Issue{}, Presence: []model.Presence{}})
-	for _, heading := range []string{"## Elsewhere", "## Packages", "## Archived profile", "## On the web", "## Issues", "## Removed commits", "## Profile"} {
+	out := markdown(t, &model.Report{Target: "target", Issues: []model.Issue{}, Presence: []model.Presence{}, Access: []model.Access{}, Calendar: []model.CalendarDay{}})
+	for _, heading := range []string{"## Elsewhere", "## Packages", "## Archived profile", "## On the web", "## Issues", "## Removed commits", "## Profile",
+		"## Access to repositories", "## Unlinked commit authors", "## Signing keys", "## Contribution calendar", "## The circle", "## Deployments", "## Star lists", "## Named in other people's files"} {
 		if strings.Contains(out, heading) {
 			t.Errorf("an empty section was written: %q", heading)
 		}
@@ -720,9 +744,22 @@ func TestNewSectionsLinkNothingTheAccountCouldAim(t *testing.T) {
 			Removed:     []model.RemovedCommit{{Repo: text, Ref: text, SHA: text, Message: text, AuthorName: text, AuthorLogin: text, AuthorEmail: text, URL: address}},
 			Snapshots:   []model.Snapshot{{At: march(1), Name: text, URL: address}},
 			WebMentions: []model.WebMention{{Site: text, Title: text, Author: text, Link: address, URL: address}, {Site: "hackernews", URL: address}},
+			// The sections read off records that are about something else.
+			// Two of them carry an address: a list's page on GitHub and a
+			// file in somebody else's repository. The rest carry text from
+			// as far away, and go through the same escaping.
+			Access:       []model.Access{{Repo: text, Owner: text, Standing: text}},
+			Unlinked:     []model.UnlinkedAuthor{{Repo: text, Name: text, Email: text, Match: "name"}},
+			Signing:      []model.SigningKey{{Kind: text, Key: text}},
+			Calendar:     []model.CalendarDay{{Date: text, Count: 1}},
+			Circle:       &model.Circle{FollowingLocations: []model.Tally{{Value: text, Count: 1}}},
+			Deployments:  []model.Deployment{{Repo: text, Environment: text, Host: text, By: text}},
+			StarLists:    []model.StarList{{Name: text, Slug: text, Description: text, URL: address}},
+			CodeMentions: []model.CodeMention{{Kind: "codeowners", Repo: text, Owner: text, Path: text, Excerpt: text, URL: address}},
 		}
 		out := markdown(t, rep)
-		for _, heading := range []string{"## Profile", "## Elsewhere", "## Packages", "## Archived profile", "## On the web", "## Issues", "## Removed commits"} {
+		for _, heading := range []string{"## Profile", "## Elsewhere", "## Packages", "## Archived profile", "## On the web", "## Issues", "## Removed commits",
+			"## Access to repositories", "## Unlinked commit authors", "## Signing keys", "## Contribution calendar", "## The circle", "## Deployments", "## Star lists", "## Named in other people's files"} {
 			if !strings.Contains(out, heading) {
 				t.Fatalf("address %q: the %q section was not written, so it was not tested", address, heading)
 			}
@@ -739,6 +776,413 @@ func TestNewSectionsLinkNothingTheAccountCouldAim(t *testing.T) {
 					t.Errorf("address %q: live Markdown or HTML %q survived outside a code span: %q", address, live, line)
 				}
 			}
+		}
+	}
+}
+
+func yes() *bool { v := true; return &v }
+func no() *bool  { v := false; return &v }
+
+// TestAccessNeverCallsACollaboratorAMember is the rule the section exists
+// under. Measured: an outsider is shown the same collaborator mark for an
+// outside collaborator and for a member of the owning organization who does
+// not show the membership. A report that turns that mark into "is a member
+// of" states as a fact the one thing GitHub refused to say.
+func TestAccessNeverCallsACollaboratorAMember(t *testing.T) {
+	rep := &model.Report{Target: "octocat", Access: []model.Access{
+		{Repo: "octocat/one", Owner: "octocat", Standing: model.StandingOwner, Threads: 2, FirstSeen: march(1), LastSeen: march(2)},
+		{Repo: "acme-corp/app", Owner: "acme-corp", Standing: model.StandingCollaborator, OrgPublic: no(), Threads: 39, FirstSeen: march(1), LastSeen: march(9)},
+		{Repo: "a-friend/tool", Owner: "a-friend", Standing: model.StandingCollaborator, OrgPublic: nil, Threads: 1, FirstSeen: march(3), LastSeen: march(3)},
+		{Repo: "acme-corp/site", Owner: "acme-corp", Standing: model.StandingMember, OrgPublic: yes(), Threads: 4, FirstSeen: march(4), LastSeen: march(5)},
+	}}
+	out := markdown(t, rep)
+
+	line := lineWith(t, out, "acme-corp/app")
+	for _, forbidden := range []string{"is a member", "member of", "a member of the organization"} {
+		if strings.Contains(strings.ToLower(line), forbidden) {
+			t.Errorf("a collaborator row calls the account a member: %q", line)
+		}
+	}
+	for _, want := range []string{"has been given access", "not in the public member list of acme-corp"} {
+		if !strings.Contains(line, want) {
+			t.Errorf("the collaborator row is missing %q: %q", want, line)
+		}
+	}
+	// The sentence that says what the mark does and does not mean, and the
+	// one that says whose dates these are, are both above the list.
+	for _, want := range []string{CollaboratorNote, AccessDatesNote} {
+		if !strings.Contains(out, want) {
+			t.Errorf("the section does not carry %q", want)
+		}
+	}
+	// A list that was not checked is not a membership that is not public.
+	if got := lineWith(t, out, "a-friend/tool"); !strings.Contains(got, "no public member list was checked") {
+		t.Errorf("an unchecked owner reads as a checked one: %q", got)
+	}
+	// The finding leads, and the public membership is not dressed up as one.
+	inOrder(t, out, "with no public membership", "acme-corp/app", "Elsewhere it stands above a contributor", "acme-corp/site")
+	if got := lineWith(t, out, "acme-corp/site"); !strings.Contains(got, "public member of the organization that owns it") {
+		t.Errorf("a public member row reads: %q", got)
+	}
+}
+
+// TestAccessIsGroupedByOwnerWithTheFindingFirst pins the order the section is
+// read in, and that grouping a copy leaves the report alone.
+func TestAccessIsGroupedByOwnerWithTheFindingFirst(t *testing.T) {
+	rows := []model.Access{
+		{Repo: "octocat/one", Owner: "octocat", Standing: model.StandingOwner},
+		{Repo: "acme-corp/app", Owner: "acme-corp", Standing: model.StandingCollaborator, OrgPublic: no(), Threads: 3},
+		{Repo: "acme-corp/site", Owner: "acme-corp", Standing: model.StandingCollaborator, OrgPublic: no(), Threads: 9},
+	}
+	groups := AccessByOwner(rows)
+	if len(groups) != 2 || !groups[0].Finding || groups[0].Owner != "acme-corp" || groups[1].Owner != "octocat" {
+		t.Fatalf("groups: %+v", groups)
+	}
+	// Within an owner, the repository with the most threads behind the mark.
+	if groups[0].Rows[0].Repo != "acme-corp/site" {
+		t.Errorf("rows within an owner: %+v", groups[0].Rows)
+	}
+	if rows[0].Repo != "octocat/one" {
+		t.Error("grouping reordered the report itself")
+	}
+	// An owner with both kinds of row appears in both halves, because the
+	// two say different things.
+	both := AccessByOwner(append(rows, model.Access{Repo: "acme-corp/old", Owner: "acme-corp", Standing: model.StandingMember, OrgPublic: yes()}))
+	if len(both) != 3 || !both[0].Finding || both[1].Finding || both[2].Finding {
+		t.Errorf("an owner on both sides: %+v", both)
+	}
+	if AccessByOwner(nil) != nil {
+		t.Error("no rows should give no groups")
+	}
+}
+
+// TestUnlinkedAuthorsNeverShowAStrangersAddress is the harvesting rule. A row
+// that nothing ties to the account is somebody else, and their address is not
+// written into a report of this account, whatever the record holds: a report
+// loaded from a file is not bound by what a collector would have done.
+func TestUnlinkedAuthorsNeverShowAStrangersAddress(t *testing.T) {
+	rep := &model.Report{Target: "octocat", Unlinked: []model.UnlinkedAuthor{
+		{Repo: "octocat/one", Name: "The Octocat", Email: "octo@example.com", Commits: 12, Match: "address"},
+		// A record that should never exist: no reason to take the row for
+		// the account, and an address on it all the same.
+		{Repo: "octocat/one", Name: "A Friend", Email: "a-friend@example.com", Commits: 3},
+	}}
+	out := markdown(t, rep)
+	if strings.Contains(out, "a-friend@example.com") {
+		t.Error("a stranger's address was written into the report")
+	}
+	if !strings.Contains(out, "octo@example.com") {
+		t.Error("the address of a row taken for the account is the finding and is missing")
+	}
+	if !strings.Contains(out, UnlinkedNote) {
+		t.Error("nothing says a name on a commit is free text")
+	}
+	inOrder(t, out, "Taken for this account", "**lead**", "Somebody else, or unknown", "A Friend")
+	if got := lineWith(t, out, "A Friend"); !strings.Contains(got, "3 commits") {
+		t.Errorf("a row nothing ties to the account should still carry its count: %q", got)
+	}
+
+	// And the table, which is where a reader goes for every row.
+	var buf bytes.Buffer
+	if err := CSV(&buf, rep, SectionUnlinked); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(buf.String(), "a-friend@example.com") {
+		t.Errorf("a stranger's address reached the table:\n%s", buf.String())
+	}
+}
+
+// TestSigningKeysKeepTheThreeAnswersApart: listed, not listed and could not
+// be checked are three different facts, and a key the profile no longer lists
+// is the one finding here rather than a count.
+func TestSigningKeysKeepTheThreeAnswersApart(t *testing.T) {
+	rep := &model.Report{Target: "octocat", Signing: []model.SigningKey{
+		{Kind: "pgp", Key: "AAAABBBBCCCCDDDD", Commits: 40, Listed: yes(), FirstUsed: march(1), LastUsed: march(9)},
+		{Kind: "web", Key: "4AEE18F83AFDEB23", Commits: 89, FirstUsed: march(2), LastUsed: march(8)},
+		{Kind: "ssh", Key: "SHA256:" + strings.Repeat("a", 43), Commits: 5, Listed: nil, FirstUsed: march(3), LastUsed: march(4)},
+		{Kind: "pgp", Key: "EEEEFFFF00001111", Commits: 7, Listed: no(), FirstUsed: march(5), LastUsed: march(6)},
+	}}
+	out := markdown(t, rep)
+	// The key the profile no longer lists leads, before the ones that are
+	// only counts.
+	inOrder(t, out, "EEEEFFFF00001111", "AAAABBBBCCCCDDDD")
+	if got := lineWith(t, out, "EEEEFFFF00001111"); !strings.Contains(got, "**not listed**") {
+		t.Errorf("the key that leads is not marked: %q", got)
+	}
+	if got := lineWith(t, out, "SHA256:"); !strings.Contains(got, "could not be checked") {
+		t.Errorf("a listing nobody checked reads as one that was: %q", got)
+	}
+	if got := lineWith(t, out, "4AEE18F83AFDEB23"); !strings.Contains(got, "GitHub's own key") {
+		t.Errorf("GitHub's own key reads as one of the account's: %q", got)
+	}
+	if !strings.Contains(out, "made in a browser") {
+		t.Error("nothing says what a commit signed with GitHub's own key means")
+	}
+	// Ordering reads a copy: the report is also what gets stored.
+	if rep.Signing[0].Key != "AAAABBBBCCCCDDDD" {
+		t.Error("ordering by interest reordered the report itself")
+	}
+}
+
+// TestCalendarShowsWhatTheDaysAddUpTo: a year is 365 rows and a report is for
+// reading, so the section carries the sums and points at the table for the
+// days themselves.
+func TestCalendarShowsWhatTheDaysAddUpTo(t *testing.T) {
+	var days []model.CalendarDay
+	start := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	for i := 0; i < 400; i++ {
+		count := 0
+		if i%3 == 0 {
+			count = 1
+		}
+		days = append(days, model.CalendarDay{Date: start.AddDate(0, 0, i).Format("2006-01-02"), Count: count})
+	}
+	days[9].Count = 42
+	rep := &model.Report{Target: "octocat", Calendar: days}
+	out := markdown(t, rep)
+
+	if !strings.Contains(out, CalendarNote) {
+		t.Error("nothing says what a day's count counts")
+	}
+	for _, want := range []string{"400 days observed", "2025-01-01 to 2026-02-04", "The busiest single day was 2025-01-10, with 42"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("the summary is missing %q", want)
+		}
+	}
+	if n := strings.Count(out, "| 2025-0"); n > 12 {
+		t.Errorf("%d day rows were printed: the days belong in the table, not the report", n)
+	}
+	for _, want := range []string{"Monday", "Sunday", "| 2025-01 |"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("the summary is missing the %q row", want)
+		}
+	}
+
+	// The table is the one place that carries every day.
+	var buf bytes.Buffer
+	if err := CSV(&buf, rep, SectionCalendar); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := csv.NewReader(&buf).ReadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != len(days)+1 {
+		t.Errorf("the calendar table holds %d rows of %d days", len(rows)-1, len(days))
+	}
+}
+
+// TestCalendarDigestCountsWhatItCanRead checks the helper both front ends
+// share. A day whose date cannot be read is still a day that was observed, so
+// it is counted and said, not dropped in silence.
+func TestCalendarDigestCountsWhatItCanRead(t *testing.T) {
+	// Out of order on purpose: a report loaded from a file is not bound to
+	// any order, and the span is read off it.
+	s := CalendarDigest([]model.CalendarDay{
+		{Date: "2025-01-03", Count: 2},
+		{Date: "2025-01-01", Count: 5},
+		{Date: "2025-02-30", Count: 9},
+		{Date: "not a date", Count: 1},
+		{Date: "2025-01-02", Count: 0},
+	})
+	if s.Days != 5 || s.Active != 4 || s.Total != 17 {
+		t.Errorf("days %d, active %d, total %d", s.Days, s.Active, s.Total)
+	}
+	if s.First != "2025-01-01" || s.Last != "2025-01-03" {
+		t.Errorf("span %q to %q", s.First, s.Last)
+	}
+	if s.Unreadable != 2 {
+		t.Errorf("unreadable = %d, want 2 (a day that does not exist and a date that is not one)", s.Unreadable)
+	}
+	// The busiest day is whatever row carried the largest count, readable or
+	// not: the alternative is a report that hides its largest number.
+	if s.BusiestDay != "2025-02-30" || s.BusiestCount != 9 {
+		t.Errorf("busiest %q with %d", s.BusiestDay, s.BusiestCount)
+	}
+	if len(s.Weekdays) != 7 || s.Weekdays[0].Weekday != time.Monday || s.Weekdays[6].Weekday != time.Sunday {
+		t.Errorf("weekdays: %+v", s.Weekdays)
+	}
+	// Only the three readable days reach the months and the weekdays.
+	total := 0
+	for _, w := range s.Weekdays {
+		total += w.Days
+	}
+	if total != 3 || len(s.Months) != 1 || s.Months[0].Days != 3 || s.Months[0].Active != 2 {
+		t.Errorf("weekday days %d, months %+v", total, s.Months)
+	}
+	if got := CalendarDigest(nil); got.Days != 0 || len(got.Weekdays) != 7 {
+		t.Errorf("an empty calendar: %+v", got)
+	}
+}
+
+// TestCircleSaysWhenAListWasReadInPart: the most common location of a list
+// read in part is not the most common location of the list.
+func TestCircleSaysWhenAListWasReadInPart(t *testing.T) {
+	rep := &model.Report{Target: "octocat", Circle: &model.Circle{
+		FollowingTotal: 64, FollowingRead: 64,
+		FollowersTotal: 400, FollowersRead: 100,
+		FollowingLocations: []model.Tally{{Value: "Hanoi", Count: 12}, {Value: "Ha Noi", Count: 3}},
+		FollowingCompanies: []model.Tally{{Value: "acme-corp", Count: 5}},
+		FollowerLocations:  []model.Tally{{Value: "Berlin", Count: 20}},
+	}}
+	out := markdown(t, rep)
+	if !strings.Contains(out, CircleNote) {
+		t.Error("nothing says these are free text counted as written")
+	}
+	// The followed accounts lead: who somebody chooses to follow says more
+	// than who chose to follow them.
+	inOrder(t, out, "Accounts it follows", "Hanoi", "Accounts that follow it", "Berlin")
+	if got := lineWith(t, out, "Accounts that follow it"); !strings.Contains(got, "100 of 400 read, so the counts cover that part of the list") {
+		t.Errorf("a list read in part does not say so: %q", got)
+	}
+	if got := lineWith(t, out, "Accounts it follows"); !strings.Contains(got, "64 of 64 read") || strings.Contains(got, "part of the list") {
+		t.Errorf("a list read whole reads as one that was cut short: %q", got)
+	}
+	// Near spellings are counted apart, and the report shows them apart.
+	if !strings.Contains(out, "| Hanoi | 12 |") || !strings.Contains(out, "| Ha Noi | 3 |") {
+		t.Error("near spellings were merged somewhere")
+	}
+}
+
+// TestCodeMentionsAreGroupedAndSettleNothing: a CODEOWNERS file states a role,
+// an address in a file does not, and the second must not be read as the first.
+func TestCodeMentionsAreGroupedAndSettleNothing(t *testing.T) {
+	rep := &model.Report{Target: "octocat", CodeMentions: []model.CodeMention{
+		{Kind: "login", Repo: "a-friend/lib", Owner: "a-friend", Path: "AUTHORS", URL: "https://github.com/a-friend/lib/blob/HEAD/AUTHORS", Excerpt: "octocat"},
+		{Kind: "address", Repo: "acme-corp/app", Owner: "acme-corp", Path: "vendor/one/go.mod", URL: "https://github.com/acme-corp/app/blob/HEAD/vendor/one/go.mod", Excerpt: "octo@example.com"},
+		{Kind: "codeowners", Repo: "acme-corp/app", Owner: "acme-corp", Path: "CODEOWNERS", URL: "https://github.com/acme-corp/app/blob/HEAD/CODEOWNERS", Excerpt: "* @octocat"},
+	}}
+	out := markdown(t, rep)
+	inOrder(t, out, "### Code owner", "### One of its addresses in a file", "### Named in a file")
+	// The address group names all three readings and picks none.
+	meaning := lineWith(t, out, "a vendored copy of its work")
+	for _, want := range []string{"a credit", "another account of the same person", "cannot be told which"} {
+		if !strings.Contains(meaning, want) {
+			t.Errorf("the address group settles the question, or leaves a reading out: %q", meaning)
+		}
+	}
+	if got := lineWith(t, out, "vendor/one/go.mod"); !strings.Contains(got, "**lead**") {
+		t.Errorf("an address in a file is not marked as a lead: %q", got)
+	}
+	if got := lineWith(t, out, "`CODEOWNERS`"); strings.Contains(got, "**lead**") {
+		t.Errorf("a role the repository states is marked as a lead: %q", got)
+	}
+	// The passage is a piece of somebody else's file and is shown as code.
+	if !strings.Contains(out, "`* @octocat`") {
+		t.Error("an excerpt was written as markup rather than as code")
+	}
+	// A kind this version does not know says so instead of being filed under
+	// one it does.
+	odd := markdown(t, &model.Report{Target: "octocat", CodeMentions: []model.CodeMention{
+		{Kind: "something-new", Repo: "a-friend/lib", Path: "x", URL: "https://github.com/a-friend/lib/blob/HEAD/x"}}})
+	if !strings.Contains(odd, "Matched a search this version does not know") || !strings.Contains(odd, "**lead**") {
+		t.Errorf("an unknown kind was passed off as a known one:\n%s", odd)
+	}
+}
+
+// TestDeploymentsAndStarListsAreListed covers the two plainest sections: the
+// one that says where a repository is served, and the one that lists what the
+// account calls its own collections.
+func TestDeploymentsAndStarListsAreListed(t *testing.T) {
+	rep := &model.Report{Target: "octocat",
+		Deployments: []model.Deployment{
+			{Repo: "octocat/site", Environment: "production", Host: "site.example.com", By: "a-hosting-app", Count: 40, LastAt: march(9)},
+			{Repo: "octocat/site", Environment: "preview", By: "a-hosting-app", Count: 4, LastAt: march(2)},
+			{Repo: "octocat/one", Environment: "github-pages", Host: "octocat.example.com", By: "pages-build-deployment", Count: 2, LastAt: march(1)},
+		},
+		StarLists: []model.StarList{
+			{Name: "Tools I use", Slug: "tools", URL: "https://github.com/stars/octocat/lists/tools", Description: "day to day", Repos: 21},
+		}}
+	out := markdown(t, rep)
+	inOrder(t, out, "### octocat/site", "production", "preview", "### octocat/one")
+	if got := lineWith(t, out, "a-hosting-app | 40"); !strings.Contains(got, "`site.example.com`") {
+		t.Errorf("the host is missing from the row: %q", got)
+	}
+	// An environment whose address was never read is not one served at no
+	// host: the cell is empty rather than blank text.
+	if got := lineWith(t, out, "preview"); !strings.Contains(got, "| - |") {
+		t.Errorf("an environment with no host read: %q", got)
+	}
+	if !strings.Contains(out, "[Tools I use](https://github.com/stars/octocat/lists/tools)") {
+		t.Error("the star list is not linked to its page")
+	}
+	if !strings.Contains(out, "21 repositories") || !strings.Contains(out, "day to day") {
+		t.Error("the star list lost its count or its description")
+	}
+}
+
+// TestStandingIsShownOnlyWhereItSaysSomething. GitHub marks every thread with
+// its author's standing, and most of those marks say nothing about the
+// account: a contributor, a first timer, nobody at all.
+func TestStandingIsShownOnlyWhereItSaysSomething(t *testing.T) {
+	for word, want := range map[string]string{
+		"OWNER": "owner", "MEMBER": "public member", "COLLABORATOR": "given access",
+		"CONTRIBUTOR": "", "FIRST_TIME_CONTRIBUTOR": "", "FIRST_TIMER": "", "NONE": "",
+		"": "", "collaborator": "", "ADMIN": "",
+	} {
+		if got := AssociationShort(word); got != want {
+			t.Errorf("AssociationShort(%q) = %q, want %q", word, got, want)
+		}
+	}
+	// Nothing anywhere turns the collaborator mark into a membership.
+	if strings.Contains(AssociationShort("COLLABORATOR"), "member") {
+		t.Error("a collaborator is called a member")
+	}
+	for _, word := range []string{"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER", "NONE"} {
+		if !KnownAssociation(word) {
+			t.Errorf("%q is one of GitHub's own words and is not known", word)
+		}
+	}
+	for _, word := range []string{"", "owner", "ADMIN", "OWNER "} {
+		if KnownAssociation(word) {
+			t.Errorf("%q is not one of GitHub's words and is treated as one", word)
+		}
+	}
+
+	// On a thread, and only where the account itself opened it.
+	out := markdown(t, &model.Report{Target: "octocat", Issues: []model.Issue{
+		{Role: "opened", Repo: "acme-corp/app", Number: 1, Title: "one", Association: "COLLABORATOR", UpdatedAt: march(1)},
+		{Role: "opened", Repo: "acme-corp/app", Number: 2, Title: "two", Association: "NONE", UpdatedAt: march(2)},
+		{Role: "commented", Repo: "acme-corp/app", Number: 3, Title: "three", Author: "a-friend", Association: "OWNER", UpdatedAt: march(3)},
+	}})
+	if got := lineWith(t, out, "#1"); !strings.Contains(got, "given access") {
+		t.Errorf("a standing worth showing was left off: %q", got)
+	}
+	if got := lineWith(t, out, "#2"); strings.Contains(got, "given access") || strings.Contains(got, "owner") {
+		t.Errorf("a standing that says nothing was printed: %q", got)
+	}
+	if got := lineWith(t, out, "#3"); strings.Contains(got, "owner") {
+		t.Errorf("somebody else's standing was printed beside the account: %q", got)
+	}
+}
+
+// TestCommitsTableCarriesTheSignature pins the three columns added to the
+// commits table. The verdict and the signature are different things: a commit
+// GitHub never looked at has neither.
+func TestCommitsTableCarriesTheSignature(t *testing.T) {
+	signed := true
+	rep := &model.Report{Target: "octocat", Commits: []model.Commit{
+		{SHA: "abc", Repo: "octocat/one", Verified: &signed, SigKind: "web", SigKey: "4AEE18F83AFDEB23", SigReason: "valid"},
+		{SHA: "def", Repo: "octocat/one"},
+	}}
+	var buf bytes.Buffer
+	if err := CSV(&buf, rep, SectionCommits); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := csv.NewReader(&buf).ReadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, name := range []string{"sig_kind", "sig_key", "sig_reason"} {
+		at := 6 + i
+		if rows[0][at] != name {
+			t.Fatalf("column %d is %q, want %q", at, rows[0][at], name)
+		}
+		if rows[1][at] == "" {
+			t.Errorf("the signed commit has no %s", name)
+		}
+		if rows[2][at] != "" {
+			t.Errorf("a commit whose signature was never read has a %s of %q", name, rows[2][at])
 		}
 	}
 }
@@ -782,7 +1226,8 @@ func TestLinkTarget(t *testing.T) {
 // the command line both ask by name, and a name that is not known writes
 // nothing at all.
 func TestNewTablesAreKnown(t *testing.T) {
-	for _, name := range []CSVSection{"issues", "elsewhere", "packages", "removed_commits", "snapshots", "web_mentions"} {
+	for _, name := range []CSVSection{"issues", "elsewhere", "packages", "removed_commits", "snapshots", "web_mentions",
+		"access", "unlinked_authors", "signing_keys", "calendar", "circle", "deployments", "star_lists", "code_mentions"} {
 		if !KnownSection(name) {
 			t.Errorf("table %q is not offered", name)
 		}
