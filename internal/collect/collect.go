@@ -956,6 +956,9 @@ func Pipeline() []Collector {
 		// After Emails and Repos: it searches for the account's own
 		// addresses, and drops a hit in a repository of the account's own.
 		Code{},
+		// After Repos, whose inventory holds the account's own forks, and
+		// after Commits, so a fork it walked is already in hand.
+		Forks{},
 		Relations{},
 	}
 }

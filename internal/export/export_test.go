@@ -852,7 +852,7 @@ func TestNDJSONWritesEverySection(t *testing.T) {
 		"Plan": "plan", "Extras": "extras",
 		"Access": "access", "Unlinked": "unlinked_author", "Signing": "signing_key",
 		"Calendar": "calendar_day", "Circle": "circle", "Deployments": "deployment",
-		"StarLists": "star_list", "CodeMentions": "code_mention",
+		"StarLists": "star_list", "CodeMentions": "code_mention", "Forks": "fork",
 	}
 	have := map[string]bool{}
 	for _, kind := range NDJSONKinds() {

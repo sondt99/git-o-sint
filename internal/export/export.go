@@ -93,6 +93,7 @@ var ndjsonKinds = []struct {
 	{"deployment", func(r *model.Report) []any { return ndjsonRows(r.Deployments) }},
 	{"star_list", func(r *model.Report) []any { return ndjsonRows(r.StarLists) }},
 	{"code_mention", func(r *model.Report) []any { return ndjsonRows(r.CodeMentions) }},
+	{"fork", func(r *model.Report) []any { return ndjsonRows(r.Forks) }},
 	{"gist", func(r *model.Report) []any { return ndjsonRows(r.Gists) }},
 	{"stat", func(r *model.Report) []any { return ndjsonRows(r.Stats) }},
 	{"warning", func(r *model.Report) []any { return ndjsonRows(r.Warnings) }},
