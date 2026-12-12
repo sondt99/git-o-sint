@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sondt99/gosint/internal/model"
 	"github.com/sondt99/gosint/internal/scan"
@@ -124,11 +126,12 @@ func TestCleanDropsWhatCouldSteerARequest(t *testing.T) {
 func outsideRows() *model.Report {
 	sha := strings.Repeat("a", 40)
 	one := 1
+	on, off := true, false
 	return &model.Report{
 		Target: "octocat",
 		Issues: []model.Issue{
-			{Role: "opened", Repo: "acme-corp/app"},
-			{Role: "commented", Repo: "acme-corp/app.js"},
+			{Role: "opened", Repo: "acme-corp/app", Association: "MEMBER"},
+			{Role: "commented", Repo: "acme-corp/app.js", Association: "NONE"},
 			{Role: "commented", Repo: "octocat/.github"},
 		},
 		Removed: []model.RemovedCommit{
@@ -174,6 +177,63 @@ func outsideRows() *model.Report {
 			Pinned:     []string{"octocat/Hello-World", "acme-corp/.github", "notes.md", "a file with spaces.txt"},
 			Sponsoring: []string{"a-friend", "acme-corp"}, SponsoringTotal: 2,
 		},
+
+		// What GitHub says in passing, on records that are about something
+		// else. Every shape here is one a collector writes.
+		Access: []model.Access{
+			{Repo: "acme-corp/app", Owner: "acme-corp", Standing: model.StandingCollaborator, OrgPublic: &off, Threads: 39},
+			{Repo: "octocat/Hello-World", Owner: "octocat", Standing: model.StandingOwner, Threads: 4},
+			{Repo: "acme-corp/.github", Owner: "acme-corp", Standing: model.StandingMember, OrgPublic: &on, Threads: 1},
+		},
+		Unlinked: []model.UnlinkedAuthor{
+			{Repo: "octocat/Hello-World", Name: "The Octocat", Email: "octocat@example.com", Commits: 12, Match: "address"},
+			// A name match where GitHub gave no address at all.
+			{Repo: "octocat/Hello-World", Name: "The Octocat", Commits: 2, Match: "name"},
+			// Somebody else: a name, a count, and no address.
+			{Repo: "octocat/widget.py", Name: "A Friend", Commits: 3},
+			{Repo: "octocat/Hello-World", Commits: 1},
+		},
+		Signing: []model.SigningKey{
+			// A key id, a version 4 fingerprint and a version 6 one.
+			{Kind: "pgp", Key: "AAAABBBBCCCCDDDD", Commits: 9},
+			{Kind: "pgp", Key: strings.Repeat("AB", 20), Commits: 3},
+			{Kind: "pgp", Key: strings.Repeat("AB", 32), Commits: 1},
+			{Kind: "ssh", Key: "SHA256:" + strings.Repeat("a", 43), Commits: 4},
+			{Kind: "web", Key: "4AEE18F83AFDEB23", Commits: 89},
+			// An x509 signature names no key the scan can read.
+			{Kind: "x509", Commits: 1},
+		},
+		Calendar: []model.CalendarDay{{Date: "2025-01-01"}, {Date: "2024-02-29", Count: 7}},
+		Circle: &model.Circle{
+			FollowingTotal: 64, FollowingRead: 64, FollowersTotal: 117, FollowersRead: 100,
+			FollowingLocations: []model.Tally{{Value: "Ha Noi, Viet Nam", Count: 12}, {Value: "@acme-corp", Count: 1}},
+			FollowerCompanies:  []model.Tally{{Value: "acme-corp", Count: 5}},
+		},
+		Deployments: []model.Deployment{
+			{Repo: "octocat/Hello-World", Environment: "production", Host: "one.example.com", By: "a-hosting-app", Count: 40},
+			// An environment whose address the newest status never named.
+			{Repo: "octocat/Hello-World", Environment: "preview - a branch", Count: 2},
+			{Repo: "octocat/widget.py", Environment: "github-pages", Host: "octocat.example.com", By: "pages-build-deployment", Count: 1},
+		},
+		StarLists: []model.StarList{
+			{Name: "Tools I use", Slug: "tools", URL: "https://github.com/stars/octocat/lists/tools", Description: "day to day", Repos: 21},
+			{Name: "To read", Slug: "to-read_2", URL: "https://github.com/stars/octocat/lists/to-read_2"},
+		},
+		CodeMentions: []model.CodeMention{
+			{Kind: "codeowners", Repo: "acme-corp/app", Owner: "acme-corp", Path: "CODEOWNERS", Excerpt: "docs/ @octocat", URL: "https://github.com/acme-corp/app/blob/HEAD/CODEOWNERS"},
+			{Kind: "address", Repo: "a-friend/lib", Owner: "a-friend", Path: "vendor/one/go.mod", Excerpt: "octocat@example.com", URL: "https://github.com/a-friend/lib/blob/HEAD/vendor/one/go.mod"},
+			{Kind: "login", Repo: "a-friend/lib", Path: "AUTHORS.md", URL: "https://github.com/a-friend/lib/blob/HEAD/AUTHORS.md"},
+		},
+		Commits: []model.Commit{
+			{Repo: "octocat/Hello-World", SHA: sha, SigKind: "web", SigKey: "4AEE18F83AFDEB23", SigReason: "valid"},
+			{Repo: "octocat/Hello-World", SHA: strings.Repeat("c", 40), SigReason: "unsigned"},
+			{Repo: "octocat/Hello-World", SHA: strings.Repeat("d", 40), SigKind: "x509", SigReason: "unverified_email"},
+		},
+		PRs: []model.PullRequest{
+			{Repo: "acme-corp/app", Number: 1, Association: "COLLABORATOR"},
+			{Repo: "acme-corp/app", Number: 2, Association: "FIRST_TIME_CONTRIBUTOR"},
+			{Repo: "acme-corp/app", Number: 3},
+		},
 	}
 }
 
@@ -186,14 +246,23 @@ func TestCleanKeepsWhatAScanWrites(t *testing.T) {
 		t.Errorf("Clean dropped %d record(s) a scan writes", dropped)
 	}
 	for name, n := range map[string][2]int{
-		"issues":       {len(rep.Issues), len(want.Issues)},
-		"removed":      {len(rep.Removed), len(want.Removed)},
-		"elsewhere":    {len(rep.Presence), len(want.Presence)},
-		"packages":     {len(rep.Packages), len(want.Packages)},
-		"snapshots":    {len(rep.Snapshots), len(want.Snapshots)},
-		"web mentions": {len(rep.WebMentions), len(want.WebMentions)},
-		"pinned":       {len(rep.Extras.Pinned), len(want.Extras.Pinned)},
-		"sponsoring":   {len(rep.Extras.Sponsoring), len(want.Extras.Sponsoring)},
+		"issues":        {len(rep.Issues), len(want.Issues)},
+		"removed":       {len(rep.Removed), len(want.Removed)},
+		"elsewhere":     {len(rep.Presence), len(want.Presence)},
+		"packages":      {len(rep.Packages), len(want.Packages)},
+		"snapshots":     {len(rep.Snapshots), len(want.Snapshots)},
+		"web mentions":  {len(rep.WebMentions), len(want.WebMentions)},
+		"pinned":        {len(rep.Extras.Pinned), len(want.Extras.Pinned)},
+		"sponsoring":    {len(rep.Extras.Sponsoring), len(want.Extras.Sponsoring)},
+		"access":        {len(rep.Access), len(want.Access)},
+		"unlinked":      {len(rep.Unlinked), len(want.Unlinked)},
+		"signing keys":  {len(rep.Signing), len(want.Signing)},
+		"calendar":      {len(rep.Calendar), len(want.Calendar)},
+		"deployments":   {len(rep.Deployments), len(want.Deployments)},
+		"star lists":    {len(rep.StarLists), len(want.StarLists)},
+		"code mentions": {len(rep.CodeMentions), len(want.CodeMentions)},
+		"commits":       {len(rep.Commits), len(want.Commits)},
+		"pull requests": {len(rep.PRs), len(want.PRs)},
 	} {
 		if n[0] != n[1] {
 			t.Errorf("%s: %d of %d kept", name, n[0], n[1])
@@ -201,6 +270,51 @@ func TestCleanKeepsWhatAScanWrites(t *testing.T) {
 	}
 	if rep.Extras.Pronouns != "they/them" || rep.Extras.Sponsors == nil || *rep.Extras.Sponsors != 1 {
 		t.Errorf("the account's own words were altered: %+v", rep.Extras)
+	}
+	// The fields GitHub writes on a record that is about something else are
+	// cleared and not dropped, so a legitimate one has to survive whole.
+	if rep.Commits[0].SigKind != "web" || rep.Commits[0].SigKey != "4AEE18F83AFDEB23" || rep.Commits[0].SigReason != "valid" {
+		t.Errorf("a signature a scan wrote was scrubbed: %+v", rep.Commits[0])
+	}
+	if rep.PRs[0].Association != "COLLABORATOR" || rep.Issues[0].Association != "MEMBER" {
+		t.Errorf("a standing a scan wrote was scrubbed: %q and %q", rep.PRs[0].Association, rep.Issues[0].Association)
+	}
+	if rep.Circle == nil || len(rep.Circle.FollowingLocations) != 2 || rep.Circle.FollowersRead != 100 {
+		t.Errorf("the circle after cleaning: %+v", rep.Circle)
+	}
+
+	// Every standing, kind and reason the report format defines is one Clean
+	// knows. One added to the model and not here would have its rows dropped.
+	for _, standing := range []string{model.StandingCollaborator, model.StandingMember, model.StandingOwner} {
+		row := &model.Report{Target: "octocat", Access: []model.Access{{Repo: "acme-corp/app", Owner: "acme-corp", Standing: standing}}}
+		if Clean(row) != 0 {
+			t.Errorf("an access row of standing %q was dropped", standing)
+		}
+	}
+	for _, kind := range []string{"pgp", "ssh", "x509", "web"} {
+		row := &model.Report{Target: "octocat", Signing: []model.SigningKey{{Kind: kind, Key: "AAAABBBBCCCCDDDD"}}}
+		if Clean(row) != 0 {
+			t.Errorf("a key of kind %q was dropped", kind)
+		}
+	}
+	for _, match := range []string{"name", "address"} {
+		row := &model.Report{Target: "octocat", Unlinked: []model.UnlinkedAuthor{{Repo: "octocat/one", Match: match, Email: "octocat@example.com"}}}
+		if Clean(row) != 0 {
+			t.Errorf("an unlinked author matched by %q was dropped", match)
+		}
+	}
+	for _, kind := range []string{"codeowners", "address", "login"} {
+		row := &model.Report{Target: "octocat", CodeMentions: []model.CodeMention{
+			{Kind: kind, Repo: "a-friend/lib", Path: "x", URL: "https://github.com/a-friend/lib/blob/HEAD/x"}}}
+		if Clean(row) != 0 {
+			t.Errorf("a code mention of kind %q was dropped", kind)
+		}
+	}
+	for _, word := range []string{"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER", "NONE"} {
+		row := &model.Report{Target: "octocat", Issues: []model.Issue{{Repo: "acme-corp/app", Association: word}}}
+		if Clean(row) != 0 || row.Issues[0].Association != word {
+			t.Errorf("the standing %q was scrubbed off a thread", word)
+		}
 	}
 
 	// Every basis the report format defines is one Clean knows. A basis
@@ -322,6 +436,176 @@ func TestCleanDropsWhatAScanNeverWrites(t *testing.T) {
 	// A report with no extras at all is cleaned without a fault.
 	if dropped := Clean(&model.Report{Target: "octocat"}); dropped != 0 {
 		t.Errorf("an empty report: dropped = %d", dropped)
+	}
+}
+
+// TestCleanDropsWhatAScanNeverWritesInThePassingSections is the other side of
+// the guard for the sections read off records that are about something else.
+// None of these rows is read back by a later collector, so none can steer a
+// request: what a bad one can do is make a claim. A standing the report format
+// does not define would be shown as something; a host with credentials in it
+// shows one name and means another; an address on a row that nothing ties to
+// the account is a stranger's, and this tool does not carry those.
+func TestCleanDropsWhatAScanNeverWritesInThePassingSections(t *testing.T) {
+	good := model.Access{Repo: "acme-corp/app", Owner: "acme-corp", Standing: model.StandingCollaborator}
+	access := func(change func(*model.Access)) model.Access {
+		v := good
+		change(&v)
+		return v
+	}
+	key := model.SigningKey{Kind: "pgp", Key: "AAAABBBBCCCCDDDD", Commits: 3}
+	withKey := func(change func(*model.SigningKey)) model.SigningKey {
+		v := key
+		change(&v)
+		return v
+	}
+	deploy := model.Deployment{Repo: "octocat/one", Environment: "production", Host: "one.example.com", By: "an-app", Count: 2}
+	withDeploy := func(change func(*model.Deployment)) model.Deployment {
+		v := deploy
+		change(&v)
+		return v
+	}
+	list := model.StarList{Name: "Tools", Slug: "tools", URL: "https://github.com/stars/octocat/lists/tools"}
+	withList := func(change func(*model.StarList)) model.StarList {
+		v := list
+		change(&v)
+		return v
+	}
+	mention := model.CodeMention{Kind: "codeowners", Repo: "acme-corp/app", Owner: "acme-corp", Path: "CODEOWNERS", URL: "https://github.com/acme-corp/app/blob/HEAD/CODEOWNERS"}
+	withMention := func(change func(*model.CodeMention)) model.CodeMention {
+		v := mention
+		change(&v)
+		return v
+	}
+
+	cases := map[string]*model.Report{
+		"access in a path that climbs":      {Access: []model.Access{access(func(v *model.Access) { v.Repo = "../../user" })}},
+		"access with an unknown standing":   {Access: []model.Access{access(func(v *model.Access) { v.Standing = "admin" })}},
+		"access with no standing":           {Access: []model.Access{access(func(v *model.Access) { v.Standing = "" })}},
+		"access, standing in another case":  {Access: []model.Access{access(func(v *model.Access) { v.Standing = "Collaborator" })}},
+		"access filed under another owner":  {Access: []model.Access{access(func(v *model.Access) { v.Owner = "octocat" })}},
+		"access with no owner":              {Access: []model.Access{access(func(v *model.Access) { v.Owner = "" })}},
+		"unlinked in a bad repository":      {Unlinked: []model.UnlinkedAuthor{{Repo: "octocat/..", Match: "name"}}},
+		"unlinked, address with no match":   {Unlinked: []model.UnlinkedAuthor{{Repo: "octocat/one", Email: "a-friend@example.com"}}},
+		"unlinked with an unknown match":    {Unlinked: []model.UnlinkedAuthor{{Repo: "octocat/one", Match: "hunch", Email: "octocat@example.com"}}},
+		"unlinked, address that is not one": {Unlinked: []model.UnlinkedAuthor{{Repo: "octocat/one", Match: "name", Email: "not an address"}}},
+		"unlinked, name with an escape":     {Unlinked: []model.UnlinkedAuthor{{Repo: "octocat/one", Name: "a\x1b[2Jb"}}},
+		"unlinked, name far too long":       {Unlinked: []model.UnlinkedAuthor{{Repo: "octocat/one", Name: strings.Repeat("a", 501)}}},
+		"key of an unknown kind":            {Signing: []model.SigningKey{withKey(func(v *model.SigningKey) { v.Kind = "minisign" })}},
+		"key of no kind":                    {Signing: []model.SigningKey{withKey(func(v *model.SigningKey) { v.Kind = "" })}},
+		"key that is not hex":               {Signing: []model.SigningKey{withKey(func(v *model.SigningKey) { v.Key = "ZZZZBBBBCCCCDDDD" })}},
+		"key in lower case hex":             {Signing: []model.SigningKey{withKey(func(v *model.SigningKey) { v.Key = "aaaabbbbccccdddd" })}},
+		"key of an odd length":              {Signing: []model.SigningKey{withKey(func(v *model.SigningKey) { v.Key = "AAAABBBBCCCCDDDDEE" })}},
+		"key that is a whole address":       {Signing: []model.SigningKey{withKey(func(v *model.SigningKey) { v.Key = "https://evil.example/k" })}},
+		"ssh key with no digest":            {Signing: []model.SigningKey{withKey(func(v *model.SigningKey) { v.Kind, v.Key = "ssh", "SHA256:short" })}},
+		"calendar day that is not a date":   {Calendar: []model.CalendarDay{{Date: "yesterday"}}},
+		"calendar day that does not exist":  {Calendar: []model.CalendarDay{{Date: "2025-02-30"}}},
+		"calendar day with no date":         {Calendar: []model.CalendarDay{{Count: 3}}},
+		"calendar day with the time on it":  {Calendar: []model.CalendarDay{{Date: "2025-01-01T00:00:00Z"}}},
+		"calendar day counted backwards":    {Calendar: []model.CalendarDay{{Date: "2025-01-01", Count: -1}}},
+		"tally with no value":               {Circle: &model.Circle{FollowingLocations: []model.Tally{{Value: " ", Count: 2}}}},
+		"tally counted backwards":           {Circle: &model.Circle{FollowingLocations: []model.Tally{{Value: "Hanoi", Count: -1}}}},
+		"tally with an escape in it":        {Circle: &model.Circle{FollowerCompanies: []model.Tally{{Value: "acme\x1b[2Jcorp", Count: 1}}}},
+		"tally far too long":                {Circle: &model.Circle{FollowerLocations: []model.Tally{{Value: strings.Repeat("a", 201), Count: 1}}}},
+		"a circle read backwards":           {Circle: &model.Circle{FollowersRead: -1}},
+		"deployment in a bad repository":    {Deployments: []model.Deployment{withDeploy(func(v *model.Deployment) { v.Repo = "octocat/one/extra" })}},
+		"deployment host that is a URL":     {Deployments: []model.Deployment{withDeploy(func(v *model.Deployment) { v.Host = "https://one.example.com/" })}},
+		"deployment host with credentials":  {Deployments: []model.Deployment{withDeploy(func(v *model.Deployment) { v.Host = "github.com@evil.example" })}},
+		"deployment host with a port":       {Deployments: []model.Deployment{withDeploy(func(v *model.Deployment) { v.Host = "one.example.com:8443" })}},
+		"deployment host with a path":       {Deployments: []model.Deployment{withDeploy(func(v *model.Deployment) { v.Host = "one.example.com/admin" })}},
+		"deployment host with an escape":    {Deployments: []model.Deployment{withDeploy(func(v *model.Deployment) { v.Host = "one.example.com\x1b[2J" })}},
+		"deployment counted backwards":      {Deployments: []model.Deployment{withDeploy(func(v *model.Deployment) { v.Count = -1 })}},
+		"star list with no slug":            {StarLists: []model.StarList{withList(func(v *model.StarList) { v.Slug = "" })}},
+		"star list, slug that climbs":       {StarLists: []model.StarList{withList(func(v *model.StarList) { v.Slug = "../../octocat" })}},
+		"star list off github.com":          {StarLists: []model.StarList{withList(func(v *model.StarList) { v.URL = "https://evil.example/stars" })}},
+		"star list on a look-alike host":    {StarLists: []model.StarList{withList(func(v *model.StarList) { v.URL = "https://github.com.evil.example/x" })}},
+		"star list with a script address":   {StarLists: []model.StarList{withList(func(v *model.StarList) { v.URL = "javascript:alert(1)" })}},
+		"star list with no name":            {StarLists: []model.StarList{withList(func(v *model.StarList) { v.Name = " " })}},
+		"code mention of an unknown kind":   {CodeMentions: []model.CodeMention{withMention(func(v *model.CodeMention) { v.Kind = "readme" })}},
+		"code mention in a bad repository":  {CodeMentions: []model.CodeMention{withMention(func(v *model.CodeMention) { v.Repo = "a b/c" })}},
+		"code mention off github.com":       {CodeMentions: []model.CodeMention{withMention(func(v *model.CodeMention) { v.URL = "https://evil.example/f" })}},
+		"code mention with credentials":     {CodeMentions: []model.CodeMention{withMention(func(v *model.CodeMention) { v.URL = "https://github.com@evil.example/f" })}},
+		"code mention of another owner":     {CodeMentions: []model.CodeMention{withMention(func(v *model.CodeMention) { v.Owner = "octocat" })}},
+		"code mention, excerpt far too big": {CodeMentions: []model.CodeMention{withMention(func(v *model.CodeMention) { v.Excerpt = strings.Repeat("a", 1001) })}},
+		"code mention, excerpt escape":      {CodeMentions: []model.CodeMention{withMention(func(v *model.CodeMention) { v.Excerpt = "a\x1b[2Jb" })}},
+	}
+	for name, rep := range cases {
+		rep.Target = "octocat"
+		if dropped := Clean(rep); dropped != 1 {
+			t.Errorf("%s: dropped = %d, want 1", name, dropped)
+		}
+		left := len(rep.Access) + len(rep.Unlinked) + len(rep.Signing) + len(rep.Calendar) +
+			len(rep.Deployments) + len(rep.StarLists) + len(rep.CodeMentions)
+		if c := rep.Circle; c != nil {
+			left += len(c.FollowingLocations) + len(c.FollowingCompanies) + len(c.FollowerLocations) + len(c.FollowerCompanies)
+		}
+		if left != 0 {
+			t.Errorf("%s: the record survived", name)
+		}
+	}
+}
+
+// TestCleanScrubsAFieldAndKeepsTheRecord: a word GitHub writes beside a
+// commit or a thread is not a reason to throw the commit or the thread away.
+// The value goes, the record stays, and the loss is counted.
+func TestCleanScrubsAFieldAndKeepsTheRecord(t *testing.T) {
+	sha := strings.Repeat("a", 40)
+	cases := map[string]struct {
+		report *model.Report
+		field  func(*model.Report) string
+	}{
+		"a signature of an unknown kind": {
+			&model.Report{Commits: []model.Commit{{Repo: "octocat/one", SHA: sha, SigKind: "minisign"}}},
+			func(r *model.Report) string { return r.Commits[0].SigKind }},
+		"a key that is not a key": {
+			&model.Report{Commits: []model.Commit{{Repo: "octocat/one", SHA: sha, SigKey: "https://evil.example/k"}}},
+			func(r *model.Report) string { return r.Commits[0].SigKey }},
+		"a verdict GitHub does not write": {
+			&model.Report{Commits: []model.Commit{{Repo: "octocat/one", SHA: sha, SigReason: "TOTALLY VALID"}}},
+			func(r *model.Report) string { return r.Commits[0].SigReason }},
+		"a verdict with an escape in it": {
+			&model.Report{Commits: []model.Commit{{Repo: "octocat/one", SHA: sha, SigReason: "valid\x1b[2J"}}},
+			func(r *model.Report) string { return r.Commits[0].SigReason }},
+		"a standing on a pull request": {
+			&model.Report{PRs: []model.PullRequest{{Repo: "acme-corp/app", Association: "ADMINISTRATOR"}}},
+			func(r *model.Report) string { return r.PRs[0].Association }},
+		"a standing in the wrong case": {
+			&model.Report{Issues: []model.Issue{{Repo: "acme-corp/app", Association: "collaborator"}}},
+			func(r *model.Report) string { return r.Issues[0].Association }},
+	}
+	for name, c := range cases {
+		c.report.Target = "octocat"
+		dropped := Clean(c.report)
+		if dropped != 1 {
+			t.Errorf("%s: dropped = %d, want 1", name, dropped)
+		}
+		if got := c.field(c.report); got != "" {
+			t.Errorf("%s: the value survived as %q", name, got)
+		}
+		if len(c.report.Commits)+len(c.report.PRs)+len(c.report.Issues) != 1 {
+			t.Errorf("%s: the record was thrown away over one field", name)
+		}
+	}
+}
+
+// TestCleanBoundsTheCalendarAndTheTallies: the lists that can be long are
+// cut, and what was cut is counted so the report says so.
+func TestCleanBoundsTheCalendarAndTheTallies(t *testing.T) {
+	day := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+	rep := &model.Report{Target: "octocat"}
+	for i := 0; i < maxCalendarDays+10; i++ {
+		rep.Calendar = append(rep.Calendar, model.CalendarDay{Date: day.AddDate(0, 0, i).Format("2006-01-02")})
+	}
+	circle := &model.Circle{}
+	for i := 0; i < maxCircleTallies+5; i++ {
+		circle.FollowingLocations = append(circle.FollowingLocations, model.Tally{Value: fmt.Sprint("place ", i), Count: 1})
+	}
+	rep.Circle = circle
+	if dropped := Clean(rep); dropped != 15 {
+		t.Errorf("dropped = %d, want 15", dropped)
+	}
+	if len(rep.Calendar) != maxCalendarDays || len(rep.Circle.FollowingLocations) != maxCircleTallies {
+		t.Errorf("%d days and %d tallies survived", len(rep.Calendar), len(rep.Circle.FollowingLocations))
 	}
 }
 

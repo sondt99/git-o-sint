@@ -42,8 +42,29 @@ func reportModel(width, height int) *uiModel {
 		Removed:     make([]model.RemovedCommit, 17),
 		Snapshots:   make([]model.Snapshot, 5),
 		WebMentions: make([]model.WebMention, 31),
+		// What GitHub says in passing, on records that are about something
+		// else. Each adds another tab with a count to the bar.
+		Access:       make([]model.Access, 7),
+		Unlinked:     make([]model.UnlinkedAuthor, 6),
+		Signing:      make([]model.SigningKey, 3),
+		Calendar:     calendarDays(400),
+		Circle:       &model.Circle{FollowingTotal: 64, FollowingRead: 64, FollowingLocations: make([]model.Tally, 12)},
+		Deployments:  make([]model.Deployment, 4),
+		StarLists:    make([]model.StarList, 4),
+		CodeMentions: make([]model.CodeMention, 5),
 	}
 	return m
+}
+
+// calendarDays is n consecutive days with a contribution on every other one,
+// so the summary has a span, active days and a busiest day to report.
+func calendarDays(n int) []model.CalendarDay {
+	start := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	out := make([]model.CalendarDay, 0, n)
+	for i := 0; i < n; i++ {
+		out = append(out, model.CalendarDay{Date: start.AddDate(0, 0, i).Format("2006-01-02"), Count: i % 2})
+	}
+	return out
 }
 
 // paneText is one pane's lines as a reader with no colour sees them.
@@ -443,6 +464,154 @@ func TestSummaryShowsWhatTheAccountSaysAboutItself(t *testing.T) {
 	}
 }
 
+func truth() *bool   { v := true; return &v }
+func untruth() *bool { v := false; return &v }
+
+// TestAccessPaneNeverCallsACollaboratorAMember is the rule the pane exists
+// under. The same collaborator mark is shown for an outside collaborator and
+// for a member of the owning organization who does not show the membership,
+// so nothing in the pane may turn it into a membership. The mark that says
+// which rows are the finding is a word at the start of the row, so it
+// survives a terminal with no colour.
+func TestAccessPaneNeverCallsACollaboratorAMember(t *testing.T) {
+	m := newModel(context.Background(), Config{})
+	m.phase, m.width = phaseReport, 160
+	when := time.Date(2024, 3, 1, 10, 0, 0, 0, time.UTC)
+	m.report = model.Report{Target: "octocat", Access: []model.Access{
+		{Repo: "octocat/one", Owner: "octocat", Standing: model.StandingOwner, Threads: 2, FirstSeen: when, LastSeen: when},
+		{Repo: "acme-corp/app", Owner: "acme-corp", Standing: model.StandingCollaborator, OrgPublic: untruth(), Threads: 39, FirstSeen: when, LastSeen: when},
+		{Repo: "a-friend/tool", Owner: "a-friend", Standing: model.StandingCollaborator, Threads: 1, FirstSeen: when, LastSeen: when},
+		{Repo: "acme-corp/site", Owner: "acme-corp", Standing: model.StandingMember, OrgPublic: truth(), Threads: 4, FirstSeen: when, LastSeen: when},
+	}}
+	lines := paneText(m, "access")
+	text := strings.Join(lines, "\n")
+
+	finding := lines[lineWith(t, lines, "acme-corp/app")]
+	if !strings.HasPrefix(strings.TrimSpace(finding), "LEAD") {
+		t.Errorf("the finding is not marked at the start of its row: %q", finding)
+	}
+	if strings.Contains(strings.ToLower(finding), "member of") {
+		t.Errorf("a collaborator row calls the account a member: %q", finding)
+	}
+	if !strings.Contains(finding, "given access") {
+		t.Errorf("the collaborator row does not say what the mark means: %q", finding)
+	}
+	// The three answers of the owner's member list stay apart.
+	if got := lines[lineWith(t, lines, "a-friend/tool")]; !strings.Contains(got, "not checked") {
+		t.Errorf("an unchecked member list reads as a checked one: %q", got)
+	}
+	if got := lines[lineWith(t, lines, "acme-corp/site")]; strings.Contains(got, "LEAD") {
+		t.Errorf("a public member row is marked as the finding: %q", got)
+	}
+	// And the sentences that say how far the mark goes are on screen whole,
+	// not cut off at the right edge.
+	for _, sentence := range []string{"GitHub does not say which", "GitHub stamps today's standing on old threads too"} {
+		if !strings.Contains(text, sentence) {
+			t.Errorf("the pane does not carry %q:\n%s", sentence, text)
+		}
+	}
+	for _, line := range lines {
+		if lipgloss.Width(line) > m.width {
+			t.Errorf("a line is wider than the terminal and will be cut: %q", line)
+		}
+	}
+}
+
+// TestUnlinkedPaneShowsNoStrangersAddress: a row that nothing ties to the
+// account is somebody else, and their address is not put on the screen,
+// whatever the record carries.
+func TestUnlinkedPaneShowsNoStrangersAddress(t *testing.T) {
+	m := newModel(context.Background(), Config{})
+	m.phase, m.width = phaseReport, 160
+	m.report = model.Report{Target: "octocat", Unlinked: []model.UnlinkedAuthor{
+		{Repo: "octocat/one", Name: "The Octocat", Email: "octo@example.com", Commits: 12, Match: "address"},
+		{Repo: "octocat/one", Name: "A Friend", Email: "a-friend@example.com", Commits: 3},
+	}}
+	text := strings.Join(paneText(m, "unlinked"), "\n")
+	if strings.Contains(text, "a-friend@example.com") {
+		t.Errorf("a stranger's address is on screen:\n%s", text)
+	}
+	if !strings.Contains(text, "octo@example.com") {
+		t.Errorf("the address of a row taken for the account is the finding and is missing:\n%s", text)
+	}
+	if !strings.Contains(text, "free text that anyone can write") {
+		t.Errorf("nothing says a name on a commit is free text:\n%s", text)
+	}
+	if at, friend := lineWith(t, paneText(m, "unlinked"), "octo@example.com"), lineWith(t, paneText(m, "unlinked"), "A Friend"); at > friend {
+		t.Error("the rows taken for the account should come first")
+	}
+}
+
+// TestSigningPaneKeepsTheThreeAnswersApart: listed, not listed and could not
+// be checked are three different facts, and GitHub's own key is none of them.
+func TestSigningPaneKeepsTheThreeAnswersApart(t *testing.T) {
+	m := newModel(context.Background(), Config{})
+	m.phase, m.width = phaseReport, 200
+	m.report = model.Report{Target: "octocat", Signing: []model.SigningKey{
+		{Kind: "pgp", Key: "AAAABBBBCCCCDDDD", Commits: 40, Listed: truth()},
+		{Kind: "web", Key: "4AEE18F83AFDEB23", Commits: 89},
+		{Kind: "ssh", Key: "SHA256:" + strings.Repeat("a", 43), Commits: 5},
+		{Kind: "pgp", Key: "EEEEFFFF00001111", Commits: 7, Listed: untruth()},
+	}}
+	lines := paneText(m, "signing")
+	if at, listed := lineWith(t, lines, "EEEEFFFF00001111"), lineWith(t, lines, "AAAABBBBCCCCDDDD"); at > listed {
+		t.Error("the key the profile no longer lists should lead")
+	}
+	if got := lines[lineWith(t, lines, "EEEEFFFF00001111")]; !strings.Contains(got, "LEAD") || !strings.Contains(got, "not listed") {
+		t.Errorf("the key that leads is not marked: %q", got)
+	}
+	if got := lines[lineWith(t, lines, "SHA256:")]; !strings.Contains(got, "could not be checked") {
+		t.Errorf("a listing nobody checked reads as one that was: %q", got)
+	}
+	if got := lines[lineWith(t, lines, "4AEE18F83AFDEB23")]; !strings.Contains(got, "GitHub's own key") {
+		t.Errorf("GitHub's own key reads as one of the account's: %q", got)
+	}
+}
+
+// TestCalendarPaneDoesNotPrintEveryDay: four hundred rows is not a summary,
+// and the day by day numbers have a table of their own.
+func TestCalendarPaneDoesNotPrintEveryDay(t *testing.T) {
+	m := reportModel(160, 40)
+	lines := paneText(m, "calendar")
+	if len(lines) > 60 {
+		t.Errorf("the pane printed %d lines for %d days", len(lines), len(m.report.Calendar))
+	}
+	text := strings.Join(lines, "\n")
+	for _, want := range []string{"400 day(s) observed", "2025-01-01 to 2026-02-04", "activity and not a number of public commits", "Monday", "Sunday", "2025-01"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("the pane is missing %q:\n%s", want, text)
+		}
+	}
+}
+
+// TestCirclePaneSaysWhenAListWasReadInPart: the most common location of a
+// list read in part is not the most common location of the list.
+func TestCirclePaneSaysWhenAListWasReadInPart(t *testing.T) {
+	m := newModel(context.Background(), Config{})
+	m.phase, m.width = phaseReport, 160
+	m.report = model.Report{Target: "octocat", Circle: &model.Circle{
+		FollowingTotal: 64, FollowingRead: 64,
+		FollowersTotal: 400, FollowersRead: 100,
+		FollowingLocations: []model.Tally{{Value: "Hanoi", Count: 12}, {Value: "Ha Noi", Count: 3}},
+		FollowerLocations:  []model.Tally{{Value: "Berlin", Count: 20}},
+	}}
+	lines := paneText(m, "circle")
+	text := strings.Join(lines, "\n")
+	if !strings.Contains(text, "100 of 400 read, so the counts cover that part of the list") {
+		t.Errorf("a list read in part does not say so:\n%s", text)
+	}
+	if !strings.Contains(text, "near spellings are counted apart") {
+		t.Errorf("nothing says the values are counted as written:\n%s", text)
+	}
+	// The followed accounts lead, and near spellings stay apart.
+	if follows, followers := lineWith(t, lines, "ACCOUNTS IT FOLLOWS"), lineWith(t, lines, "ACCOUNTS THAT FOLLOW IT"); follows > followers {
+		t.Error("who the account chose to follow should come first")
+	}
+	if lineWith(t, lines, "Hanoi ") == lineWith(t, lines, "Ha Noi") {
+		t.Error("two near spellings were merged")
+	}
+}
+
 // TestReportTextCannotDriveTheTerminal checks text from the report reaches the
 // screen as text. These sections carry strings chosen far from GitHub: a
 // package description, a page title on another site, a name on a registry. A
@@ -464,11 +633,24 @@ func TestReportTextCannotDriveTheTerminal(t *testing.T) {
 			Removed:     []model.RemovedCommit{{Repo: text, Ref: text, SHA: text, Message: text, AuthorName: text, AuthorLogin: text, AuthorEmail: text, URL: text, RemovedAt: when}},
 			Snapshots:   []model.Snapshot{{At: when, Name: text, URL: text}},
 			WebMentions: []model.WebMention{{Site: text, Title: text, Author: text, Link: text, URL: text, CreatedAt: when}},
+			// The sections read off records that are about something else
+			// carry text from further away again: a passage of a file in a
+			// stranger's repository, a location somebody typed into their
+			// own profile, the name on a commit.
+			Access:       []model.Access{{Repo: text, Owner: text, Standing: text, FirstSeen: when, LastSeen: when}},
+			Unlinked:     []model.UnlinkedAuthor{{Repo: text, Name: text, Email: text, Match: "name", Commits: 1}},
+			Signing:      []model.SigningKey{{Kind: text, Key: text, Commits: 1, FirstUsed: when, LastUsed: when}},
+			Calendar:     []model.CalendarDay{{Date: text, Count: 1}},
+			Circle:       &model.Circle{FollowingTotal: 1, FollowingRead: 1, FollowingLocations: []model.Tally{{Value: text, Count: 1}}},
+			Deployments:  []model.Deployment{{Repo: text, Environment: text, Host: text, By: text, Count: 1, LastAt: when}},
+			StarLists:    []model.StarList{{Name: text, Slug: text, Description: text, URL: text, Repos: 1}},
+			CodeMentions: []model.CodeMention{{Kind: "codeowners", Repo: text, Owner: text, Path: text, Excerpt: text, URL: text}},
 		}
 		return m
 	}
 	hostile, harmless := build(payload), build("visible end")
-	for _, key := range []string{"summary", "issues", "elsewhere", "packages", "removed", "snapshots", "web"} {
+	for _, key := range []string{"summary", "issues", "elsewhere", "packages", "removed", "snapshots", "web",
+		"access", "unlinked", "signing", "calendar", "circle", "deployments", "starlists", "code"} {
 		view := on(hostile, key).View()
 		if !strings.Contains(view, "visible") {
 			t.Fatalf("%s: the text is not on screen, so nothing was tested:\n%q", key, view)
