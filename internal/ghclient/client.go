@@ -484,6 +484,23 @@ func (c *Client) GetJSON(ctx context.Context, path string, out any) error {
 	return json.Unmarshal(resp.Body, out)
 }
 
+// GetAcceptJSON fetches one REST resource asking for a media type of its
+// own, and decodes it. Code search needs this: without its text match type
+// the answer carries no passage to check a hit against.
+func (c *Client) GetAcceptJSON(ctx context.Context, path, accept string, out any) error {
+	if accept == "" {
+		accept = defaultAccept
+	}
+	resp, err := c.do(ctx, http.MethodGet, c.restURL(path), nil, accept)
+	if err != nil {
+		return err
+	}
+	if out == nil {
+		return nil
+	}
+	return json.Unmarshal(resp.Body, out)
+}
+
 func (c *Client) restURL(path string) string {
 	if strings.HasPrefix(path, "http") {
 		return path

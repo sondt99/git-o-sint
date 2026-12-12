@@ -935,6 +935,9 @@ func Pipeline() []Collector {
 		// GraphQL only, and it names nobody: it counts what the accounts
 		// around this one wrote about themselves.
 		Circle{},
+		// After Emails and Repos: it searches for the account's own
+		// addresses, and drops a hit in a repository of the account's own.
+		Code{},
 		Relations{},
 	}
 }
