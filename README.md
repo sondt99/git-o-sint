@@ -88,9 +88,21 @@ Only gaps are counted in the summary. `gosint scan --format csv --section warnin
 | `elsewhere` | Accounts on other services tied to this one: Keybase proofs, crates.io, GitLab, Docker Hub, Hacker News, Gravatar by an address the account commits under. Every row says what its tie rests on, down to a shared name, which is a lead and marked as one. Works with no token |
 | `packages` | What is published to npm, PyPI and crates.io from the account's repositories, and the registry account that publishes it. Works with no token |
 | `web` | Archived copies of the profile page, one a year, with the display name each one showed, and stories on the open web that link to the account. Works with no token |
+| `unlinked` | Commit authors in the account's own repositories whose address belongs to no GitHub account. In a person's own repository those are often the person, on another machine. Matched to the account by a name it commits under or an address already tied to it, they are leads to another of its addresses; unmatched, no address is recorded at all. Works with no token |
+| `access` | Where GitHub says the account has been **let in**. Every issue, pull request and comment carries its author's standing in that repository, and a concealed organization member reads `MEMBER` to a fellow member and `COLLABORATOR` to everybody else. Recorded as an outside observer is shown it, so the report never states a membership GitHub hides. Access to an organization's repositories with no public membership is the finding |
+| `footprint` | Where the account's repositories are served from, in GitHub's own records: the Pages record with its custom domain, and deployment records with the host and the app that deploys them. Deployments work with no token |
+| `circle` | What the accounts around this one say about themselves, counted up: where the ones it follows say they are and who they say they work for, and the same for its followers. **No account is ever named.** A lead about the account's own place and employer, and nothing more |
+| `code` | Files in other people's repositories that name the account: a `CODEOWNERS` file making it a required reviewer, one of its commit addresses in a manifest or authors file, its login in a maintainers file. Needs a token |
 | `relations` | Ranked interaction strength with every other account the scan touched |
 
-Six of those reach outside GitHub: `elsewhere`, `packages` and `web` ask package registries, Keybase, the Wayback Machine and Hacker News. That tells each service which account is being looked up, so `--no-external` turns every such request off and the collectors record what they then left undone.
+Two more sections ride along on collectors that were already running, so they cost nothing:
+
+| Section | What it holds |
+|---|---|
+| Signing keys | Which keys the account's commits are signed with, read out of the signatures themselves, and whether its profile still lists each one. A key it signs with and no longer shows is the finding. GitHub signs what is committed in a browser with its own key, so the share of work done in the browser is readable too. Only a full commit walk returns signatures, so a scan with no token has none |
+| Contribution calendar | Every day of every year, with what the days add up to: the longest run of consecutive days, the longest quiet spell, the busiest day, the share falling on a weekend by the UTC date GitHub stamps. The counts are GitHub's own and include private contributions where the account shows them, so a day's count is activity and not public commits |
+
+Five of those reach outside GitHub: `elsewhere`, `packages` and `web` ask package registries, Keybase, the Wayback Machine and Hacker News. That tells each service which account is being looked up, so `--no-external` turns every such request off and the collectors record what they then left undone.
 
 The web report also draws four charts from that data: when the account commits by weekday and hour, public and private activity by year, the languages it writes in, and stars given month by month.
 
