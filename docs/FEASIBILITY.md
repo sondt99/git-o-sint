@@ -135,9 +135,9 @@ Status: **FULL**, including the credit role (`finder`, `reporter`, `analyst`, `r
 | Target | Why blocked |
 |---|---|
 | Private repos, private commits, private issues | Server side authorization, no bypass |
-| Which repos the private contributions belong to | Only the aggregate count is exposed |
-| Private org membership stated as fact | Inference only, must be labeled as inference |
-| Deleted or force-pushed commits | Reachable by SHA for a while, but there is no index to enumerate them |
+| Which repos the private contributions belong to | Only the aggregate count is exposed. Scoping it to one organization was tried and returns zero to a third party: see section 7 |
+| Private org membership stated as fact | Still never a fact. What GitHub does state in public is access: a concealed member's threads read `COLLABORATOR` to an outsider. Recorded as access, never as membership |
+| Deleted or force-pushed commits | No index of all of them. The public events feed is one for about 90 days: it names where each push started from, and GitHub still serves those commits |
 | Email of a user with no public commits and no GPG key | No surface exists |
 | IP addresses, login times, session data, 2FA state | Never exposed, not even to the account owner via API |
 | Full-text code search at scale | `code_search` quota is **10 per minute**, verified. Usable for spot checks only |
@@ -253,6 +253,15 @@ The plan in this document was six phases, all done. These are the things that we
 | GitHub uses 403 for "no" as well as for "slow down" | A refusal no longer closes the rate limit pool |
 | The repository listing includes repositories the account was only added to | They are not counted as owned |
 | `.patch` of a merge commit carries the merged series, with other people's addresses | Not used as a source of addresses |
+| A push whose two sides share no commit answers the comparison with a 404 whose only tell is its message | The client keeps GitHub's message with a 404, and such a push is read from the old tip of the branch: it removed everything the branch held |
+| Every thread and comment carries its author's standing in the repository. For a concealed organization membership the same threads read `MEMBER` to the account's own token and `COLLABORATOR` to a caller with none, while the public membership check answers 404 | Standing is read and recorded as the public sees it. Access to an organization's repositories with no public membership is the most direct public evidence of where an account works, and it is reported as access and nothing more |
+| `contributionsCollection(organizationID:)` returns zero restricted contributions to a third party, for members who show thousands (checked on eight public members of one organization) | There is no oracle for private work inside an organization, and nothing is built as if there were |
+| The account's own comments, asked for over GraphQL, come back with rows from private repositories when the token can see them | Another caller relative surface: private rows are dropped and counted |
+| A repository lists the authors of its commits whose address belongs to no account, apart from the rest, to anyone | In a person's own repository those are often the person on another machine. Matched to the account by name or address they are leads; unmatched, the address is never recorded |
+| A commit's signature is in the answer, and the key it was made with can be read from it with no library. GitHub's own key signs what is committed in the browser | Signing keys are read from the signatures, compared with what the profile lists now, and browser commits are told from the rest. Only the full commit walk returns signatures, so only a scan with a token has them |
+| A deployment with no token gets 60 core requests an hour as one bucket for every visitor, and a scan spends about 28 | About two scans an hour for a whole deployment. The page is told what is left before a scan starts, and everything added since is off or cut to one request in the anonymous plan |
+| The Postgres wire port is refused from some networks; the database's HTTPS endpoint is not | The shared store speaks HTTPS, which was the only transport that could be verified, and suits a serverless function that has no connection to pool |
+| Achievements are not in the signed out profile page, and watched repositories answer 204, for the accounts tried | Nothing is built on either |
 
 ## 8. Operating constraints
 
