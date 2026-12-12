@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { languages, rhythm, starTimeline, yearly } from "./charts";
-import type { Commit, ContribYear, Provenance, Repo, Report, Star } from "./types";
+import { calendar, languages, rhythm, starTimeline, yearly } from "./charts";
+import type { CalendarDay, Commit, ContribYear, Provenance, Repo, Report, Star } from "./types";
 
 // The page's tsconfig asks for no Node types, so the one Node global this
 // file needs is described here rather than leaning on types that only reach
@@ -809,5 +809,140 @@ describe("languages", () => {
     const repos = times(9, (i) => repo(`target/r-${i}`, `Lang-${i}`));
     const rows = ranks(languages(report({ repos })));
     expect(rows.at(-1)?.name).not.toBe("1 others");
+  });
+});
+
+/* ----------------------------------------------------------- calendar --- */
+
+/** One day a month from a given day, for as many months as asked for. */
+function calendarDays(from: string, months: number, count: (i: number) => number): CalendarDay[] {
+  const [y0 = 0, m0 = 0, d0 = 0] = from.split("-").map(Number);
+  return times(months, (i) => {
+    const y = y0 + Math.floor((m0 - 1 + i) / 12);
+    const m = ((m0 - 1 + i) % 12) + 1;
+    return { date: `${y}-${String(m).padStart(2, "0")}-${String(d0).padStart(2, "0")}`, count: count(i) };
+  });
+}
+
+describe("calendar", () => {
+  it("draws nothing when the calendar is missing or empty", () => {
+    expect(calendar(report())).toBe("");
+    expect(calendar(report({ calendar: [] }))).toBe("");
+  });
+
+  it("draws nothing for a single day, because one month is not a timeline", () => {
+    expect(calendar(report({ calendar: [{ date: "2024-03-15", count: 9 }] }))).toBe("");
+    // Two days inside one month are still one column.
+    expect(
+      calendar(report({ calendar: [{ date: "2024-03-15", count: 9 }, { date: "2024-03-16", count: 1 }] })),
+    ).toBe("");
+  });
+
+  it("adds the days up by month and gives a quiet month its own empty column", () => {
+    const html = calendar(
+      report({
+        calendar: [
+          { date: "2023-11-01", count: 2 },
+          { date: "2023-11-02", count: 3 },
+          { date: "2024-02-29", count: 4 },
+        ],
+      }),
+    );
+    expect(columnsOf(html)).toEqual([
+      ["Nov 2023", 5],
+      ["Dec 2023", 0],
+      ["Jan 2024", 0],
+      ["Feb 2024", 4],
+    ]);
+    // The year is named under the first column and under each January.
+    expect(ticks(html)).toEqual(["2023", "", "2024", ""]);
+    expect(html).toContain("The 3 days GitHub records for this account, from 2023-11-01 to 2024-02-29");
+    expect(html).toContain("9 in all");
+    expectCleanNumbers(html);
+  });
+
+  it("draws several years, one column per month of the span", () => {
+    const html = calendar(report({ calendar: calendarDays("2021-01-15", 36, (i) => i % 5) }));
+    expect(columnsOf(html)).toHaveLength(36);
+    expect(columnsOf(html)[0]).toEqual(["Jan 2021", 0]);
+    expect(columnsOf(html)[4]).toEqual(["May 2021", 4]);
+    expect(columnsOf(html).at(-1)).toEqual(["Dec 2023", 0]);
+    expect(ticks(html).filter(Boolean)).toEqual(["2021", "2022", "2023"]);
+    expectCleanNumbers(html);
+  });
+
+  it("draws the span when every day came back as nothing, and says it is nothing", () => {
+    const html = calendar(report({ calendar: calendarDays("2023-01-10", 12, () => 0) }));
+    expect(columnsOf(html)).toHaveLength(12);
+    expect(columnsOf(html).every(([, n]) => n === 0)).toBe(true);
+    expect(html).toContain("The 12 days GitHub records for this account, from 2023-01-10 to 2023-12-10");
+    expect(html).toContain("0 in all");
+    // Nothing is drawn above the baseline, and no height came out of a
+    // division by the nothing that was counted.
+    expect(heights(html)).toEqual([]);
+    expectCleanNumbers(html);
+  });
+
+  it("says a day's count is activity and not a number of public commits", () => {
+    const html = calendar(report({ calendar: calendarDays("2023-01-10", 6, () => 3) }));
+    expect(html).toContain(
+      "A day's count is GitHub's own and includes private contributions where the account shows them, so it is a day's activity and not a number of public commits",
+    );
+  });
+
+  it("leaves out a day whose date is not a date, and a count that is not a count", () => {
+    const html = calendar(
+      report({
+        calendar: [
+          { date: "2024-01-15", count: 4 },
+          { date: "2024-02-30", count: 99 },
+          { date: "2024-13-01", count: 99 },
+          { date: "0001-01-01T00:00:00Z", count: 99 },
+          { date: "2007-12-31", count: 99 },
+          { date: "", count: 99 },
+          { date: "not a date", count: 99 },
+          { date: "2024-02-15", count: Number.NaN },
+          { date: "2024-03-15", count: -5 },
+        ],
+      }),
+    );
+    expect(columnsOf(html)).toEqual([
+      ["Jan 2024", 4],
+      ["Feb 2024", 0],
+      ["Mar 2024", 0],
+    ]);
+    expect(html).toContain("The 3 days GitHub records");
+    expectCleanNumbers(html);
+  });
+
+  it("keeps the newest months when the span is longer than it can draw, and says how many days it left", () => {
+    // Twenty two years of months: two years more than the chart will draw.
+    const html = calendar(report({ calendar: calendarDays("2008-01-15", 22 * 12, () => 1) }));
+    expect(columnsOf(html)).toHaveLength(240);
+    expect(columnsOf(html)[0]).toEqual(["Jan 2010", 1]);
+    expect(html).toContain("24 more days are not drawn, falling before the 240 months shown.");
+    expect(html).toContain("The 240 days GitHub records");
+    expectCleanNumbers(html);
+  });
+
+  it("writes one day left out in the singular", () => {
+    const html = calendar(report({ calendar: calendarDays("2009-12-15", 20 * 12 + 1, () => 1) }));
+    expect(html).toContain("1 more day is not drawn");
+  });
+
+  it("puts no date of the report's into the page, because it rebuilds every one it draws", () => {
+    const hostile = '"><img src=x onerror=alert(1)>';
+    const html = calendar(
+      report({
+        calendar: [
+          { date: `2024-01-15${hostile}`, count: 1 },
+          { date: "2024-01-16", count: 1 },
+          { date: "2024-03-16", count: 1 },
+        ],
+      }),
+    );
+    expect(html).not.toContain("<img");
+    expect(html).not.toContain("onerror");
+    expect(html).toContain("The 2 days GitHub records for this account, from 2024-01-16 to 2024-03-16");
   });
 });

@@ -79,25 +79,39 @@ export function found(collector: string, r: Report, anonymous: boolean): string 
       return n(r.repos, "repository", "repositories");
     case "contribs":
       if (r.contributions?.length) {
-        return r.contributions.length === 1
-          ? "1 year of contributions"
-          : `${num(r.contributions.length)} years of contributions`;
+        const years =
+          r.contributions.length === 1
+            ? "1 year of contributions"
+            : `${num(r.contributions.length)} years of contributions`;
+        // The same step reads the day by day calendar. Said on the same line
+        // rather than left out: a reader watching the log would otherwise be
+        // told less than the step measured.
+        return r.calendar?.length ? `${years}, ${n(r.calendar, "day of calendar", "days of calendar")}` : years;
       }
       // Empty for a reason worth saying: this history exists only in
       // GraphQL, which GitHub does not open to a caller with no token.
       return anonymous ? "skipped, it needs a token" : "no contribution history";
     case "releases":
       return n(r.releases, "release", "releases");
-    case "commits":
-      return n(r.commits, "commit", "commits");
+    case "commits": {
+      const commits = n(r.commits, "commit", "commits");
+      // The signing keys are read out of the signatures on these same
+      // commits, by this same step, so the line counts both.
+      return r.signing_keys?.length
+        ? `${commits}, ${n(r.signing_keys, "signing key", "signing keys")}`
+        : commits;
+    }
     case "prs":
       return n(r.pull_requests, "pull request", "pull requests");
     case "advisories":
       return n(r.advisories, "advisory", "advisories");
     case "emails":
       return n(r.emails, "address", "addresses");
-    case "stars":
-      return n(r.starred, "starred repository", "starred repositories");
+    case "stars": {
+      const starred = n(r.starred, "starred repository", "starred repositories");
+      // The same step reads the named lists the stars are sorted into.
+      return r.star_lists?.length ? `${starred} in ${n(r.star_lists, "list", "lists")}` : starred;
+    }
     case "activity":
       return n(r.recent_activity, "recent event", "recent events");
     case "mentions":
@@ -108,6 +122,26 @@ export function found(collector: string, r: Report, anonymous: boolean): string 
       return n(r.issues, "issue", "issues");
     case "removed":
       return n(r.removed_commits, "removed commit", "removed commits");
+    case "unlinked":
+      return n(
+        r.unlinked_authors,
+        "commit author tied to no account",
+        "commit authors tied to no account",
+      );
+    case "access":
+      return n(r.access, "repository it has access to", "repositories it has access to");
+    case "footprint":
+      // Pages sites go to the list of accounts elsewhere, which another step
+      // also fills, so this line counts only what this step alone answers for.
+      return n(r.deployments, "deployment environment", "deployment environments");
+    case "circle":
+      // A count of rows would be a count of spellings. What this step
+      // measured is how many accounts around this one it managed to read.
+      return r.circle
+        ? `${num((r.circle.following_read ?? 0) + (r.circle.followers_read ?? 0))} accounts around it read`
+        : "0 accounts around it read";
+    case "code":
+      return n(r.code_mentions, "file naming it", "files naming it");
     case "declared":
       // Three collectors add to the one list of accounts elsewhere. This one
       // is answered for by the rows that rest on the account's own links, so

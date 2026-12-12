@@ -8,8 +8,10 @@ import {
   subject,
   uniq,
 } from "./format";
-import { languages, rhythm, starTimeline, yearly } from "./charts";
+import { calendar, calendarDay, calendarPoint, languages, rhythm, starTimeline, yearly } from "./charts";
 import type {
+  Access,
+  CodeMention,
   Extras,
   Issue,
   Presence,
@@ -17,6 +19,9 @@ import type {
   Relation,
   RepoHistory,
   Report,
+  SigningKey,
+  Tally,
+  UnlinkedAuthor,
   Warning,
   WarningKind,
 } from "./types";
@@ -41,19 +46,27 @@ export const SECTIONS: Section[] = [
   { key: "summary", title: "Summary", count: () => 0 },
   { key: "advisories", title: "Advisories", count: (r) => r.advisories?.length ?? 0, csv: "advisories" },
   { key: "mentions", title: "Named by others", count: (r) => r.mentions?.length ?? 0, csv: "mentions" },
+  { key: "code", title: "Named in code", count: (r) => r.code_mentions?.length ?? 0 },
   { key: "web", title: "On the web", count: (r) => r.web_mentions?.length ?? 0, csv: "web_mentions" },
   { key: "relations", title: "Relationships", count: (r) => r.relations?.length ?? 0, csv: "relations" },
+  { key: "circle", title: "Circle", count: circleCount },
   { key: "orgs", title: "Organizations", count: (r) => r.orgs?.length ?? 0, csv: "orgs" },
+  { key: "access", title: "Access", count: (r) => r.access?.length ?? 0 },
   { key: "repos", title: "Repositories", count: (r) => r.repos?.length ?? 0, csv: "repos" },
+  { key: "deployments", title: "Deployments", count: (r) => r.deployments?.length ?? 0 },
   { key: "packages", title: "Packages", count: (r) => r.packages?.length ?? 0, csv: "packages" },
   { key: "contributions", title: "Contributions", count: (r) => r.contributions?.length ?? 0, csv: "contribs" },
+  { key: "calendar", title: "Calendar", count: (r) => r.calendar?.length ?? 0 },
   { key: "commits", title: "Commits", count: (r) => r.commits?.length ?? 0, csv: "commits" },
+  { key: "signing", title: "Signing keys", count: (r) => r.signing_keys?.length ?? 0 },
+  { key: "unlinked", title: "Unlinked authors", count: (r) => r.unlinked_authors?.length ?? 0 },
   { key: "removed", title: "Removed commits", count: (r) => r.removed_commits?.length ?? 0, csv: "removed_commits" },
   { key: "prs", title: "Pull requests", count: (r) => r.pull_requests?.length ?? 0, csv: "prs" },
   { key: "issues", title: "Issues", count: (r) => r.issues?.length ?? 0, csv: "issues" },
   { key: "discussions", title: "Discussions", count: (r) => r.discussions?.length ?? 0, csv: "discussions" },
   { key: "releases", title: "Releases", count: (r) => r.releases?.length ?? 0, csv: "releases" },
   { key: "starred", title: "Starred", count: (r) => r.starred?.length ?? 0, csv: "starred" },
+  { key: "starlists", title: "Star lists", count: (r) => r.star_lists?.length ?? 0 },
   { key: "activity", title: "Recent activity", count: (r) => r.recent_activity?.length ?? 0, csv: "activity" },
   { key: "emails", title: "Email addresses", count: (r) => r.emails?.length ?? 0, csv: "emails" },
   { key: "identities", title: "Other accounts", count: (r) => r.identities?.length ?? 0, csv: "identities" },
@@ -275,9 +288,14 @@ function heading(title: string, note?: string, more?: { label: string; body: str
   </header>`;
 }
 
-/** An empty section always says why it is empty and, where it can, what would fill it. */
+/**
+ * An empty section always says why it is empty and, where it can, what would
+ * fill it. It is marked, because the hatched mark is used inside a section
+ * too, on a part of it that was read short: only this one says the section
+ * holds nothing at all.
+ */
 function nothing(message: string): string {
-  return `<p class="mark mark-blocked max-w-[60ch] py-0.5 text-[0.9375rem] leading-relaxed text-ink-soft">${message}</p>`;
+  return `<p data-nothing class="mark mark-blocked max-w-[60ch] py-0.5 text-[0.9375rem] leading-relaxed text-ink-soft">${message}</p>`;
 }
 
 function bar(percent: number, tone: "signal" | "ink"): string {
@@ -330,6 +348,20 @@ export function gapCount(r: Report): number {
   return (r.warnings ?? []).filter((w) => kindOf(w) === "gap").length;
 }
 
+/** The four tallies of the circle, as one count of the rows it will show. */
+function circleCount(r: Report): number {
+  return CIRCLE_TALLIES.reduce((n, group) => n + (group.of(r.circle)?.length ?? 0), 0);
+}
+
+/**
+ * The one word the terminal and the Markdown report put on a row that has to
+ * be checked before it is read as a finding. It comes ahead of the reason, so
+ * it is read before anything else in the cell.
+ */
+function lead(words: string): string {
+  return `<span class="text-xs font-semibold tracking-wide text-caution uppercase">Lead</span> ${escapeHtml(words)}`;
+}
+
 function sentence(value: string): string {
   return value ? value.charAt(0).toUpperCase() + value.slice(1) : value;
 }
@@ -360,6 +392,22 @@ export function renderSection(key: string, report: Report, layout: Layout): stri
       return packages(report, layout);
     case "removed":
       return removedCommits(report, layout);
+    case "access":
+      return access(report, layout);
+    case "unlinked":
+      return unlinked(report, layout);
+    case "signing":
+      return signing(report, layout);
+    case "calendar":
+      return calendarSection(report, layout);
+    case "circle":
+      return circle(report, layout);
+    case "deployments":
+      return deployments(report, layout);
+    case "starlists":
+      return starLists(report, layout);
+    case "code":
+      return codeMentions(report, layout);
     case "issues":
       return issues(report, layout);
     case "elsewhere":
@@ -1188,11 +1236,7 @@ function tieOf(p: Presence): string {
   const words =
     BASES.get(p.basis) ??
     (p.basis ? `unrecognised basis "${p.basis}": a lead to check` : "no basis recorded: a lead to check");
-  // The same one word the terminal and the Markdown report put on such a
-  // row, ahead of the reason, so it is read before anything else in the cell.
-  return isLead(p)
-    ? `<span class="text-xs font-semibold tracking-wide text-caution uppercase">Lead</span> ${escapeHtml(words)}`
-    : escapeHtml(words);
+  return isLead(p) ? lead(words) : escapeHtml(words);
 }
 
 function elsewhere(r: Report, layout: Layout): string {
@@ -1365,6 +1409,556 @@ function keys(r: Report, layout: Layout): string {
           layout,
         )
       : nothing("This account publishes no SSH or GPG keys."))
+  );
+}
+
+/* ----------------------------------- what GitHub says in passing --- */
+
+/**
+ * What a standing mark says, in words that claim no more than the mark does.
+ *
+ * A collaborator row must never read as a membership. GitHub shows that same
+ * mark to an outsider for an outside collaborator and for a member of the
+ * owning organization who does not show the membership, and it never says
+ * which of the two it is. A Map, because the standing comes out of the report
+ * and a plain object would answer for "constructor".
+ */
+const STANDINGS = new Map<string, string>([
+  ["collaborator", "has been given access here"],
+  ["member", "publicly one of the owner's members"],
+  ["owner", "owns the repository"],
+]);
+
+/** The finding: access to an organization's repository with no public membership. */
+function accessHidden(a: Access): boolean {
+  return a.standing === "collaborator" && a.org_public === false;
+}
+
+function standingWords(a: Access): string {
+  const words = STANDINGS.get(a.standing);
+  if (words) return escapeHtml(words);
+  // A standing this page does not know is held to the same standard as an
+  // unknown basis elsewhere: read as a lead, never as a finding.
+  return lead(
+    a.standing ? `unrecognised standing "${a.standing}": a lead to check` : "no standing recorded: a lead to check",
+  );
+}
+
+/**
+ * Whether the account is in the owner's public member list, in three states
+ * that have to look different: it is listed, it is not listed, and nothing
+ * was established either way.
+ */
+function membershipCell(a: Access): Cell {
+  if (a.org_public === true) return text("listed publicly");
+  if (a.org_public === false) {
+    return raw(`<span class="text-caution">not listed publicly</span>`);
+  }
+  return text("not known");
+}
+
+function access(r: Report, layout: Layout): string {
+  // The finding leads: a standing of collaborator on an organization that
+  // does not show the account as a member.
+  const list = [...(r.access ?? [])].sort(
+    (a, b) =>
+      Number(accessHidden(b)) - Number(accessHidden(a)) ||
+      (b.threads ?? 0) - (a.threads ?? 0) ||
+      byText(a.repo, b.repo),
+  );
+  const rows: Row[] = list.map((a) => ({
+    prov: STANDINGS.has(a.standing) ? a._prov : { ...a._prov, confidence: "inferred" },
+    cells: [
+      raw(a.repo ? github(a.repo, a.repo) : "", !a.repo),
+      raw(standingWords(a)),
+      membershipCell(a),
+      count(a.threads),
+      code(day(a.first_seen)),
+      code(day(a.last_seen)),
+    ],
+  }));
+  return (
+    heading(
+      "Access",
+      "Repositories where GitHub marks this account as standing above a contributor. The collaborator mark means the account has been given access: that is true of an outside collaborator and of a member of the owning organization who does not show the membership, and GitHub does not say which. Rows whose owner does not list the account publicly come first.",
+      {
+        label: "How these were read",
+        body: "GitHub stamps the author's standing on every pull request, issue and comment, and that stamp is public. The standing here was read from the threads this scan holds, so a repository where the account wrote none of them cannot appear, whatever access it has there. The stamp carries today's standing even on an old thread, so the dates on a row are those of the threads that were read and not of when access was given or taken away. The standing recorded is the one an outside observer is shown. Listed publicly means the account is in the owner's public member list; not known covers an owner that is not an organization at all and one this scan did not ask about.",
+      },
+    ) +
+    (rows.length
+      ? ledger(
+          [
+            { label: "Repository", role: "title" },
+            { label: "Standing", role: "plain" },
+            { label: "Membership", role: "fact", short: "membership" },
+            { label: "Threads", role: "fact", short: "threads", num: true, width: "6rem" },
+            { label: "First seen", role: "fact", short: "first", width: "7.5rem" },
+            { label: "Last seen", role: "aside", short: "last", width: "7.5rem" },
+          ],
+          rows,
+          layout,
+        )
+      : nothing("No repository marks this account as standing above a contributor, as far as this scan read. The mark is read from threads the account took part in, so a repository where it never wrote cannot appear here whatever access it has there."))
+  );
+}
+
+/**
+ * Why an unlinked author is taken for the account. The keys are the Match
+ * values of the Go model. Every one of them is a lead: the address of a
+ * commit and the name on it are both free text its author typed.
+ */
+const UNLINKED_MATCHES = new Map<string, string>([
+  ["address", "these commits carry an address this report already holds as this account's"],
+  ["name", "these commits are in the account's own repository, under a name it commits under"],
+]);
+
+function unlinked(r: Report, layout: Layout): string {
+  // A row taken for the account leads. The rest are somebody else or unknown.
+  const list = [...(r.unlinked_authors ?? [])].sort(
+    (a, b) => Number(!!b.match) - Number(!!a.match) || (b.commits ?? 0) - (a.commits ?? 0) || byText(a.name, b.name),
+  );
+  const why = (u: UnlinkedAuthor): Cell => {
+    if (!u.match) {
+      return text("nothing ties this author to the account: somebody else, or unknown");
+    }
+    const words =
+      UNLINKED_MATCHES.get(u.match) ?? `unrecognised reason "${u.match}": a lead to check`;
+    return raw(lead(words));
+  };
+  const rows: Row[] = list.map((u) => ({
+    // A row taken for the account can never carry the solid mark, whatever
+    // the record says of itself: a name is free text and an address is typed.
+    prov: u.match ? { ...u._prov, confidence: "inferred" } : u._prov,
+    cells: [
+      raw(u.name ? escapeHtml(u.name) : `<span class="text-ink-soft">name not recorded</span>`),
+      raw(u.repo ? github(u.repo, u.repo) : "", !u.repo),
+      count(u.commits),
+      // The address is shown only on a row taken for the account. On any
+      // other row it is somebody else's and is not this report's to list.
+      u.match ? code(u.email) : raw("", true),
+      why(u),
+    ],
+  }));
+  return (
+    heading(
+      "Unlinked authors",
+      "Commit authors in this account's own repositories whose address belongs to no GitHub account at all. A name on a commit is free text that anyone can write, so a name by itself ties nobody to anything. A row marked Lead carries a name or an address this report already holds as the account's, which makes it a lead that the commits are the account's own and not proof of it.",
+      {
+        label: "How to read this",
+        body: "GitHub lists such authors apart from the accounts it recognises, as anonymous contributors of the repository. In a person's own repository one of them is very often the person, committing from a machine whose git was set up with another address. An address is shown only on a row taken for the account: on any other row it belongs to somebody else, and other people's addresses are not harvested into this report. A row with no address and no reason is a name and a count, and nothing more.",
+      },
+    ) +
+    (rows.length
+      ? ledger(
+          [
+            { label: "Author", role: "title" },
+            { label: "Repository", role: "aside", short: "in" },
+            { label: "Commits", role: "fact", short: "commits", num: true, width: "6rem" },
+            { label: "Address", role: "plain" },
+            { label: "Why", role: "plain" },
+          ],
+          rows,
+          layout,
+        )
+      : nothing("No commit author tied to no account was found in this account's own repositories, as far as this scan read. They are read from each repository's contributor list, which GitHub refuses outright for a history too large to list."))
+  );
+}
+
+/** How a signing key's kind is named to a reader. The keys are the Go model's. */
+const SIG_KINDS = new Map<string, string>([
+  ["pgp", "PGP"],
+  ["ssh", "SSH"],
+  ["x509", "X.509"],
+  ["web", "GitHub web flow"],
+]);
+
+/** GitHub's own key, which signs what is committed in a browser. */
+const SIG_WEB = "web";
+
+/**
+ * Whether the profile lists the key now, in three states that have to look
+ * different: it does, it does not, and it could not be checked. GitHub's own
+ * web flow key is none of the three, because it was never the account's to
+ * list.
+ */
+function listedCell(k: SigningKey): Cell {
+  if (k.kind === SIG_WEB) return text("not a key of this account's");
+  if (k.listed === true) return text("listed on the profile now");
+  if (k.listed === false) return raw(`<span class="text-caution">not listed on the profile now</span>`);
+  return text("could not be checked");
+}
+
+/**
+ * A key the account signed with and no longer shows. It is the one finding
+ * here that is not simply a count, so it leads. GitHub's own web flow key is
+ * never one, whatever a report says of its listing: it was never the
+ * account's to list or to rotate.
+ */
+function signingLeads(k: SigningKey): boolean {
+  return k.kind !== SIG_WEB && k.listed === false;
+}
+
+function signing(r: Report, layout: Layout): string {
+  const list = [...(r.signing_keys ?? [])].sort(
+    (a, b) =>
+      Number(signingLeads(b)) - Number(signingLeads(a)) ||
+      (b.commits ?? 0) - (a.commits ?? 0) ||
+      byText(a.key, b.key),
+  );
+  const note = (k: SigningKey): Cell => {
+    if (k.kind === SIG_WEB) {
+      return text(
+        "committed in a browser: an edit, a merge button or an accepted suggestion, and not from a machine of this account's",
+      );
+    }
+    if (signingLeads(k)) {
+      return raw(lead("signed with and no longer shown: rotated, removed, or never uploaded, and nothing here says which"));
+    }
+    return text("");
+  };
+  const rows: Row[] = list.map((k) => ({
+    prov: signingLeads(k) ? { ...k._prov, confidence: "inferred" } : k._prov,
+    cells: [
+      code(k.key),
+      text(SIG_KINDS.get(k.kind) ?? k.kind),
+      listedCell(k),
+      count(k.commits),
+      code(day(k.first_used)),
+      code(day(k.last_used)),
+      note(k),
+    ],
+  }));
+  return (
+    heading(
+      "Signing keys",
+      "Keys this account's commits were signed with, read out of the signatures themselves. Listed on the profile, not listed, and could not be checked are three different things and are said apart. A key marked Lead is one the profile does not list now. GitHub's own web flow key is not a key of this account's: the commits it signs were made in a browser and not on a machine of the account's.",
+      {
+        label: "How these were read",
+        body: "A signature comes back only from a full walk of a repository's commits. The commit search a scan uses instead returns neither the signature nor GitHub's verdict on it, so an empty section here says nothing about whether the account signs. Whether a key is still listed is read from the keys the profile publishes: when those could not be read, the row says so rather than guessing.",
+      },
+    ) +
+    (rows.length
+      ? ledger(
+          [
+            { label: "Key", role: "title" },
+            { label: "Kind", role: "aside", width: "9rem" },
+            { label: "On the profile", role: "fact", short: "profile" },
+            { label: "Commits", role: "fact", short: "commits", num: true, width: "6rem" },
+            { label: "First used", role: "fact", short: "first", width: "7.5rem" },
+            { label: "Last used", role: "fact", short: "last", width: "7.5rem" },
+            { label: "Note", role: "plain", quiet: true },
+          ],
+          rows,
+          layout,
+        )
+      : nothing("No signature was read from this account's commits. Signatures come back only from a full walk of a repository's commits, which a scan does not do, so this is not evidence that the account signs nothing."))
+  );
+}
+
+/** One year of the contribution calendar, added up from the days it holds. */
+interface CalendarYear {
+  year: number;
+  /** Days of this year the calendar holds, which is not always the whole year. */
+  days: number;
+  active: number;
+  total: number;
+  busiest: string;
+  most: number;
+}
+
+function calendarYears(r: Report): CalendarYear[] {
+  const years = new Map<number, CalendarYear>();
+  for (const entry of r.calendar ?? []) {
+    const at = calendarPoint(entry);
+    if (!at) continue;
+    const row = years.get(at.year) ?? { year: at.year, days: 0, active: 0, total: 0, busiest: "", most: 0 };
+    row.days++;
+    row.total += at.count;
+    if (at.count > 0) row.active++;
+    if (at.count > row.most) {
+      row.most = at.count;
+      row.busiest = calendarDay(at);
+    }
+    years.set(at.year, row);
+  }
+  return [...years.values()].sort((a, b) => b.year - a.year);
+}
+
+function calendarSection(r: Report, layout: Layout): string {
+  const rows: Row[] = calendarYears(r).map((y) => ({
+    cells: [
+      code(String(y.year)),
+      count(y.days),
+      count(y.active),
+      count(y.total),
+      code(y.busiest),
+      count(y.most),
+    ],
+  }));
+  return (
+    heading(
+      "Calendar",
+      "GitHub's own day by day count of this account's contributions: added up by month in the chart, and by year below. A day's count is activity and not a number of public commits, because it is GitHub's own figure and includes private contributions wherever the account chooses to show them.",
+      {
+        label: "How to read this",
+        body: "The chart adds the days up by month because a day by day grid is a column every six pixels on a phone, which is why GitHub's own page scrolls sideways to show one. The figures a month loses are in the table: how many days of each year the calendar holds, how many of them had anything on them at all, and the busiest single day. GitHub dates a day in UTC, so a late evening in one time zone is counted on the next day in another.",
+      },
+    ) +
+    calendar(r) +
+    (rows.length
+      ? ledger(
+          [
+            { label: "Year", role: "title", width: "6rem" },
+            { label: "Days read", role: "fact", short: "days read", num: true, width: "7rem" },
+            { label: "Days with activity", role: "aside", short: "active days", num: true, width: "9rem" },
+            { label: "Contributions", role: "fact", short: "contributions", num: true, width: "8rem" },
+            { label: "Busiest day", role: "fact", short: "busiest", width: "8rem" },
+            { label: "On that day", role: "fact", short: "on that day", num: true, width: "7rem" },
+          ],
+          rows,
+          layout,
+        )
+      : nothing("No contribution calendar was read. GitHub serves it through GraphQL only, which a caller with no token is not given, so an empty section here says nothing about what the account has been doing."))
+  );
+}
+
+/**
+ * The four tallies of the circle, the accounts it follows first: a person
+ * follows colleagues and neighbours more than strangers, so that list is the
+ * one worth reading first.
+ */
+const CIRCLE_TALLIES: {
+  title: string;
+  of(c: Report["circle"]): Tally[] | undefined;
+  read(c: Report["circle"]): number;
+  total(c: Report["circle"]): number;
+  what: string;
+}[] = [
+  {
+    title: "Where the accounts it follows say they are",
+    of: (c) => c?.following_locations,
+    read: (c) => c?.following_read ?? 0,
+    total: (c) => c?.following_total ?? 0,
+    what: "accounts this one follows",
+  },
+  {
+    title: "Who the accounts it follows say they work for",
+    of: (c) => c?.following_companies,
+    read: (c) => c?.following_read ?? 0,
+    total: (c) => c?.following_total ?? 0,
+    what: "accounts this one follows",
+  },
+  {
+    title: "Where its followers say they are",
+    of: (c) => c?.follower_locations,
+    read: (c) => c?.followers_read ?? 0,
+    total: (c) => c?.followers_total ?? 0,
+    what: "followers",
+  },
+  {
+    title: "Who its followers say they work for",
+    of: (c) => c?.follower_companies,
+    read: (c) => c?.followers_read ?? 0,
+    total: (c) => c?.followers_total ?? 0,
+    what: "followers",
+  },
+];
+
+/**
+ * How much of a list was read, and the hatched mark when it was read in part:
+ * a list cut short must never let its commonest value be read as the majority
+ * of the whole.
+ */
+function circleRead(read: number, total: number, what: string): string {
+  const whole = Math.max(read, total);
+  const words = `read ${num(read)} of ${num(whole)} ${escapeHtml(what)}`;
+  return read < whole
+    ? `<p class="mark mark-blocked mb-3 max-w-[60ch] py-0.5 text-sm text-ink-soft">${words}, so these counts cover part of that list and not all of it</p>`
+    : `<p class="mb-3 text-sm text-ink-soft">${words}</p>`;
+}
+
+function circle(r: Report, layout: Layout): string {
+  const c = r.circle;
+  const groups = CIRCLE_TALLIES.map((group) => ({
+    ...group,
+    rows: (group.of(c) ?? []).map(
+      (tally): Row => ({
+        // Every row carries the circle's own provenance, drawn as a lead
+        // whatever that record claims: this is a shape and not a roster, and
+        // no line of it can ever be read as a statement about this account.
+        prov: c?._prov ? { ...c._prov, confidence: "inferred" } : undefined,
+        cells: [text(tally.value), count(tally.count)],
+      }),
+    ),
+  })).filter((group) => group.rows.length > 0);
+  return (
+    heading(
+      "Circle",
+      "What the accounts around this one say about themselves, added up and never named. A location and a company are free text the accounts typed, counted exactly as written, with near spellings counted apart: merging them would be a judgement, and a wrong merge invents a majority. Following an account is not working with it, so this is a lead to where this account sits and nothing more.",
+    ) +
+    (groups.length
+      ? groups
+          .map(
+            (group) => `<section class="mb-9">
+              <h3 class="mb-2 text-base font-semibold">${escapeHtml(group.title)} <span class="data text-sm font-normal text-ink-soft">${num(group.rows.length)}</span></h3>
+              ${circleRead(group.read(c), group.total(c), group.what)}
+              ${ledger(
+                [
+                  { label: "Value", role: "title" },
+                  { label: "Accounts", role: "aside", short: "accounts", num: true, width: "7rem" },
+                ],
+                group.rows,
+                layout,
+                { quiet: true },
+              )}
+            </section>`,
+          )
+          .join("")
+      : nothing("Nothing was read about the accounts around this one. Both lists are served through GraphQL only, which GitHub does not open to a caller with no token at all."))
+  );
+}
+
+function deployments(r: Report, layout: Layout): string {
+  const rows: Row[] = newestFirst(r.deployments, (d) => moment(d.last_at)).map((d) => ({
+    prov: d._prov,
+    cells: [
+      raw(d.repo ? github(d.repo, d.repo) : "", !d.repo),
+      text(d.environment),
+      // The host and not the address, and never a link: only the host was
+      // kept, and nothing opened the address it came from.
+      code(d.host),
+      text(d.by),
+      count(d.count),
+      code(day(d.last_at)),
+    ],
+  }));
+  return (
+    heading(
+      "Deployments",
+      "Where this account's repositories are deployed to, as GitHub's own deployment records say. The host is the one in the address the latest status named for that environment: only the host was kept, the address was never opened, and it is not linked here. Who deployed is the account or the app GitHub records, which is what says what puts a repository online.",
+    ) +
+    (rows.length
+      ? ledger(
+          [
+            { label: "Repository", role: "title" },
+            { label: "Environment", role: "aside", short: "environment", width: "10rem" },
+            { label: "Served at", role: "plain" },
+            { label: "Deployed by", role: "fact", short: "by" },
+            { label: "Deployments", role: "fact", short: "deployments", num: true, width: "7rem" },
+            { label: "Last", role: "fact", short: "last", width: "7.5rem" },
+          ],
+          rows,
+          layout,
+        )
+      : nothing("No deployment record was read for this account's repositories. GitHub keeps one only where something deploys through its API, so this is not evidence that nothing of the account's is online."))
+  );
+}
+
+function starLists(r: Report, layout: Layout): string {
+  const rows: Row[] = (r.star_lists ?? []).map((l) => ({
+    prov: l._prov,
+    cells: [
+      // The name and the description are the account's own words, so neither
+      // is read as anything but text.
+      raw(link(l.url, l.name || l.slug)),
+      count(l.repos),
+      text(l.description),
+    ],
+  }));
+  return (
+    heading(
+      "Star lists",
+      "The named lists this account sorts its starred repositories into, as the stars tab shows them to a visitor who is not signed in. The name and the description are the account's own words, and say what it thinks the list is for.",
+    ) +
+    (rows.length
+      ? ledger(
+          [
+            { label: "List", role: "title" },
+            { label: "Repositories", role: "aside", short: "repositories", num: true, width: "8rem" },
+            { label: "Description", role: "plain" },
+          ],
+          rows,
+          layout,
+        )
+      : nothing("This account shows no named list on its stars tab. The lists are read from the tab itself, so a change to that page can hide them without anything else going wrong."))
+  );
+}
+
+/**
+ * How a file came to be found, in the order the groups are shown. The last
+ * group takes any kind this page does not know: such a file is still listed,
+ * and nothing is claimed about why it matched.
+ */
+const CODE_GROUPS: { title: string; note: string; holds(kind: unknown): boolean }[] = [
+  {
+    title: "Named in a CODEOWNERS file",
+    note: "A CODEOWNERS entry makes this account a required reviewer of the paths beside it: a maintainer role the repository itself states.",
+    holds: (kind) => kind === "codeowners",
+  },
+  {
+    title: "A file carrying one of its addresses",
+    note: "A file in somebody else's repository carries an address this account commits under. That is a credit in an authors file, a vendored copy of its work, or another account of the same person set up with the same address: the three look alike from here, and this settles none of them.",
+    holds: (kind) => kind === "address",
+  },
+  {
+    title: "Named in an authors or maintainers file",
+    note: "A name in such a file is written by whoever edited it, and can be somebody else of the same name.",
+    holds: (kind) => kind === "login",
+  },
+  {
+    title: "Matched some other way",
+    note: "The search that found these is not one this page knows, so nothing is claimed about what the match means.",
+    holds: (kind) => kind !== "codeowners" && kind !== "address" && kind !== "login",
+  },
+];
+
+/** As much of a passage as a row can show without burying the file it is in. */
+const EXCERPT_MAX = 160;
+
+function codeMentions(r: Report, layout: Layout): string {
+  const row = (m: CodeMention): Row => ({
+    prov: m._prov,
+    cells: [
+      raw(m.path ? link(m.url, m.path, "data") : "", !m.path),
+      raw(m.repo ? github(m.repo, m.repo) : "", !m.repo),
+      // A passage out of somebody else's file. It is set as data and never
+      // as markup, whatever it holds.
+      code((m.excerpt ?? "").slice(0, EXCERPT_MAX)),
+    ],
+  });
+  const groups = CODE_GROUPS.map((group) => ({
+    ...group,
+    rows: (r.code_mentions ?? []).filter((m) => group.holds(m.kind)).map(row),
+  })).filter((group) => group.rows.length > 0);
+  return (
+    heading(
+      "Named in code",
+      "Files in other people's repositories that name this account or carry an address it commits under, grouped by what was searched for. Each group says what its kind of match is worth.",
+      {
+        label: "How these were found",
+        body: "GitHub's code search matches words and not phrases, so a file can hold the words of a name apart and still be returned. Where GitHub gave back the passage it matched, the row was checked against it; where it gave none, the row is a lead and carries the dashed mark. Files in this account's own repositories, and in forks of them, are not a mention by somebody else and were dropped. GitHub's own count for a code search is an estimate and is not reported here as a number of files.",
+      },
+    ) +
+    (groups.length
+      ? groups
+          .map(
+            (group) => `<section class="mb-9">
+              <h3 class="mb-2 text-base font-semibold">${escapeHtml(group.title)} <span class="data text-sm font-normal text-ink-soft">${num(group.rows.length)}</span></h3>
+              <p class="mb-3 max-w-[64ch] text-sm leading-relaxed text-ink-soft">${escapeHtml(group.note)}</p>
+              ${ledger(
+                [
+                  { label: "File", role: "title" },
+                  { label: "Repository", role: "aside", short: "in" },
+                  { label: "Passage", role: "plain" },
+                ],
+                group.rows,
+                layout,
+              )}
+            </section>`,
+          )
+          .join("")
+      : nothing("No file in anybody else's repository was found naming this account, as far as this scan read. The code search refuses a caller with no token outright, and a scan can be left with no address of the account's to search for."))
   );
 }
 
