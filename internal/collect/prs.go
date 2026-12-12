@@ -74,6 +74,13 @@ type prIssueItem struct {
 	PullRequest *struct {
 		MergedAt *time.Time `json:"merged_at"`
 	} `json:"pull_request"`
+	// AuthorAssociation is the author's standing in the repository. Measured
+	// on 2026-12-12: every row carries it, for a caller with no token too.
+	AuthorAssociation string `json:"author_association"`
+	// User is who opened the pull request, the one the standing is about.
+	User *struct {
+		Login string `json:"login"`
+	} `json:"user"`
 }
 
 // Collect runs the sliced PR search and writes the results into the task.
@@ -152,6 +159,7 @@ func (p PullRequests) Collect(ctx context.Context, t *Task) error {
 	var out []model.PullRequest
 	merged := 0
 	capped := 0
+	shown := newStandings(t)
 
 	for _, w := range windows {
 		q := base + " " + w.Qualifier("created")
@@ -210,7 +218,7 @@ func (p PullRequests) Collect(ctx context.Context, t *Task) error {
 					t.Warn(p.Name(), "GitHub flagged window %s as an incomplete search, so some PRs in it are missing", w)
 				}
 				for _, it := range res.Items {
-					pr, ok := prToModel(it)
+					pr, ok := prToModel(it, login, shown)
 					if !ok {
 						continue
 					}
@@ -252,6 +260,7 @@ func (p PullRequests) Collect(ctx context.Context, t *Task) error {
 	if len(out) > 0 {
 		t.AddPRs(out...)
 	}
+	shown.withheld(t, p.Name(), "pull requests")
 	t.AddStats(
 		model.Stat{Label: "Pull requests", Value: len(out), Note: "authored, deduplicated across " + strconv.Itoa(len(windows)) + " date windows"},
 		model.Stat{Label: "Merged pull requests", Value: merged, Note: "pull_request.merged_at is set"},
@@ -284,6 +293,7 @@ func (p PullRequests) sampleNewest(ctx context.Context, t *Task) error {
 	total := 0
 	// answered is set once a search page came back.
 	answered := false
+	shown := newStandings(t)
 	for page := 1; page <= t.Opts.PRSearchPages; page++ {
 		v := url.Values{}
 		v.Set("q", base)
@@ -301,7 +311,7 @@ func (p PullRequests) sampleNewest(ctx context.Context, t *Task) error {
 		}
 		total, answered = res.TotalCount, true
 		for _, it := range res.Items {
-			if pr, ok := prToModel(it); ok {
+			if pr, ok := prToModel(it, login, shown); ok {
 				out = append(out, pr)
 			}
 		}
@@ -312,6 +322,7 @@ func (p PullRequests) sampleNewest(ctx context.Context, t *Task) error {
 	if len(out) > 0 {
 		t.AddPRs(out...)
 	}
+	shown.withheld(t, p.Name(), "pull requests")
 
 	if !answered {
 		// The search never answered, so there is no total: the failure is
@@ -384,9 +395,28 @@ func prSearchPage(ctx context.Context, t *Task, q string, perPage, page int) (*p
 // never carries "owner/name", only this URL, so it has to be stripped.
 const prRepoPrefix = "https://api.github.com/repos/"
 
+// prStanding is the standing to keep on a pull request: the one GitHub stamps
+// on the row, as an outside observer is shown it.
+//
+// The search is asked for the account's own pull requests, and it answers
+// with more than that. Measured on 2026-12-12: of the newest 100 rows it
+// returned for one account, 2 named a Bot as their user, an agent that opens
+// pull requests in the account's name, and carried the agent's standing in
+// the repository: NONE and CONTRIBUTOR. A row naming somebody else as its
+// author carries their standing, and recorded here it would be read as the
+// account's. A row that names nobody cannot be checked and is left to the
+// query, as issues.go leaves it.
+func prStanding(it prIssueItem, repo, target string, shown *standings) string {
+	if it.User != nil && it.User.Login != "" && !strings.EqualFold(it.User.Login, target) {
+		return ""
+	}
+	word, _ := shown.own(repo, it.AuthorAssociation)
+	return word
+}
+
 // prToModel maps one search hit. It reports false for a hit that is not a pull
 // request, which the type:pr qualifier should already exclude.
-func prToModel(it prIssueItem) (model.PullRequest, bool) {
+func prToModel(it prIssueItem, target string, shown *standings) (model.PullRequest, bool) {
 	if it.PullRequest == nil {
 		return model.PullRequest{}, false
 	}
@@ -404,19 +434,22 @@ func prToModel(it prIssueItem) (model.PullRequest, bool) {
 	if merged {
 		note = "merged, per pull_request.merged_at"
 	}
+	repo := strings.TrimPrefix(it.RepositoryURL, prRepoPrefix)
 	return model.PullRequest{
-		Repo:      strings.TrimPrefix(it.RepositoryURL, prRepoPrefix),
-		Number:    it.Number,
-		Title:     it.Title,
-		State:     it.State,
-		Merged:    merged,
-		Draft:     it.Draft,
-		CreatedAt: it.CreatedAt,
-		ClosedAt:  it.ClosedAt,
-		URL:       it.HTMLURL,
-		Labels:    labels,
-		Comments:  it.Comments,
-		// Every field here is stated by the API, nothing is deduced.
+		Repo:        repo,
+		Number:      it.Number,
+		Title:       it.Title,
+		State:       it.State,
+		Merged:      merged,
+		Draft:       it.Draft,
+		CreatedAt:   it.CreatedAt,
+		ClosedAt:    it.ClosedAt,
+		URL:         it.HTMLURL,
+		Labels:      labels,
+		Comments:    it.Comments,
+		Association: prStanding(it, repo, target, shown),
+		// Every field here is stated by the API, nothing is deduced. The one
+		// exception is a standing only a token is shown: see standings.
 		Prov: Prov(prSource, model.Verified, note),
 	}, true
 }

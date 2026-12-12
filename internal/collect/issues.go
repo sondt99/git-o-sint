@@ -48,12 +48,22 @@ const (
 	issuePerPage = 100
 )
 
-// issueSearch is the search/issues envelope. The rows are the ones the
-// mentions collector already reads, opener and pull request marker included.
+// issueSearch is the search/issues envelope.
 type issueSearch struct {
-	TotalCount        int            `json:"total_count"`
-	IncompleteResults bool           `json:"incomplete_results"`
-	Items             []mentionIssue `json:"items"`
+	TotalCount        int        `json:"total_count"`
+	IncompleteResults bool       `json:"incomplete_results"`
+	Items             []issueRow `json:"items"`
+}
+
+// issueRow is one row of the search: the row the mentions collector already
+// reads, opener and pull request marker included, and one field more.
+type issueRow struct {
+	mentionIssue
+	// AuthorAssociation is the standing, in the repository, of whoever
+	// opened the issue. On an issue the account only commented in, that is
+	// somebody else. Measured on 2026-12-12: every row carries it, for a
+	// caller with no token too.
+	AuthorAssociation string `json:"author_association"`
 }
 
 // issueQuestion is one of the two searches, with the words the report uses
@@ -128,13 +138,14 @@ func (i Issues) Collect(ctx context.Context, t *Task) error {
 		return nil
 	}
 	openedQ, commentedQ := issueQuestions(t.Target)
+	shown := newStandings(t)
 
 	// One search failing says nothing about the other, so each is read and
 	// reported on its own. Only a cancelled scan stops the second.
-	opened, err := i.read(ctx, t, openedQ, pages)
+	opened, err := i.read(ctx, t, openedQ, pages, shown)
 	var commented issueAnswer
 	if err == nil {
-		commented, err = i.read(ctx, t, commentedQ, pages)
+		commented, err = i.read(ctx, t, commentedQ, pages, shown)
 	}
 
 	// On a cancelled scan what was read is still kept. The runner records
@@ -142,6 +153,7 @@ func (i Issues) Collect(ctx context.Context, t *Task) error {
 	if all := append(opened.issues, commented.issues...); len(all) > 0 {
 		t.SetIssues(all)
 	}
+	shown.withheld(t, i.Name(), "issues the account opened")
 	i.report(t, openedQ, opened, "Issues opened")
 	if opened.answered {
 		repos := make(map[string]struct{})
@@ -163,7 +175,7 @@ func (i Issues) Collect(ctx context.Context, t *Task) error {
 // read runs one of the two searches. A failure is recorded as a gap and what
 // was read before it is returned. An error comes back only when the scan was
 // cancelled.
-func (i Issues) read(ctx context.Context, t *Task, q issueQuestion, pages int) (issueAnswer, error) {
+func (i Issues) read(ctx context.Context, t *Task, q issueQuestion, pages int, shown *standings) (issueAnswer, error) {
 	var a issueAnswer
 	seen := make(map[string]struct{})
 	for page := 1; page <= pages; page++ {
@@ -195,7 +207,7 @@ func (i Issues) read(ctx context.Context, t *Task, q issueQuestion, pages int) (
 		a.incomplete = a.incomplete || res.IncompleteResults
 		a.rows += len(res.Items)
 		for _, it := range res.Items {
-			issue, verdict := issueFromRow(it, q, t.Target)
+			issue, verdict := issueFromRow(it.mentionIssue, q, t.Target)
 			switch verdict {
 			case issueRowForeign:
 				a.foreign++
@@ -211,6 +223,14 @@ func (i Issues) read(ctx context.Context, t *Task, q issueQuestion, pages int) (
 				continue
 			}
 			seen[key] = struct{}{}
+			// The standing is that of whoever opened the issue: the account
+			// on an issue it opened, somebody else on one it commented in.
+			// Either way it is kept as an outside observer is shown it.
+			if q.role == issueRoleOpened {
+				issue.Association, _ = shown.own(issue.Repo, it.AuthorAssociation)
+			} else {
+				issue.Association = shown.other(issue.Repo, issue.Author, it.AuthorAssociation)
+			}
 			issue.Prov = Prov(q.source, model.Verified, q.note)
 			a.issues = append(a.issues, issue)
 		}
