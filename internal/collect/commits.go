@@ -67,6 +67,11 @@ type commitJSON struct {
 		} `json:"committer"`
 		Verification struct {
 			Verified bool `json:"verified"`
+			// Reason is GitHub's own word for its verdict, and signature
+			// is the signature itself, from which the key that made it is
+			// read. Neither comes back on a commit found by search.
+			Reason    string `json:"reason"`
+			Signature string `json:"signature"`
 		} `json:"verification"`
 	} `json:"commit"`
 	Author *struct {
@@ -81,7 +86,12 @@ func (c Commits) Collect(ctx context.Context, t *Task) error {
 	// anonymous caller gets, so those runs take a sample through search.
 	if !t.Opts.Deep || t.Anonymous() {
 		if t.Opts.CommitSearchPages > 0 {
-			return c.sampleBySearch(ctx, t, false)
+			err := c.sampleBySearch(ctx, t, false)
+			// Says that signatures were not read, rather than leaving the
+			// section empty: search returns neither the signature nor
+			// GitHub's verdict on one.
+			summariseSigning(ctx, t, c.Name())
+			return err
 		}
 		// An empty commits section must never read as "this person wrote no
 		// code", so the skip is recorded as loudly as a failure would be.
@@ -184,6 +194,10 @@ feed:
 		},
 	)
 	t.Say(c.Name(), "%d unique commits across %d repositories, %d sightings", set.Unique(), len(targets), set.ForkReach())
+	// What the signatures on those commits say. Here rather than as a step
+	// of its own: it reads commits this collector has just written, and the
+	// two key lists it may ask for are one request each.
+	summariseSigning(ctx, t, c.Name())
 	return ctx.Err()
 }
 
@@ -227,6 +241,7 @@ func (c Commits) repoCommits(ctx context.Context, t *Task, full string) ([]model
 			AuthoredAt:  r.Commit.Author.Date,
 			CommittedAt: r.Commit.Committer.Date,
 			Verified:    boolPtr(r.Commit.Verification.Verified),
+			SigReason:   r.Commit.Verification.Reason,
 			// Co-author trailers have no global index at all. They are only
 			// ever visible on a commit body we already hold, so this is the
 			// single chance to harvest them.
@@ -235,6 +250,9 @@ func (c Commits) repoCommits(ctx context.Context, t *Task, full string) ([]model
 			Prov: Prov(commitSource, model.Verified,
 				fmt.Sprintf("listed by %s with author=%s; author_name and author_email are git trailers the committer chose, author_login is the account GitHub linked", full, t.Target)),
 		}
+		// The signature itself is not kept: it is large, and the key and
+		// the kind are what anything downstream uses.
+		cm.SigKind, cm.SigKey = signatureKey(r.Commit.Verification.Signature)
 		if r.Author != nil {
 			cm.AuthorLogin = r.Author.Login
 		}
