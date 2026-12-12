@@ -128,7 +128,9 @@ type Options struct {
 	// CodeSearches caps code searches, which need a token and are allowed
 	// ten a minute. 0 turns the collector off.
 	CodeSearches int `json:"code_searches"`
-	// StarLists reads the named lists the account sorts its stars into.
+	// StarLists reads the named lists the account sorts its stars into. It
+	// is read by the stars collector, so it does nothing while StarPages is
+	// zero and that collector is off.
 	StarLists bool `json:"star_lists"`
 }
 
@@ -738,8 +740,10 @@ func (t *Task) SnapshotKeys() []model.Key {
 	return append([]model.Key(nil), t.report.Keys...)
 }
 
-// SnapshotIdentities returns the names and addresses the account was seen
-// committing under.
+// SnapshotIdentities returns the candidate other accounts the identity
+// pivot turned up, not the names the account commits under: an Identity row
+// is another login reached from an address or a name, and its Name is that
+// account's display name.
 func (t *Task) SnapshotIdentities() []model.Identity {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -897,6 +901,10 @@ func Pipeline() []Collector {
 		PullRequests{},
 		Advisories{},
 		Emails{},
+		// After Emails: an anonymous commit author is taken for the account
+		// when it carries an address already tied to it, or a name the
+		// account commits under.
+		Unlinked{},
 		Stars{},
 		Activity{},
 		Mentions{},
@@ -909,6 +917,10 @@ func Pipeline() []Collector {
 		// After Activity, so the events feed is served from the cache, and
 		// after Repos, whose inventory says which repositories are public.
 		Removed{},
+		// Before Declared, so that a custom domain GitHub itself serves wins
+		// the merge over the same host read out of a profile or a README:
+		// one is a record GitHub keeps, the other is what somebody typed.
+		Footprint{},
 		// After Profile and Repos: it restates what they found.
 		Declared{},
 		// After Profile, for the account id, and after Emails, for the
