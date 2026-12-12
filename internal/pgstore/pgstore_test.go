@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -50,6 +51,136 @@ func (f *fakeDB) store(secret string) *Store {
 		secret:   secret,
 		host:     "db.example.com",
 	}}
+}
+
+// madeUp is a connection string for the tests that are not about the
+// credential. It names nothing real.
+const madeUp = "postgresql://u:p@h.example.neon.tech/db"
+
+// rule answers every request whose first statement contains has: with body,
+// or with what reply makes of the request when the answer depends on it.
+type rule struct {
+	has    string
+	status int
+	body   string
+	reply  func(body map[string]any) string
+}
+
+// route answers each request by the first rule that matches it. A request no
+// rule matches fails the test: a statement nobody expected is exactly what
+// these tests exist to catch.
+func (f *fakeDB) route(rules ...rule) {
+	f.answer = func(body map[string]any) (int, string) {
+		stmts := statements(body)
+		first := ""
+		if len(stmts) > 0 {
+			first = stmts[0]
+		}
+		for _, r := range rules {
+			if strings.Contains(first, r.has) {
+				status := r.status
+				if status == 0 {
+					status = http.StatusOK
+				}
+				if r.reply != nil {
+					return status, r.reply(body)
+				}
+				return status, r.body
+			}
+		}
+		f.t.Errorf("a statement nothing expected was sent: %s", first)
+		return http.StatusBadRequest, `{"message":"unexpected statement in a test","code":"XX000"}`
+	}
+}
+
+// statements returns the text of every statement in one request: the one of
+// a plain query, or each of a batch in the order it was sent.
+func statements(body map[string]any) []string {
+	if q, ok := body["query"].(string); ok {
+		return []string{q}
+	}
+	var out []string
+	queries, _ := body["queries"].([]any)
+	for _, raw := range queries {
+		if m, ok := raw.(map[string]any); ok {
+			q, _ := m["query"].(string)
+			out = append(out, q)
+		}
+	}
+	return out
+}
+
+// paramsOf returns the parameters of statement i of a request.
+func paramsOf(body map[string]any, i int) []any {
+	if _, ok := body["query"]; ok {
+		params, _ := body["params"].([]any)
+		return params
+	}
+	queries, _ := body["queries"].([]any)
+	if i >= len(queries) {
+		return nil
+	}
+	m, _ := queries[i].(map[string]any)
+	params, _ := m["params"].([]any)
+	return params
+}
+
+// isBatch reports whether a request was a transaction.
+func isBatch(body map[string]any) bool {
+	_, ok := body["queries"]
+	return ok
+}
+
+// sent returns the requests whose first statement contains has.
+func (f *fakeDB) sent(has string) []map[string]any {
+	var out []map[string]any
+	for _, body := range f.seen {
+		if stmts := statements(body); len(stmts) > 0 && strings.Contains(stmts[0], has) {
+			out = append(out, body)
+		}
+	}
+	return out
+}
+
+// someRows is the answer to a statement that returns these rows, every value
+// as the text the database would send. A nil value is a null.
+func someRows(rows ...map[string]any) string {
+	out := struct {
+		Rows     []map[string]any `json:"rows"`
+		RowCount int              `json:"rowCount"`
+	}{Rows: rows, RowCount: len(rows)}
+	if out.Rows == nil {
+		out.Rows = []map[string]any{}
+	}
+	b, _ := json.Marshal(out)
+	return string(b)
+}
+
+// touched is the answer to a statement that changed n rows and returned none.
+func touched(n int) string {
+	return fmt.Sprintf(`{"rows":[],"rowCount":%d}`, n)
+}
+
+// saved is the answer to the write Save sends: the account row, the scan
+// with its new id, and the trim with how many older scans it removed.
+func saved(id string, dropped int) string {
+	return fmt.Sprintf(`{"results":[{"rows":[],"rowCount":1},{"rows":[{"id":%q}],"rowCount":1},{"rows":[],"rowCount":%d}]}`, id, dropped)
+}
+
+// applied is the answer to a batch of n statements that all went through.
+func applied(n int) string {
+	return `{"results":[` + strings.TrimSuffix(strings.Repeat(`{"rows":[],"rowCount":0},`, n), ",") + `]}`
+}
+
+// aScan is a small finished report of one account.
+func aScan(login string) *model.Report {
+	now := time.Date(2026, 12, 11, 8, 0, 0, 0, time.UTC)
+	return &model.Report{
+		Schema: model.SchemaVersion, Target: login, Tool: "gosint",
+		StartedAt: now, FinishedAt: now.Add(2 * time.Minute),
+		Profile: &model.Profile{Login: login, Name: "A Name", ID: 7},
+		Plan:    &model.Plan{Collectors: []string{"profile"}},
+	}
 }
 
 func TestValidLoginMatchesGitHubsOwnRule(t *testing.T) {
@@ -208,7 +339,7 @@ func TestSaveSendsOneTransaction(t *testing.T) {
 		return http.StatusOK, `{"results":[{"rows":[],"rowCount":1},{"rows":[{"id":"42"}],"rowCount":1},{"rows":[],"rowCount":0}]}`
 	}
 	s := f.store("postgresql://u:p@h.example.neon.tech/db")
-	id, err := s.Save(context.Background(), &model.Report{
+	wrote, err := s.Save(context.Background(), &model.Report{
 		Schema: model.SchemaVersion, Target: "octocat", Tool: "gosint",
 		StartedAt: time.Now().UTC(), FinishedAt: time.Now().UTC(),
 		Plan: &model.Plan{Collectors: []string{"profile"}},
@@ -216,8 +347,8 @@ func TestSaveSendsOneTransaction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Save: %v", err)
 	}
-	if id != 42 {
-		t.Errorf("id = %d, want the one the database returned", id)
+	if wrote.ID != 42 {
+		t.Errorf("id = %d, want the one the database returned", wrote.ID)
 	}
 	seen := f.seen[0]
 	if seen["__header_batch"] == "" {

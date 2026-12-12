@@ -80,6 +80,28 @@ var migrations = []migration{
 			`CREATE INDEX IF NOT EXISTS scans_newest ON scans (created_at DESC)`,
 		},
 	},
+	{
+		// The store has to be able to say which account to let go of first
+		// when it is full (issue #47), and until this step it recorded
+		// nothing about reads at all.
+		//
+		// The column is nullable and has no default, on purpose twice over.
+		// Added that way it is a change to the catalogue alone: no row is
+		// rewritten and the table is locked only for the instant that takes,
+		// which is what makes it safe on a database that is serving readers
+		// and already holds real rows. And null is the true value for every
+		// row that was there before: nobody wrote down when those accounts
+		// were last read, so "not recorded" must not be stored as a date.
+		//
+		// Nothing older breaks either. A build from before this step names
+		// its columns in every statement, so it reads and writes a table with
+		// one more column exactly as it did.
+		version: 2,
+		note:    "when an account was last read",
+		stmts: []string{
+			`ALTER TABLE profiles ADD COLUMN IF NOT EXISTS last_read_at timestamptz`,
+		},
+	},
 }
 
 // migrateLock is the advisory lock two instances contend for. Two serverless
