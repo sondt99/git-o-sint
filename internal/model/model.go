@@ -190,8 +190,13 @@ type PullRequest struct {
 	Comments  int        `json:"comments"`
 	// Association is GitHub's word for the author's standing in the
 	// repository when the thread was read: OWNER, MEMBER, COLLABORATOR,
-	// CONTRIBUTOR, FIRST_TIME_CONTRIBUTOR, FIRST_TIMER, NONE. It is the
-	// caller's view: see Access.
+	// CONTRIBUTOR, FIRST_TIME_CONTRIBUTOR, FIRST_TIMER, NONE.
+	//
+	// It is recorded as an outside observer is shown it, whatever the
+	// scanning token saw. GitHub marks a concealed organization member
+	// MEMBER to a fellow member and COLLABORATOR to everybody else, so a
+	// standing held through an organization is kept only where the account
+	// lists that organization publicly. See Access.
 	Association string     `json:"author_association,omitempty"`
 	Prov        Provenance `json:"_prov"`
 }

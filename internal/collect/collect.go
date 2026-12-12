@@ -902,6 +902,10 @@ func Pipeline() []Collector {
 		Mentions{},
 		Discussions{},
 		Issues{},
+		// After Orgs, PullRequests and Issues: it reads the standings those
+		// collected, and the public organization list decides which of them
+		// may be recorded as a membership.
+		Access{},
 		// After Activity, so the events feed is served from the cache, and
 		// after Repos, whose inventory says which repositories are public.
 		Removed{},
@@ -916,6 +920,9 @@ func Pipeline() []Collector {
 		// After Profile, which says when the account was created, so an
 		// archived page older than that is not read as its own.
 		Web{},
+		// GraphQL only, and it names nobody: it counts what the accounts
+		// around this one wrote about themselves.
+		Circle{},
 		Relations{},
 	}
 }
