@@ -57,6 +57,10 @@ const contribYearQuery = `query($u:String!,$from:DateTime!,$to:DateTime!){
       totalPullRequestReviewContributions
       totalIssueContributions
       totalRepositoryContributions
+      contributionCalendar{
+        totalContributions
+        weeks{ contributionDays{ date contributionCount } }
+      }
       commitContributionsByRepository(maxRepositories:100){
         repository{ nameWithOwner isFork isPrivate owner{__typename login} }
         contributions{ totalCount }
@@ -124,8 +128,26 @@ type contribCollection struct {
 	TotalPullRequestReviewContributions  int               `json:"totalPullRequestReviewContributions"`
 	TotalIssueContributions              int               `json:"totalIssueContributions"`
 	TotalRepositoryContributions         int               `json:"totalRepositoryContributions"`
+	ContributionCalendar                 contribCalendar   `json:"contributionCalendar"`
 	CommitContributionsByRepository      []contribRepoEdge `json:"commitContributionsByRepository"`
 	PullRequestContributionsByRepository []contribRepoEdge `json:"pullRequestContributionsByRepository"`
+}
+
+// contribCalendar is the day by day count GitHub draws the heat map from.
+// It rides along on the query that was already being made for each year, so
+// it costs nothing: one point either way, measured.
+//
+// The counts are GitHub's own and include private contributions when the
+// account shows them on its profile, which is why nothing built on these
+// days is called a count of public commits.
+type contribCalendar struct {
+	TotalContributions int `json:"totalContributions"`
+	Weeks              []struct {
+		ContributionDays []struct {
+			Date  string `json:"date"`
+			Count int    `json:"contributionCount"`
+		} `json:"contributionDays"`
+	} `json:"weeks"`
 }
 
 // contribYearResult is the envelope GraphQL returns for contribYearQuery.
@@ -220,6 +242,10 @@ func (c Contribs) Collect(ctx context.Context, t *Task) error {
 		lifePRs        int
 		lifeReviews    int
 		walkedWindow   int
+		// days is the calendar, by date, across every window.
+		days            = make(map[string]int)
+		badDays         int
+		missingCalendar []string
 	)
 
 	for _, w := range windows {
@@ -236,6 +262,25 @@ func (c Contribs) Collect(ctx context.Context, t *Task) error {
 			continue
 		}
 		walkedWindow++
+		// The whole window's days, taken here and not inside the walk: a
+		// bisected half covers the same dates, and the cap that forces a
+		// bisection is on repositories and never on days. A day that two
+		// windows both cover keeps the larger count, which is the one read
+		// from the window that holds the whole of it.
+		for _, week := range col.ContributionCalendar.Weeks {
+			for _, d := range week.ContributionDays {
+				if !calendarDate(d.Date) || d.Count < 0 {
+					badDays++
+					continue
+				}
+				if was, seen := days[d.Date]; !seen || d.Count > was {
+					days[d.Date] = d.Count
+				}
+			}
+		}
+		if n := len(col.ContributionCalendar.Weeks); n == 0 {
+			missingCalendar = append(missingCalendar, w.String())
+		}
 
 		year := w.From.Year()
 		lifeCommits += col.TotalCommitContributions
@@ -289,6 +334,10 @@ func (c Contribs) Collect(ctx context.Context, t *Task) error {
 	if walkedWindow < len(windows) {
 		t.Warn(c.Name(), "walked %d of %d calendar years: the contribution totals below are a floor, not a total", walkedWindow, len(windows))
 	}
+
+	// What the days add up to. They rode along on the queries above, so
+	// this costs nothing beyond the arithmetic.
+	calendarReport(t, c.Name(), days, badDays, missingCalendar)
 
 	// The cross check runs even when years failed, because it is one cheap
 	// call and it is the only other place a non owned repository surfaces.
