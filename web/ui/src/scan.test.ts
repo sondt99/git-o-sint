@@ -1053,6 +1053,110 @@ describe("what a step of a later collector found", () => {
   });
 });
 
+/* ------------------------- the collectors that read what is said in passing --- */
+
+/**
+ * The five collectors that read what GitHub says on records about something
+ * else. They are not in NAMES either: like the six above, they are not
+ * registered in collect.Pipeline as this page's copy of it has them.
+ */
+const IN_PASSING: [collector: string, empty: string, one: string, many: string][] = [
+  [
+    "unlinked",
+    "0 commit authors tied to no account",
+    "1 commit author tied to no account",
+    "3 commit authors tied to no account",
+  ],
+  ["access", "0 repositories it has access to", "1 repository it has access to", "3 repositories it has access to"],
+  ["footprint", "0 deployment environments", "1 deployment environment", "3 deployment environments"],
+  ["code", "0 files naming it", "1 file naming it", "3 files naming it"],
+];
+
+describe("what a step of a collector of what is said in passing found", () => {
+  /** Every list these collectors fill, with this many records in each. */
+  const holding = (count: number): Report => ({
+    ...EMPTY,
+    unlinked_authors: some(count),
+    access: some(count),
+    deployments: some(count),
+    code_mentions: some(count),
+  });
+
+  it.each(IN_PASSING)("%s has a line of its own, with a token or without", (collector, empty) => {
+    for (const anonymous of [false, true]) {
+      expect(found(collector, EMPTY, anonymous)).toBe(empty);
+      // A list that is there and empty reads the same as one that is absent.
+      expect(found(collector, holding(0), anonymous)).toBe(empty);
+      expect(found(collector, EMPTY, anonymous)).not.toBe("done");
+    }
+  });
+
+  it.each(IN_PASSING)("%s counts its own list", (collector, _empty, one, many) => {
+    expect(found(collector, holding(1), false)).toBe(one);
+    expect(found(collector, holding(3), false)).toBe(many);
+  });
+
+  // The circle names nobody and tallies free text, so a count of its rows
+  // would be a count of spellings. What it measured is how many accounts
+  // around this one it managed to read.
+  it("the circle counts the accounts it read and not the values it tallied", () => {
+    const circle = (read: [number, number], tallies: number): Report => ({
+      ...EMPTY,
+      circle: {
+        following_total: 100,
+        following_read: read[0],
+        followers_total: 100,
+        followers_read: read[1],
+        following_locations: some(tallies),
+        follower_companies: some(tallies),
+        _prov: { source: "a test", fetched_at: NOW, confidence: "inferred" },
+      },
+    });
+    for (const anonymous of [false, true]) {
+      expect(found("circle", EMPTY, anonymous)).toBe("0 accounts around it read");
+      expect(found("circle", circle([0, 0], 0), anonymous)).toBe("0 accounts around it read");
+    }
+    expect(found("circle", circle([61, 35], 9), false)).toBe("96 accounts around it read");
+    expect(found("circle", circle([1000, 2000], 0), false)).toBe("3,000 accounts around it read");
+  });
+
+  // Three lists are filled by a step that already had a line. Each one says
+  // what the step read, rather than leaving half of it out of the log.
+  it("the contributions step says the calendar it read as well", () => {
+    const years = some<NonNullable<Report["contributions"]>[number]>(4);
+    expect(found("contribs", { ...EMPTY, contributions: years }, false)).toBe("4 years of contributions");
+    expect(found("contribs", { ...EMPTY, contributions: years, calendar: some(1) }, false)).toBe(
+      "4 years of contributions, 1 day of calendar",
+    );
+    expect(found("contribs", { ...EMPTY, contributions: years, calendar: some(1461) }, false)).toBe(
+      "4 years of contributions, 1,461 days of calendar",
+    );
+    // No history at all: the reason for that is still the whole line.
+    expect(found("contribs", { ...EMPTY, calendar: some(300) }, false)).toBe("no contribution history");
+    expect(found("contribs", { ...EMPTY, calendar: some(300) }, true)).toBe("skipped, it needs a token");
+  });
+
+  it("the commits step says the signing keys it read out of them", () => {
+    expect(found("commits", { ...EMPTY, commits: some(6) }, false)).toBe("6 commits");
+    expect(found("commits", { ...EMPTY, commits: some(6), signing_keys: some(1) }, false)).toBe(
+      "6 commits, 1 signing key",
+    );
+    expect(found("commits", { ...EMPTY, commits: some(0), signing_keys: some(2) }, false)).toBe(
+      "0 commits, 2 signing keys",
+    );
+  });
+
+  it("the stars step says the lists the stars are sorted into", () => {
+    expect(found("stars", { ...EMPTY, starred: some(9) }, false)).toBe("9 starred repositories");
+    expect(found("stars", { ...EMPTY, starred: some(9), star_lists: some(1) }, false)).toBe(
+      "9 starred repositories in 1 list",
+    );
+    expect(found("stars", { ...EMPTY, starred: some(9), star_lists: some(3) }, false)).toBe(
+      "9 starred repositories in 3 lists",
+    );
+  });
+});
+
 /* -------------------------------------------- the check on a repository --- */
 
 describe("the check on a repository name", () => {

@@ -516,6 +516,11 @@ const STEP_LABELS: Record<string, string> = {
   discussions: "Discussions",
   issues: "Issues",
   removed: "Removed commits",
+  unlinked: "Unlinked authors",
+  access: "Access",
+  footprint: "Deployments",
+  circle: "Circle",
+  code: "Named in code",
   declared: "Declared links",
   elsewhere: "Elsewhere",
   packages: "Packages",
@@ -737,20 +742,24 @@ function showSection(key: string, moveFocus: boolean): void {
   const comparing = key === CHANGES;
   const section = comparing ? { key: CHANGES, title: "Changes", count: changedParts } : sectionByKey(key);
   const rows = comparing ? 0 : section.count(report);
+  const html = comparing ? changesPane() : renderSection(key, report, layout());
+  // What the filter will actually hide. A section can be counted in one thing
+  // and list another: the calendar is counted in days and lists a row per
+  // year, and a box offering to filter a thousand rows of three would lie.
+  const listed = (html.match(/ data-row[ =>]/g) ?? []).length;
 
   const tools =
-    rows > 8 || section.csv
+    listed > 8 || section.csv
       ? `<div class="mb-4 flex flex-wrap items-center gap-x-4 gap-y-2">
            ${
-             rows > 8
-               ? `<input id="filter" type="search" class="field w-full text-sm sm:w-64" placeholder="Filter ${num(rows)} rows" aria-label="Filter rows in this section">`
+             listed > 8
+               ? `<input id="filter" type="search" class="field w-full text-sm sm:w-64" placeholder="Filter ${num(listed)} rows" aria-label="Filter rows in this section">`
                : ""
            }
            ${section.csv && rows > 0 ? `<button id="dl-table" type="button" class="btn">Download table</button>` : ""}
          </div>`
       : "";
 
-  const html = comparing ? changesPane() : renderSection(key, report, layout());
   const split = html.indexOf("</header>");
   pane.innerHTML =
     split > 0 && tools

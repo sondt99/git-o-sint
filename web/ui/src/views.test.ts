@@ -3,6 +3,8 @@ import { describe, expect, it } from "vitest";
 import { SECTIONS, renderRepoHistory, renderSection, sectionByKey } from "./views";
 import type { Layout } from "./views";
 import type {
+  Access,
+  CodeMention,
   Commit,
   Issue,
   Package,
@@ -11,8 +13,11 @@ import type {
   Relation,
   RepoHistory,
   Report,
+  SigningKey,
   Snapshot,
   Star,
+  StarList,
+  UnlinkedAuthor,
   WebMention,
 } from "./types";
 
@@ -617,6 +622,203 @@ function build(pen: Pen): Report {
         _prov: prov("news.example.com/search"),
       },
     ],
+    access: [
+      {
+        // The finding: a standing of collaborator on an organization that
+        // does not show the account as a member.
+        repo: t("access.repo", "acme-corp/platform"),
+        owner: t("access.owner", "acme-corp"),
+        standing: "collaborator",
+        threads: 31,
+        first_seen: pen.time("2021-03-04T10:00:00Z"),
+        last_seen: pen.time("2024-05-01T10:00:00Z"),
+        org_public: false,
+        _prov: prov("GET /search/issues?q=author:target"),
+      },
+      {
+        // A membership the account shows publicly.
+        repo: "acme-corp/tools",
+        owner: "acme-corp",
+        standing: "member",
+        threads: 4,
+        first_seen: pen.time("2022-01-04T10:00:00Z"),
+        last_seen: pen.time("2023-01-04T10:00:00Z"),
+        org_public: true,
+        _prov: prov("GET /search/issues?q=author:target"),
+      },
+      {
+        // The owner is not an organization, so there is no member list to
+        // be in. The standing is written by the pen: a standing this page
+        // does not know has to read as a lead and not as a finding.
+        repo: "target/widget",
+        owner: target,
+        standing: t("access.standing", "owner"),
+        threads: 9,
+        first_seen: pen.time("2019-02-01T10:00:00Z"),
+        last_seen: pen.time("2024-04-01T10:00:00Z"),
+        _prov: prov("GET /search/issues?q=author:target"),
+      },
+    ],
+    unlinked_authors: [
+      {
+        // Taken for the account, so the address is shown and the row leads.
+        repo: t("unlinked.repo", "target/widget"),
+        name: t("unlinked.name", "Target Account"),
+        email: t("unlinked.email", "user@example.com"),
+        commits: 42,
+        match: "address",
+        _prov: prov("GET /repos/{owner}/{repo}/contributors?anon=1", "inferred"),
+      },
+      {
+        // Nothing ties it to the account: a name and a count, no address.
+        repo: "target/gadget",
+        name: t("unlinked2.name", "A Friend"),
+        commits: 3,
+        _prov: prov("GET /repos/{owner}/{repo}/contributors?anon=1"),
+      },
+      {
+        // The name was an address, so it was dropped with the address.
+        repo: "target/gadget",
+        commits: 1,
+        _prov: prov("GET /repos/{owner}/{repo}/contributors?anon=1"),
+      },
+    ],
+    signing_keys: [
+      {
+        // Signed with and no longer shown: the lead of this section.
+        kind: "pgp",
+        key: t("signing.key", "3AA5C34371567BD2"),
+        commits: 120,
+        first_used: pen.time("2019-02-01T10:00:00Z"),
+        last_used: pen.time("2021-02-01T10:00:00Z"),
+        listed: false,
+        _prov: prov("commit signatures"),
+      },
+      {
+        kind: "ssh",
+        key: "SHA256:0a1b2c3d4e5f60718293a4b5c6d7e8f9",
+        commits: 18,
+        first_used: pen.time("2023-02-01T10:00:00Z"),
+        last_used: pen.time("2024-05-01T10:00:00Z"),
+        listed: true,
+        _prov: prov("commit signatures"),
+      },
+      {
+        // GitHub's own key: never the account's to list, so `listed` is
+        // absent and must not read as "could not be checked".
+        kind: "web",
+        key: "4AEE18F83AFDEB23",
+        commits: 7,
+        first_used: pen.time("2022-02-01T10:00:00Z"),
+        last_used: pen.time("2022-03-01T10:00:00Z"),
+        _prov: prov("commit signatures"),
+      },
+      {
+        // A kind written by the pen, with nothing known about the listing.
+        kind: t("signing.kind", "x509"),
+        key: t("signing2.key", "C=GB, O=Acme"),
+        commits: 2,
+        first_used: pen.time("2020-02-01T10:00:00Z"),
+        last_used: pen.time("2020-03-01T10:00:00Z"),
+        _prov: prov("commit signatures"),
+      },
+    ],
+    // One day a month over two and a half years: enough for a chart of
+    // months and for a row per year, without a fixture of a thousand days.
+    calendar: Array.from({ length: 30 }, (_, i) => ({
+      date: pen.time(`${2022 + Math.floor(i / 12)}-${String((i % 12) + 1).padStart(2, "0")}-15`),
+      count: i % 7,
+    })),
+    circle: {
+      following_total: 61,
+      following_read: 61,
+      followers_total: 120,
+      // Read in part: the counts below cover the newest of the list only.
+      followers_read: 35,
+      following_locations: [
+        { value: t("circle.location", "Somewhere"), count: 12 },
+        { value: "Elsewhere", count: 4 },
+      ],
+      following_companies: [{ value: t("circle.company", "@acme-corp"), count: 9 }],
+      follower_locations: [{ value: "Elsewhere", count: 6 }],
+      follower_companies: [{ value: "Acme Corporation", count: 3 }],
+      _prov: prov("POST /graphql following", "inferred"),
+    },
+    deployments: [
+      {
+        repo: t("deployment.repo", "target/widget"),
+        environment: t("deployment.environment", "production"),
+        host: t("deployment.host", "widget.example.com"),
+        by: t("deployment.by", "a-deploy-app"),
+        count: 46,
+        last_at: pen.time("2024-05-28T08:00:00Z"),
+        _prov: prov("GET /repos/{owner}/{repo}/deployments"),
+      },
+      {
+        // Nothing says where it was served: the row is an environment and
+        // a count, and claims no host.
+        repo: "target/gadget",
+        environment: "preview",
+        count: 2,
+        last_at: pen.time("2023-01-02T08:00:00Z"),
+        _prov: prov("GET /repos/{owner}/{repo}/deployments", "inferred"),
+      },
+    ],
+    star_lists: [
+      {
+        name: t("starlist.name", "Widgets to read"),
+        slug: t("starlist.slug", "widgets-to-read"),
+        url: pen.url("starlist.url", "https://github.com/stars/target/lists/widgets-to-read"),
+        description: t("starlist.description", "Things worth a second look"),
+        repos: 14,
+        _prov: prov("GET /{login}?tab=stars"),
+      },
+      {
+        // No description and no count: the list has a name and nothing else.
+        name: "Unsorted",
+        slug: "unsorted",
+        url: pen.url("starlist2.url", "https://github.com/stars/target/lists/unsorted"),
+        _prov: prov("GET /{login}?tab=stars"),
+      },
+    ],
+    code_mentions: [
+      {
+        repo: t("code.repo", "acme-corp/platform"),
+        owner: t("code.owner", "acme-corp"),
+        path: t("code.path", ".github/CODEOWNERS"),
+        url: pen.url("code.url", "https://github.com/acme-corp/platform/blob/HEAD/.github/CODEOWNERS"),
+        kind: "codeowners",
+        excerpt: t("code.excerpt", "/loader/ @target"),
+        _prov: prov("GET /search/code"),
+      },
+      {
+        repo: "a-friend/notes",
+        owner: "a-friend",
+        path: "AUTHORS",
+        url: pen.url("code2.url", "https://github.com/a-friend/notes/blob/HEAD/AUTHORS"),
+        kind: "address",
+        excerpt: t("code2.excerpt", "Target Account <user@example.com>"),
+        _prov: prov("GET /search/code", "inferred"),
+      },
+      {
+        // No passage came back, so nothing was checked and it is a lead.
+        repo: "a-friend/notes",
+        owner: "a-friend",
+        path: "MAINTAINERS.md",
+        url: pen.url("code3.url", "https://github.com/a-friend/notes/blob/HEAD/MAINTAINERS.md"),
+        kind: "login",
+        _prov: prov("GET /search/code", "inferred"),
+      },
+      {
+        // A kind written by the pen: one this page has no meaning for.
+        repo: "a-friend/notes",
+        owner: "a-friend",
+        path: "vendor/widget/README.md",
+        url: pen.url("code4.url", "https://github.com/a-friend/notes/blob/HEAD/vendor/widget/README.md"),
+        kind: t("code.kind", "readme"),
+        _prov: prov("GET /search/code", "inferred"),
+      },
+    ],
     gists: [
       {
         id: t("gist.id", "aa11bb22"),
@@ -654,19 +856,27 @@ const FULL_COUNTS: Record<string, number> = {
   summary: 0,
   advisories: 2,
   mentions: 2,
+  code: 4,
   web: 2,
   relations: 3,
+  circle: 5,
   orgs: 2,
+  access: 3,
   repos: 5,
+  deployments: 2,
   packages: 2,
   contributions: 3,
+  calendar: 30,
   commits: 6,
+  signing: 4,
+  unlinked: 3,
   removed: 2,
   prs: 2,
   issues: 3,
   discussions: 2,
   releases: 2,
   starred: 9,
+  starlists: 2,
   activity: 3,
   emails: 2,
   identities: 2,
@@ -675,6 +885,13 @@ const FULL_COUNTS: Record<string, number> = {
   keys: 2,
   warnings: 2,
 };
+
+/**
+ * Sections that draw a row per something other than a record of the list
+ * they are counted by. The summary lists the scan's own counters; the
+ * calendar is counted in days and lists a row per year.
+ */
+const ROWS: Record<string, number> = { summary: 3, calendar: 3 };
 
 const LAYOUTS: Layout[] = ["table", "entries"];
 const KEYS = Object.keys(FULL_COUNTS);
@@ -742,19 +959,27 @@ describe("the section list", () => {
       "Summary",
       "Advisories",
       "Named by others",
+      "Named in code",
       "On the web",
       "Relationships",
+      "Circle",
       "Organizations",
+      "Access",
       "Repositories",
+      "Deployments",
       "Packages",
       "Contributions",
+      "Calendar",
       "Commits",
+      "Signing keys",
+      "Unlinked authors",
       "Removed commits",
       "Pull requests",
       "Issues",
       "Discussions",
       "Releases",
       "Starred",
+      "Star lists",
       "Recent activity",
       "Email addresses",
       "Other accounts",
@@ -795,6 +1020,22 @@ describe("the section list", () => {
       removed_commits: [],
       snapshots: [],
       web_mentions: [],
+      access: [],
+      unlinked_authors: [],
+      signing_keys: [],
+      calendar: [],
+      deployments: [],
+      star_lists: [],
+      code_mentions: [],
+      // A circle that was read and found nothing to tally is still a circle,
+      // and must count as nothing rather than as one row.
+      circle: {
+        following_total: 0,
+        following_read: 0,
+        followers_total: 0,
+        followers_read: 0,
+        _prov: { source: "POST /graphql following", fetched_at: "2024-06-01T08:00:00Z", confidence: "inferred" },
+      },
       warnings: [],
     };
     for (const section of SECTIONS) {
@@ -828,7 +1069,7 @@ describe("an empty report", () => {
 
   it.each(LEDGERS)("%s says why it is empty instead of showing a blank", (key) => {
     const pane = render(key, EMPTY, "table");
-    const reasons = all(pane, "p.mark-blocked");
+    const reasons = all(pane, "p[data-nothing]");
     expect(reasons).toHaveLength(1);
     expect((reasons[0]?.textContent ?? "").trim().length).toBeGreaterThan(20);
   });
@@ -843,11 +1084,10 @@ describe("a full report", () => {
   it.each(cases)("%s as %s shows one row per record", (key, layout) => {
     const html = renderSection(key, report, layout);
     const pane = mount(html);
-    // The summary lists the scan's counters, not records of the account.
-    const expected = key === "summary" ? (report.stats ?? []).length : FULL_COUNTS[key];
+    const expected = ROWS[key] ?? FULL_COUNTS[key];
     expect(all(pane, "[data-row]")).toHaveLength(expected ?? -1);
     expect(all(pane, "#pane-title")).toHaveLength(1);
-    expect(all(pane, "p.mark-blocked")).toHaveLength(0);
+    expect(all(pane, "p[data-nothing]")).toHaveLength(0);
     expect(html).not.toMatch(/undefined|NaN|Infinity/);
   });
 
@@ -856,6 +1096,7 @@ describe("a full report", () => {
     expect(all(render("repos", report, "table"), "figure")).toHaveLength(1);
     expect(all(render("contributions", report, "table"), "figure")).toHaveLength(2);
     expect(all(render("starred", report, "table"), "figure")).toHaveLength(1);
+    expect(all(render("calendar", report, "table"), "figure")).toHaveLength(1);
   });
 
   it("does not change the report it is given", () => {
@@ -1275,6 +1516,437 @@ describe("packages", () => {
         "https://registry.example.com/package/widget-loader",
         "https://github.com/target/widget",
       ]);
+    }
+  });
+});
+
+/* --------------------------- what GitHub says in passing --- */
+
+const FULL = build(PLAIN);
+
+/** The least a record can say about where it came from. */
+const BARE_PROV: Provenance = { source: "", fetched_at: "", confidence: "verified" };
+
+/** The text of each row of the one table a section drew, marks and labels left out. */
+function rowTexts(key: string, report: Report, layout: Layout = "table"): string[] {
+  const pane = render(key, report, layout);
+  const rows = layout === "table" ? all(pane, "tbody tr") : all(pane, "li.entry");
+  return rows.map(shownText);
+}
+
+describe("access", () => {
+  const one = (FULL.access ?? [])[0] as Access;
+  const given = (list: Array<Partial<Access>>): Report => ({
+    ...EMPTY,
+    access: list.map((a, i) => ({ ...one, repo: `acme-corp/repo-${i}`, standing: "member", org_public: true, ...a })),
+  });
+
+  it("leads with a collaborator row whose owner does not list the account", () => {
+    // The hidden row has the fewest threads behind it and still leads: it is
+    // the finding, and the rest are ordered by how much was read of them.
+    const mixed = given([
+      { repo: "acme-corp/listed", standing: "member", org_public: true, threads: 10 },
+      { repo: "target/own", standing: "owner", org_public: undefined, threads: 5 },
+      { repo: "acme-corp/hidden", standing: "collaborator", org_public: false, threads: 1 },
+      { repo: "a-friend/notes", standing: "collaborator", org_public: undefined, threads: 20 },
+    ]);
+    expect(columnOf("access", mixed, "Repository")).toEqual([
+      "acme-corp/hidden",
+      "a-friend/notes",
+      "acme-corp/listed",
+      "target/own",
+    ]);
+  });
+
+  // The whole point of the section: GitHub shows the same mark for an outside
+  // collaborator and for a member who conceals the membership, so the page
+  // must never settle it on GitHub's behalf.
+  it.each(LAYOUTS)("never reads a collaborator row as a membership, as %s", (layout) => {
+    const every = given(
+      [false, true, undefined].map((org_public) => ({ standing: "collaborator", org_public })),
+    );
+    for (const row of rowTexts("access", every, layout)) {
+      expect(row).toContain("has been given access here");
+      expect(row).not.toMatch(/\bmember of\b|\bis a member\b|\bmembership\b/i);
+    }
+  });
+
+  it("tells listed, not listed and not known apart", () => {
+    const every = given([{ org_public: true }, { org_public: false }, { org_public: undefined }]);
+    expect(columnOf("access", every, "Membership")).toEqual([
+      "listed publicly",
+      "not listed publicly",
+      "not known",
+    ]);
+    // Only the one that is the finding is set apart by colour.
+    const marked = all(render("access", every, "table"), "td .text-caution").map(shownText);
+    expect(marked).toEqual(["not listed publicly"]);
+  });
+
+  it("says the dates are the threads' and not the access's", () => {
+    const pane = render("access", FULL, "table");
+    expect(pane.textContent).toContain(
+      "the dates on a row are those of the threads that were read and not of when access was given",
+    );
+    expect(columnOf("access", FULL, "First seen")).toEqual(["2021-03-04", "2019-02-01", "2022-01-04"]);
+  });
+
+  it("draws a standing it does not know as a lead, and never as a finding", () => {
+    const strange = given([{ standing: "benefactor" }, { standing: "" }]);
+    const rows = all(render("access", strange, "table"), "tbody tr");
+    expect(rows[0]?.textContent).toContain('Lead unrecognised standing "benefactor": a lead to check');
+    expect(rows[1]?.textContent).toContain("Lead no standing recorded: a lead to check");
+    for (const row of rows) expect(row.querySelector("td")?.className).toContain("mark-inferred");
+    // A standing it does know keeps the mark its own record carries.
+    expect(
+      all(render("access", given([{ standing: "owner" }]), "table"), "tbody tr td")[0]?.className,
+    ).toContain("mark-verified");
+  });
+});
+
+describe("unlinked authors", () => {
+  const one = (FULL.unlinked_authors ?? [])[0] as UnlinkedAuthor;
+  const authors = (list: Array<Partial<UnlinkedAuthor>>): Report => ({
+    ...EMPTY,
+    // Verified by its own record, so that a row drawn as a lead was drawn so
+    // by this page and not by the report.
+    unlinked_authors: list.map((u) => ({
+      ...one,
+      match: undefined,
+      email: undefined,
+      _prov: { ...one._prov, confidence: "verified" as const },
+      ...u,
+    })),
+  });
+
+  it("says once that a name on a commit is free text anyone can write", () => {
+    for (const report of [FULL, EMPTY]) {
+      expect(render("unlinked", report, "table").querySelector("header p")?.textContent).toContain(
+        "A name on a commit is free text that anyone can write",
+      );
+    }
+  });
+
+  it.each(LAYOUTS)("never shows an address on a row that ties to nothing, as %s", (layout) => {
+    // A row carrying an address with no reason to: the server does not write
+    // one, and if a report ever did, the address is still not this report's.
+    const stray = authors([{ name: "A Friend", email: "a-friend@example.com", commits: 3 }]);
+    const text = rowTexts("unlinked", stray, layout).join(" ");
+    expect(text).toContain("A Friend");
+    expect(text).toContain("3");
+    expect(text).not.toContain("a-friend@example.com");
+    expect(text).toContain("nothing ties this author to the account");
+  });
+
+  it("shows the address and why, as a lead, on a row taken for the account", () => {
+    const taken = authors([
+      { name: "A Friend", commits: 90 },
+      { name: "Target Account", email: "user@example.com", commits: 2, match: "address" },
+      { name: "Target Account", email: "other@example.com", commits: 1, match: "name" },
+    ]);
+    // A matched row leads, however few commits it has behind it.
+    expect(columnOf("unlinked", taken, "Address")).toEqual(["user@example.com", "other@example.com", ""]);
+    expect(columnOf("unlinked", taken, "Why")).toEqual([
+      "Lead these commits carry an address this report already holds as this account's",
+      "Lead these commits are in the account's own repository, under a name it commits under",
+      "nothing ties this author to the account: somebody else, or unknown",
+    ]);
+    const marks = all(render("unlinked", taken, "table"), "tbody tr td:first-child").map((td) => td.className);
+    expect(marks[0]).toContain("mark-inferred");
+    expect(marks[2]).toContain("mark-verified");
+  });
+
+  it("says so rather than showing a blank when the name was dropped with the address", () => {
+    expect(rowTexts("unlinked", authors([{ name: undefined, commits: 1 }]))[0]).toContain("name not recorded");
+  });
+
+  it("holds a reason it does not know to the same standard as one it does", () => {
+    const strange = authors([{ match: "a-hunch", email: "user@example.com" }]);
+    expect(rowTexts("unlinked", strange)[0]).toContain('Lead unrecognised reason "a-hunch": a lead to check');
+  });
+});
+
+describe("signing keys", () => {
+  const one = (FULL.signing_keys ?? [])[1] as SigningKey;
+  const signed = (list: Array<Partial<SigningKey>>): Report => ({
+    ...EMPTY,
+    signing_keys: list.map((k, i) => ({ ...one, key: `key-${i}`, listed: undefined, ...k })),
+  });
+
+  it("tells listed, not listed and could not be checked apart", () => {
+    const every = signed([{ listed: true }, { listed: false }, { listed: undefined }]);
+    expect(columnOf("signing", every, "On the profile")).toEqual([
+      // The one that leads comes first.
+      "not listed on the profile now",
+      "listed on the profile now",
+      "could not be checked",
+    ]);
+  });
+
+  it("marks a key the profile no longer lists as a lead and puts it first", () => {
+    const every = signed([
+      { key: "still-there", listed: true, commits: 900 },
+      { key: "gone", listed: false, commits: 1 },
+    ]);
+    const rows = all(render("signing", every, "table"), "tbody tr");
+    expect(rows[0]?.textContent).toContain("gone");
+    expect(rows[0]?.textContent).toContain(
+      "Lead signed with and no longer shown: rotated, removed, or never uploaded",
+    );
+    expect(rows[0]?.querySelector("td")?.className).toContain("mark-inferred");
+    expect(rows[1]?.querySelector("td")?.className).toContain("mark-verified");
+    expect(rows[1]?.textContent).not.toContain("Lead");
+  });
+
+  it("says GitHub's own key was committed in a browser, and never that it went unchecked", () => {
+    const web = signed([{ kind: "web", key: "4AEE18F83AFDEB23" }]);
+    const row = rowTexts("signing", web)[0] ?? "";
+    expect(row).toContain("GitHub web flow");
+    expect(row).toContain("not a key of this account's");
+    expect(row).toContain("committed in a browser");
+    expect(row).not.toContain("could not be checked");
+  });
+
+  it("shows a kind it does not know as the word the report used", () => {
+    expect(rowTexts("signing", signed([{ kind: "sigstore" }]))[0]).toContain("sigstore");
+  });
+
+  it("never calls GitHub's own key a lead, whatever a report says of its listing", () => {
+    // Nothing the server writes sets this, and if something ever did, the
+    // key was still never the account's to rotate or to take down.
+    const every = signed([
+      { kind: "web", key: "github-web", listed: false, commits: 1 },
+      { kind: "pgp", key: "gone", listed: false, commits: 1 },
+    ]);
+    const rows = all(render("signing", every, "table"), "tbody tr");
+    expect(rows[0]?.textContent).toContain("gone");
+    expect(rows[1]?.textContent).toContain("github-web");
+    expect(rows[1]?.textContent).not.toContain("Lead");
+    expect(rows[1]?.querySelector("td")?.className).toContain("mark-verified");
+  });
+});
+
+describe("the calendar", () => {
+  it("lists a row per year, with the days it holds and the busiest of them", () => {
+    expect(columnOf("calendar", FULL, "Year")).toEqual(["2024", "2023", "2022"]);
+    expect(columnOf("calendar", FULL, "Days read")).toEqual(["6", "12", "12"]);
+    // One day a month, counts cycling 0 to 6: the first of each year is the
+    // only day that can carry nothing at all.
+    expect(columnOf("calendar", FULL, "Days with activity")).toEqual(["5", "10", "10"]);
+    expect(columnOf("calendar", FULL, "On that day")).toEqual(["6", "6", "6"]);
+  });
+
+  it("says a day's count is activity and not a number of public commits", () => {
+    for (const report of [FULL, EMPTY]) {
+      expect(render("calendar", report, "table").querySelector("header p")?.textContent).toContain(
+        "A day's count is activity and not a number of public commits",
+      );
+    }
+  });
+
+  it("leaves out a day whose date is not one, rather than drawing it", () => {
+    const broken: Report = {
+      ...EMPTY,
+      calendar: [
+        { date: "2024-02-30", count: 5 },
+        { date: "2024-13-01", count: 5 },
+        { date: "0001-01-01", count: 5 },
+        { date: "not a date", count: 5 },
+        { date: "2024-03-01", count: 4 },
+      ],
+    };
+    expect(columnOf("calendar", broken, "Year")).toEqual(["2024"]);
+    expect(columnOf("calendar", broken, "Days read")).toEqual(["1"]);
+    expect(columnOf("calendar", broken, "Contributions")).toEqual(["4"]);
+  });
+});
+
+describe("the circle", () => {
+  it("puts the followed accounts first and says how much of each list was read", () => {
+    const pane = render("circle", FULL, "table");
+    expect(all(pane, "h3").map(shownText)).toEqual([
+      "Where the accounts it follows say they are 2",
+      "Who the accounts it follows say they work for 1",
+      "Where its followers say they are 1",
+      "Who its followers say they work for 1",
+    ]);
+    expect(all(pane, "section > p").map(shownText)).toEqual([
+      "read 61 of 61 accounts this one follows",
+      "read 61 of 61 accounts this one follows",
+      "read 35 of 120 followers, so these counts cover part of that list and not all of it",
+      "read 35 of 120 followers, so these counts cover part of that list and not all of it",
+    ]);
+  });
+
+  it("marks only the lists that were read in part", () => {
+    const marked = all(render("circle", FULL, "table"), "section > p.mark-blocked").map(shownText);
+    expect(marked).toHaveLength(2);
+    for (const line of marked) expect(line).toContain("cover part of that list");
+  });
+
+  it("shows the larger of GitHub's count and the number it handed over", () => {
+    // GitHub's own count lags the list it then serves. A list read to its end
+    // must never read as "read 61 of 40".
+    const lagging: Report = {
+      ...EMPTY,
+      circle: {
+        ...(FULL.circle as NonNullable<Report["circle"]>),
+        following_total: 40,
+        following_read: 61,
+        follower_locations: [],
+        follower_companies: [],
+      },
+    };
+    const lines = all(render("circle", lagging, "table"), "section > p").map(shownText);
+    expect(lines[0]).toBe("read 61 of 61 accounts this one follows");
+    expect(all(render("circle", lagging, "table"), "p.mark-blocked")).toHaveLength(0);
+  });
+
+  it("is a lead on every line, whatever the record claims of itself", () => {
+    const claimed: Report = {
+      ...EMPTY,
+      circle: {
+        ...(FULL.circle as NonNullable<Report["circle"]>),
+        _prov: { source: "POST /graphql following", fetched_at: "2024-06-01T08:00:00Z", confidence: "verified" },
+      },
+    };
+    for (const report of [FULL, claimed]) {
+      const cells = all(render("circle", report, "table"), "tbody tr td:first-child");
+      expect(cells.length).toBeGreaterThan(0);
+      for (const td of cells) expect(td.className).toContain("mark-inferred");
+      for (const entry of all(render("circle", report, "entries"), "li.entry")) {
+        expect(entry.className).toContain("mark-inferred");
+      }
+    }
+    expect(render("circle", FULL, "table").querySelector("header p")?.textContent).toContain(
+      "near spellings counted apart",
+    );
+  });
+});
+
+describe("deployments and star lists", () => {
+  it("shows the host as data and never as a link, and says the address was not opened", () => {
+    const pane = render("deployments", FULL, "table");
+    expect(columnOf("deployments", FULL, "Served at")).toEqual(["widget.example.com", ""]);
+    expect(all(pane, "a").map((a) => a.getAttribute("href"))).toEqual([
+      "https://github.com/target/widget",
+      "https://github.com/target/gadget",
+    ]);
+    expect(pane.querySelector("header p")?.textContent).toContain("the address was never opened");
+  });
+
+  it("lists the newest deployment first with who made it", () => {
+    expect(columnOf("deployments", FULL, "Repository")).toEqual(["target/widget", "target/gadget"]);
+    expect(columnOf("deployments", FULL, "Deployed by")).toEqual(["a-deploy-app", ""]);
+  });
+
+  it("links a star list by its name and says what the account called it", () => {
+    const links = all(render("starlists", FULL, "table"), "a").map((a) => [a.textContent, a.getAttribute("href")]);
+    expect(links).toEqual([
+      ["Widgets to read", "https://github.com/stars/target/lists/widgets-to-read"],
+      ["Unsorted", "https://github.com/stars/target/lists/unsorted"],
+    ]);
+    expect(columnOf("starlists", FULL, "Description")).toEqual(["Things worth a second look", ""]);
+  });
+
+  it("falls back to the slug when a list came back with no name", () => {
+    const list = (FULL.star_lists ?? [])[0] as StarList;
+    const unnamed: Report = { ...EMPTY, star_lists: [{ ...list, name: "" }] };
+    expect(all(render("starlists", unnamed, "table"), "a")[0]?.textContent).toBe("widgets-to-read");
+  });
+});
+
+describe("named in code", () => {
+  const one = (FULL.code_mentions ?? [])[0] as CodeMention;
+  const found = (list: Array<Partial<CodeMention>>): Report => ({
+    ...EMPTY,
+    code_mentions: list.map((m, i) => ({ ...one, path: `file-${i}`, ...m })),
+  });
+
+  it("groups the files by what was searched for, in the order the kinds are worth", () => {
+    const groups = all(render("code", FULL, "table"), "section").map((section) => [
+      shownText(section.querySelector("h3") as Element),
+      shownText(section.querySelector("p") as Element),
+    ]);
+    expect(groups.map(([title]) => title)).toEqual([
+      "Named in a CODEOWNERS file 1",
+      "A file carrying one of its addresses 1",
+      "Named in an authors or maintainers file 1",
+      "Matched some other way 1",
+    ]);
+    expect(groups[0]?.[1]).toContain("a maintainer role the repository itself states");
+    // The address group states the three readings and settles none of them.
+    expect(groups[1]?.[1]).toContain("a credit in an authors file, a vendored copy of its work, or another account");
+    expect(groups[1]?.[1]).toContain("the three look alike from here, and this settles none of them");
+    expect(groups[2]?.[1]).toContain("can be somebody else of the same name");
+  });
+
+  it("sets the passage as data and never as markup", () => {
+    const sneaky = found([{ excerpt: "<b>/loader/</b> @target", kind: "codeowners" }]);
+    const cell = all(render("code", sneaky, "table"), "tbody tr td")[2];
+    expect(cell?.querySelector("span.data")?.textContent).toBe("<b>/loader/</b> @target");
+    expect(cell?.querySelector("b")).toBeNull();
+  });
+
+  it("cuts a passage long enough to bury the file it came from", () => {
+    const long = found([{ excerpt: "x".repeat(900), kind: "codeowners" }]);
+    expect(shownText(all(render("code", long, "table"), "tbody tr td")[2] as Element)).toBe("x".repeat(160));
+  });
+
+  it("lists a file matched some way it does not know, claiming nothing about why", () => {
+    const strange = found([{ kind: "a-hunch", path: "README.md" }]);
+    const pane = render("code", strange, "table");
+    expect(shownText(pane.querySelector("h3") as Element)).toBe("Matched some other way 1");
+    expect(pane.textContent).toContain("nothing is claimed about what the match means");
+    expect(all(pane, "[data-row]")).toHaveLength(1);
+  });
+});
+
+describe("the sections added for what GitHub says in passing", () => {
+  const KEYS_ADDED = ["access", "unlinked", "signing", "calendar", "circle", "deployments", "starlists", "code"];
+
+  /** One record in each new list, with nothing in it but what the type demands. */
+  const BARE: Report = {
+    ...EMPTY,
+    access: [{ repo: "", owner: "", standing: "", threads: 0, first_seen: "", last_seen: "", _prov: BARE_PROV }],
+    unlinked_authors: [{ repo: "", commits: 0, _prov: BARE_PROV }],
+    signing_keys: [{ kind: "", key: "", commits: 0, first_used: "", last_used: "", _prov: BARE_PROV }],
+    calendar: [{ date: "2024-01-01", count: 0 }],
+    circle: {
+      following_total: 0,
+      following_read: 0,
+      followers_total: 0,
+      followers_read: 0,
+      following_locations: [{ value: "", count: 0 }],
+      _prov: BARE_PROV,
+    },
+    deployments: [{ repo: "", environment: "", count: 0, last_at: "", _prov: BARE_PROV }],
+    star_lists: [{ name: "", slug: "", url: "", _prov: BARE_PROV }],
+    code_mentions: [{ repo: "", owner: "", path: "", url: "", kind: "", _prov: BARE_PROV }],
+  };
+
+  const cases = KEYS_ADDED.flatMap((key) => LAYOUTS.map((layout) => [key, layout] as const));
+
+  it.each(cases)("%s as %s draws a record missing every field it can do without", (key, layout) => {
+    const html = renderSection(key, BARE, layout);
+    expect(html).not.toMatch(/undefined|NaN|Infinity|\[object/);
+    expect(all(mount(html), "[data-row]").length).toBeGreaterThan(0);
+    expect(all(mount(html), "p[data-nothing]")).toHaveLength(0);
+  });
+
+  // A control character is not markup and is not escaped by escapeHtml, and a
+  // field long enough to be a page of its own must not become one.
+  const CONTROL = "\u0000\u0008\u001b[31m\u007f ";
+  const HUGE = "x".repeat(20_000);
+
+  it.each(cases)("%s as %s holds a control character and a very long value as text", (key, layout) => {
+    const pen: Pen = { text: (field) => `${field}${CONTROL}${HUGE}`, url: PLAIN.url, time: PLAIN.time };
+    const html = renderSection(key, build(pen), layout);
+    expect(html).not.toMatch(/<script|<img|<svg|onerror|onload/i);
+    const pane = mount(html);
+    expect(all(pane, "script, img, svg, iframe, style")).toHaveLength(0);
+    for (const el of all(pane, "*")) {
+      for (const attr of Array.from(el.attributes)) expect(attr.name).not.toMatch(/^on/i);
     }
   });
 });
@@ -1759,6 +2431,13 @@ describe("text a scanned account controls stays text", () => {
       removed: ["removed.repo", "removed.ref", "removed.message", "removed.author", "removed.login", "removed.email"],
       issues: ["issue.repo", "issue.title", "issue.author", "issue.state"],
       elsewhere: ["presence.platform", "presence.handle", "presence.name", "presence.detail", "presence.via", "presence.basis"],
+      access: ["access.repo", "access.standing"],
+      unlinked: ["unlinked.repo", "unlinked.name", "unlinked.email", "unlinked2.name"],
+      signing: ["signing.key", "signing.kind", "signing2.key"],
+      circle: ["circle.location", "circle.company"],
+      deployments: ["deployment.repo", "deployment.environment", "deployment.host", "deployment.by"],
+      starlists: ["starlist.name", "starlist.description"],
+      code: ["code.repo", "code.path", "code.excerpt", "code2.excerpt"],
       snapshots: ["snapshot.name", "snapshot2.name"],
       relations: ["relation.login", "relation.name", "relation.strength"],
       orgs: ["org.login", "org.name"],

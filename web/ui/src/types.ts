@@ -355,6 +355,138 @@ export interface Extras {
   _prov: Provenance;
 }
 
+/**
+ * The standings a row of Access can record, weakest first. The same values as
+ * the Standing constants in the Go model.
+ */
+export type Standing = "collaborator" | "member" | "owner";
+
+/**
+ * A repository where GitHub marks this account as standing above a
+ * contributor. The mark is stamped on every thread and comment, and it is
+ * public.
+ */
+export interface Access {
+  repo: string;
+  owner: string;
+  /** One of the Standing values. Typed wide: a report can carry anything. */
+  standing: string;
+  /** How many threads or comments carried the mark. */
+  threads: number;
+  first_seen: string;
+  last_seen: string;
+  /**
+   * Whether the account is in the owner's public member list. Three states:
+   * absent when the owner is not an organization or it was not checked, false
+   * beside a standing of collaborator is the finding, true is a membership
+   * the account shows.
+   */
+  org_public?: boolean;
+  _prov: Provenance;
+}
+
+/**
+ * A commit author in one of the account's own repositories whose address
+ * belongs to no GitHub account at all.
+ */
+export interface UnlinkedAuthor {
+  repo: string;
+  name?: string;
+  /** Recorded only on a row taken for the account itself. */
+  email?: string;
+  commits: number;
+  /**
+   * Why the row is taken for the account: "name" or "address". Absent when
+   * nothing ties it, which leaves it somebody else or unknown.
+   */
+  match?: string;
+  _prov: Provenance;
+}
+
+/** One key the account's commits were signed with, read out of the signatures. */
+export interface SigningKey {
+  /** "pgp", "ssh", "x509", or "web" for GitHub's own browser key. */
+  kind: string;
+  key: string;
+  commits: number;
+  first_used: string;
+  last_used: string;
+  /**
+   * Whether the profile lists the key now. Three states: absent when it could
+   * not be checked, false for a key the account signed with and no longer
+   * shows, true for one it still does.
+   */
+  listed?: boolean;
+  _prov: Provenance;
+}
+
+/**
+ * One day of the contribution calendar. The count is GitHub's own and
+ * includes private contributions where the account shows them.
+ */
+export interface CalendarDay {
+  /** The day as GitHub names it, YYYY-MM-DD. */
+  date: string;
+  count: number;
+}
+
+/** One value and how many times it was seen. */
+export interface Tally {
+  value: string;
+  count: number;
+}
+
+/**
+ * What the accounts around this one say about themselves, added up. No
+ * account is named.
+ */
+export interface Circle {
+  following_total: number;
+  following_read: number;
+  followers_total: number;
+  followers_read: number;
+  following_locations?: Tally[];
+  following_companies?: Tally[];
+  follower_locations?: Tally[];
+  follower_companies?: Tally[];
+  _prov: Provenance;
+}
+
+/** Where one of the account's repositories is deployed to, as GitHub records it. */
+export interface Deployment {
+  repo: string;
+  environment: string;
+  /** The host of the address the deployment was served at. Only the host. */
+  host?: string;
+  /** The account or app that made the deployments. */
+  by?: string;
+  count: number;
+  last_at: string;
+  _prov: Provenance;
+}
+
+/** One of the named lists the account sorts its stars into. */
+export interface StarList {
+  name: string;
+  slug: string;
+  url: string;
+  description?: string;
+  repos?: number;
+  _prov: Provenance;
+}
+
+/** A file in somebody else's repository that names the account or an address of its. */
+export interface CodeMention {
+  repo: string;
+  owner: string;
+  path: string;
+  url: string;
+  /** What was searched for: "codeowners", "address" or "login". */
+  kind: string;
+  excerpt?: string;
+  _prov: Provenance;
+}
+
 export interface Stat {
   label: string;
   value: number;
@@ -522,6 +654,14 @@ export interface Report {
   removed_commits?: RemovedCommit[];
   snapshots?: Snapshot[];
   web_mentions?: WebMention[];
+  access?: Access[];
+  unlinked_authors?: UnlinkedAuthor[];
+  signing_keys?: SigningKey[];
+  calendar?: CalendarDay[];
+  circle?: Circle;
+  deployments?: Deployment[];
+  star_lists?: StarList[];
+  code_mentions?: CodeMention[];
   gists?: Gist[];
   stats?: Stat[];
   warnings?: Warning[];

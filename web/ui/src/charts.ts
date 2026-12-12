@@ -1,5 +1,5 @@
 import { escapeHtml, num } from "./format";
-import type { Report } from "./types";
+import type { CalendarDay, Report } from "./types";
 
 /**
  * Charts for a report. Each one exists to answer a question a table cannot,
@@ -368,6 +368,115 @@ export function starTimeline(report: Report): string {
     "Stars given, month by month",
     `The ${num(drawn)} ${drawn === 1 ? "star" : "stars"} that were read, by the month each was given. A burst usually means the account was exploring something new.${left}`,
     columns(cols, [{ name: "Stars", paint: "paint-a" }], { one: "star", many: "stars" }, false),
+  );
+}
+
+/* ---------------------------------------------------- the calendar --- */
+
+/** One day of the contribution calendar, read and checked. */
+export interface CalendarPoint {
+  year: number;
+  /** 1 to 12. */
+  month: number;
+  day: number;
+  /** Never negative, never a fraction, never anything but a number. */
+  count: number;
+}
+
+/**
+ * One day of the calendar as a date that exists, or null.
+ *
+ * GitHub writes the day as YYYY-MM-DD and the count as a whole number. A
+ * report that did not come through the server can carry anything there, and
+ * anything is what this refuses: a thirteenth month, the thirty first of
+ * February, the year 1 that means "never", a count that is text. Every reader
+ * of the calendar goes through here, so the chart and the table beside it
+ * cannot disagree about which days are real.
+ */
+export function calendarPoint(entry: CalendarDay | undefined): CalendarPoint | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(typeof entry?.date === "string" ? entry.date : "");
+  if (!m) return null;
+  const [y, mo, d] = m.slice(1, 4).map(Number) as [number, number, number];
+  if (y < FIRST_YEAR) return null;
+  const at = new Date(Date.UTC(y, mo - 1, d));
+  // A date that does not exist rolls over into one that does.
+  if (at.getUTCFullYear() !== y || at.getUTCMonth() !== mo - 1 || at.getUTCDate() !== d) return null;
+  const n = Number(entry?.count ?? 0);
+  return { year: y, month: mo, day: d, count: Number.isFinite(n) && n > 0 ? Math.floor(n) : 0 };
+}
+
+/** The day as GitHub writes it, rebuilt from the numbers that were checked. */
+export function calendarDay(at: CalendarPoint): string {
+  return `${at.year}-${String(at.month).padStart(2, "0")}-${String(at.day).padStart(2, "0")}`;
+}
+
+/**
+ * The contribution calendar, added up by month.
+ *
+ * It is a day by day count, and a day by day drawing of it is a grid of seven
+ * rows and one column per week. At the width of a phone that is a column
+ * every six pixels, which is why GitHub's own page scrolls sideways to show
+ * it, and this page does not scroll sideways. So the days are added up by
+ * month, the shape the star timeline already uses, and the day by day facts a
+ * month loses are listed beside the chart instead: how many days had anything
+ * at all, and the busiest single day of each year.
+ */
+export function calendar(report: Report): string {
+  const points: CalendarPoint[] = [];
+  const counts = new Map<string, number>();
+  for (const entry of report.calendar ?? []) {
+    const at = calendarPoint(entry);
+    if (!at) continue;
+    points.push(at);
+    const key = `${at.year}-${String(at.month).padStart(2, "0")}`;
+    counts.set(key, (counts.get(key) ?? 0) + at.count);
+  }
+  const keys = [...counts.keys()].sort();
+  const from = keys[0];
+  const to = keys.at(-1);
+  if (!from || !to) return "";
+
+  let cols: Column[] = [];
+  let [y, m] = from.split("-").map(Number) as [number, number];
+  const [ly, lm] = to.split("-").map(Number) as [number, number];
+  // Every month in the span gets a column, so a quiet stretch reads as a gap
+  // and not as two busy months sitting next to each other.
+  while (y < ly || (y === ly && m <= lm)) {
+    const key = `${y}-${String(m).padStart(2, "0")}`;
+    cols.push({ label: `${MONTHS[m - 1]} ${y}`, tick: m === 1 ? String(y) : "", values: [counts.get(key) ?? 0] });
+    m++;
+    if (m > 12) {
+      m = 1;
+      y++;
+    }
+  }
+  // More months than can be drawn: the newest are kept, and the caption says
+  // how many days fell outside them.
+  const cut = cols.length > MAX_MONTHS;
+  if (cut) cols = cols.slice(-MAX_MONTHS);
+  // One month is not a timeline. The section lists the year's figures anyway.
+  if (cols.length < 2) return "";
+  const opening = cols[0];
+  if (opening && !opening.tick) opening.tick = opening.label.slice(-4);
+
+  // The caption counts the days that are drawn and not the days that were
+  // read: the two differ when a day falls before the months the chart keeps.
+  const kept = new Set(cols.map((c) => c.label));
+  const shown = points.filter((at) => kept.has(`${MONTHS[at.month - 1]} ${at.year}`)).map(calendarDay).sort();
+  const total = points
+    .filter((at) => kept.has(`${MONTHS[at.month - 1]} ${at.year}`))
+    .reduce((sum, at) => sum + at.count, 0);
+  const drawn = shown.length;
+  const undrawn = points.length - drawn;
+  const left =
+    undrawn > 0
+      ? ` ${num(undrawn)} more ${undrawn === 1 ? "day is" : "days are"} not drawn, falling before the ${MAX_MONTHS} months shown.`
+      : "";
+
+  return figure(
+    "Contributions, month by month",
+    `The ${num(drawn)} ${drawn === 1 ? "day" : "days"} GitHub records for this account, from ${shown[0] ?? ""} to ${shown.at(-1) ?? ""}, added up by the month each falls in: ${num(total)} in all. A day's count is GitHub's own and includes private contributions where the account shows them, so it is a day's activity and not a number of public commits.${left}`,
+    columns(cols, [{ name: "Contributions", paint: "paint-a" }], { one: "contribution", many: "contributions" }, false),
   );
 }
 
