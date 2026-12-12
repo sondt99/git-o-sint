@@ -62,7 +62,8 @@ COMMANDS
   diff <user>     Show what changed between two stored scans
   repo <o>/<n>    Read one repository's whole commit history
   publish <user>  Push the newest stored scan to the shared database a
-                  deployment serves, or take it down with --remove
+                  deployment serves, take it down with --remove, or make
+                  room in a full store with --prune
   cache purge     Drop cached HTTP responses
   version         Print the version
 
