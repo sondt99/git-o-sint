@@ -43,11 +43,20 @@ func Markdown(w io.Writer, r Result) error {
 	}
 	m.repos(r.Repos)
 	m.orgs(r.Orgs)
+	// Access sits with the organizations, ahead of everything else that can
+	// carry a finding. Both answer where the account works, and an
+	// organization's repositories the account has been let into with no
+	// public membership is the strongest thing two scans can show, so it is
+	// not left for a reader to reach after the lists of addresses and keys.
+	m.access(r.Access)
 	m.advisories(r.Advisories)
 	m.emails(r.Emails)
 	m.identities(r.Identities)
 	m.keys(r.Keys)
-	// The three sections that can carry a finding of their own come next: an
+	// Beside the keys the profile lists: a key the account signs with and
+	// has stopped listing is read against that list.
+	m.signing(r.Signing)
+	// Three more sections that can carry a finding of their own come next: an
 	// account elsewhere that is now proven, a branch somebody rewrote, a
 	// rename. The lists that are only lists follow the measured sections.
 	m.elsewhere(r.Presence)
@@ -233,6 +242,208 @@ func (m *md) orgs(c OrgChanges) {
 	}
 }
 
+// access writes the repositories where GitHub marks the account as standing
+// above a contributor.
+//
+// One rule binds every line of it. The collaborator mark means the account
+// has been given access, which is true of an outside collaborator and of a
+// member who does not show the membership, and GitHub does not say which. So
+// no line here calls a collaborator a member, and no line calls a row that
+// left the list access that ended.
+func (m *md) access(c AccessChanges) {
+	if len(c.NewUnlisted)+len(c.Added)+len(c.StandingChanged)+len(c.Unmarked)+len(c.Gone) == 0 {
+		return
+	}
+	m.line("## Access to repositories")
+	m.line("")
+	m.line("GitHub marks every thread and comment with the standing its author has in the repository, and anyone can read the mark. " +
+		"A scan reads it off the threads and comments it holds. The collaborator mark means the account has been given access: " +
+		"that is true of an outside collaborator and of a member of the owning organization who does not show the membership, and GitHub does not say which.")
+	m.line("")
+	if len(c.NewUnlisted) > 0 {
+		m.line("**Given access to an organization's repositories, with no public membership: %d.** This is the strongest finding a comparison of two scans can carry. "+
+			"The newer scan found the account marked as a collaborator in these repositories and the older scan did not, "+
+			"and the organization that owns them does not list the account among its public members. "+
+			"Where a row says the older scan read a thread there with no such mark, the standing is known to have risen between the two scans. "+
+			"Where it does not, the older scan held nothing in that repository to read the mark from, so the access may be older than that scan.", len(c.NewUnlisted))
+		m.line("")
+		m.bullets(lines(c.NewUnlisted, accessLine))
+	}
+
+	// The two directions between member and collaborator mean opposite
+	// things, so each gets its own list and its own sentence.
+	var unshown, shown, other []AccessStandingChange
+	for _, ch := range c.StandingChanged {
+		switch {
+		// A collaborator row whose owner still lists the account as a public
+		// member would contradict the sentence above the first list, so that
+		// one is left to the plain list.
+		case isMember(ch.From) && isCollaborator(ch.To) && (ch.ToOrgPublic == nil || !*ch.ToOrgPublic):
+			unshown = append(unshown, ch)
+		case isCollaborator(ch.From) && isMember(ch.To):
+			shown = append(shown, ch)
+		default:
+			other = append(other, ch)
+		}
+	}
+	if len(unshown) > 0 {
+		m.line("**No longer shown as a public member, still marked as having access: %d.** The older scan found the account marked as a public member of the organization that owns these repositories, "+
+			"and the newer scan finds it marked as a collaborator there. A membership made private reads this way, and so does a member who left and was kept on with access: GitHub does not say which.", len(unshown))
+		m.line("")
+		m.bullets(lines(unshown, standingChangeLine))
+	}
+	if len(shown) > 0 {
+		m.line("**Now shown as a public member: %d.** The older scan found the account marked as a collaborator in these repositories, "+
+			"and the newer scan finds it marked as a public member of the organization that owns them. "+
+			"A membership that was there all along and has now been made public reads this way, and so does a new one: GitHub does not say which.", len(shown))
+		m.line("")
+		m.bullets(lines(shown, standingChangeLine))
+	}
+	if len(other) > 0 {
+		label := "Standing changed"
+		if len(unshown)+len(shown) > 0 {
+			label = "Standing changed in another way"
+		}
+		m.line("**%s: %d**", label, len(other))
+		m.line("")
+		m.bullets(lines(other, standingChangeLine))
+	}
+	if len(c.Unmarked) > 0 {
+		m.line("**No longer marked above a contributor: %d.** The older scan listed these repositories. The newer scan read a thread the account opened in each of them, "+
+			"and it carries no mark above a contributor. The mark on a thread is its author's standing when the scan reads it, not when the thread was written, "+
+			"so this is the standing that changed and not the sample.", len(c.Unmarked))
+		m.line("")
+		m.bullets(lines(c.Unmarked, accessWasLine))
+	}
+	if len(c.Added) > 0 {
+		m.line("**Newly listed: %d.** Repositories where the newer scan found the account standing above a contributor and the older scan did not. "+
+			"A row arrives when the standing rises, and also when the newer scan reads a thread the older one did not reach: "+
+			"a row that says the older scan read a thread there with no such mark is the first case, and the others cannot be told apart.", len(c.Added))
+		m.line("")
+		m.bullets(lines(c.Added, accessLine))
+	}
+	if len(c.Gone) > 0 {
+		m.line("**No longer listed: %d.** The mark is read off the threads and comments a scan holds, and those are capped lists, "+
+			"so a repository drops out when the threads that carried the mark fall outside what the newer scan read. "+
+			"The newer scan read no standing of the account's in these repositories at all, so this is most likely the sample moving, and it says nothing about the access itself.", len(c.Gone))
+		m.line("")
+		m.bullets(lines(c.Gone, accessWasLine))
+	}
+}
+
+// accessLine is one repository as the newer scan found it.
+func accessLine(r AccessRef) string {
+	facts := accessFacts(r)
+	if r.WasLower {
+		facts = append(facts, "the older scan read a thread there with no such mark")
+	}
+	return escape(r.Repo) + paren(facts)
+}
+
+// accessWasLine is one repository as the older scan found it. The words say
+// whose finding it is, so that nothing on the line reads as true today.
+func accessWasLine(r AccessRef) string {
+	facts := accessFacts(r)
+	facts[0] = "in the older scan: " + facts[0]
+	return escape(r.Repo) + paren(facts)
+}
+
+func accessFacts(r AccessRef) []string {
+	facts := []string{standingWords(r.Standing)}
+	// The owner's member list is what a collaborator row is read against. For
+	// any other standing it adds nothing: a member row is a public membership
+	// already, and the owner of a repository is not on a list.
+	if isCollaborator(r.Standing) {
+		facts = append(facts, listingWords(r.OrgPublic, r.Owner))
+	}
+	if r.Threads > 0 {
+		facts = append(facts, "marked on "+plural(r.Threads, "thread or comment", "threads or comments"))
+	}
+	return append(facts, firstLast(r.FirstSeen, r.LastSeen, "seen")...)
+}
+
+// firstLast writes when something was first and last observed. It is one
+// fact when only one day is known or both fall on the same day: the same date
+// printed twice would suggest a span that nobody measured.
+func firstLast(first, last time.Time, verb string) []string {
+	switch {
+	case first.IsZero() && last.IsZero():
+		return nil
+	case first.IsZero():
+		return []string{verb + " " + day(last)}
+	case last.IsZero() || day(first) == day(last):
+		return []string{verb + " " + day(first)}
+	}
+	return []string{"first " + verb + " " + day(first), "last " + verb + " " + day(last)}
+}
+
+func standingChangeLine(ch AccessStandingChange) string {
+	return escape(ch.Repo) + ": was " + standingThen(ch.From, ch.FromOrgPublic, ch.Owner) +
+		", now " + standingThen(ch.To, ch.ToOrgPublic, ch.Owner)
+}
+
+func isMember(standing string) bool {
+	return strings.EqualFold(strings.TrimSpace(standing), model.StandingMember)
+}
+
+// standingWords says what a standing is, in the words the report of a scan
+// uses for it. The words for a collaborator stop at "has been given access"
+// because that is where GitHub's mark stops. A standing this version does not
+// know is quoted and not passed off as one it does.
+func standingWords(standing string) string {
+	switch strings.ToLower(strings.TrimSpace(standing)) {
+	case model.StandingCollaborator:
+		return "has been given access"
+	case model.StandingMember:
+		return "public member of the organization that owns it"
+	case model.StandingOwner:
+		return "owns the repository"
+	case "":
+		return "no standing recorded"
+	}
+	return "marked " + quoted(standing)
+}
+
+// standingThen is the same thing as one side of "was this, now that". The
+// answer of the owner's member list goes with a collaborator mark when a scan
+// has it, because that answer is half of what such a row says.
+func standingThen(standing string, orgPublic *bool, owner string) string {
+	switch strings.ToLower(strings.TrimSpace(standing)) {
+	case model.StandingCollaborator:
+		if orgPublic == nil {
+			return "given access"
+		}
+		return "given access and " + listingWords(orgPublic, owner)
+	case model.StandingMember:
+		return "a public member of the owning organization"
+	case model.StandingOwner:
+		return "the owner of the repository"
+	case "":
+		return "of no recorded standing"
+	}
+	return "marked " + quoted(standing)
+}
+
+// listingWords keeps the three answers about the owner's public member list
+// apart. Not checked is not the same as not listed, and only the second makes
+// a collaborator row access with no public membership.
+func listingWords(orgPublic *bool, owner string) string {
+	list := "the owner's public member list"
+	if o := strings.TrimSpace(owner); o != "" {
+		list = "the public member list of " + escape(o)
+	}
+	switch {
+	case orgPublic == nil:
+		// One phrase for both things nil can mean: an owner that is not an
+		// organization has no list, and an organization's may not have been
+		// asked for.
+		return "no public member list was checked for its owner"
+	case *orgPublic:
+		return "in " + list
+	}
+	return "not in " + list
+}
+
 func (m *md) advisories(c AdvisoryChanges) {
 	if len(c.Added)+len(c.Removed) == 0 {
 		return
@@ -381,6 +592,94 @@ func keyLine(k KeyRef) string {
 	return strings.Join(parts, " ") + paren(facts)
 }
 
+// signing writes the keys read out of the signatures on the account's
+// commits. What the profile says about a key both scans read leads, because
+// it is the one change here that does not depend on which commits a scan
+// happened to read.
+func (m *md) signing(c SigningChanges) {
+	if len(c.Unlisted)+len(c.Listed)+len(c.Added)+len(c.Web)+c.Gone == 0 {
+		return
+	}
+	m.line("## Signing keys")
+	m.line("")
+	m.line("Keys read out of the signatures on the account's commits. They follow the commits a scan read, which is a sample of them, " +
+		"so a key can come or go between two scans without the account having changed how it signs.")
+	m.line("")
+	if len(c.Unlisted) > 0 {
+		m.line("**No longer listed on the profile: %d.** Both scans read commits signed with these keys. The account's profile listed them in the older scan and does not in the newer one: "+
+			"the account has stopped listing a key its commits are signed with. A key leaves a profile when it is rotated or removed, and the scans cannot say which.", len(c.Unlisted))
+		m.line("")
+		m.bullets(lines(c.Unlisted, func(k SigningKeyRef) string { return signingLine(k, false) }))
+	}
+	if len(c.Listed) > 0 {
+		m.line("**Now listed on the profile: %d.** Both scans read commits signed with these keys. The account's profile did not list them in the older scan and does in the newer one: "+
+			"a key the account already signed with has been put on its profile.", len(c.Listed))
+		m.line("")
+		m.bullets(lines(c.Listed, func(k SigningKeyRef) string { return signingLine(k, false) }))
+	}
+	if len(c.Added) > 0 {
+		m.line("**New: %d.** Keys the newer scan read out of signatures and the older scan did not. "+
+			"A first use dated before the older scan is a key that was already in use then, in commits that scan did not read.", len(c.Added))
+		m.line("")
+		m.bullets(lines(c.Added, func(k SigningKeyRef) string { return signingLine(k, true) }))
+	}
+	if len(c.Web) > 0 {
+		// Measured: the commits that carry this key include pull requests
+		// merged in the browser by squashing, which keep the author of the
+		// pull request and not the person who pressed the button. So the key
+		// arriving is not announced as anything the account did.
+		m.line("**Signed with GitHub's own key: %d.** New to the newer scan, and no key of the account's. GitHub signs with its own key what is committed in the browser on its website. "+
+			"That includes a pull request of the account's that somebody else merged there by squashing it, so it does not show the account itself at the browser.", len(c.Web))
+		m.line("")
+		m.bullets(lines(c.Web, func(k SigningKeyRef) string { return signingLine(k, false) }))
+	}
+	if c.Gone > 0 {
+		m.line("%s the older scan read out of signatures %s not in the newer one. A key leaves the list when the commits signed with it fall outside what the newer scan read, "+
+			"which is the sample moving and not a key given up.", plural(c.Gone, "key", "keys"), isAre(c.Gone))
+		m.line("")
+	}
+}
+
+// signingLine is one key. listing adds what the profile says about it, for
+// the lists whose heading does not say so already. The three answers are kept
+// apart: a listing that could not be checked is neither of the other two.
+func signingLine(k SigningKeyRef, listing bool) string {
+	var facts []string
+	if k.Commits > 0 {
+		facts = append(facts, plural(k.Commits, "commit", "commits"))
+	}
+	facts = append(facts, firstLast(k.FirstUsed, k.LastUsed, "used")...)
+	if listing {
+		switch {
+		case k.Listed == nil:
+			facts = append(facts, "whether the profile lists it could not be checked")
+		case *k.Listed:
+			facts = append(facts, "listed on the profile")
+		default:
+			facts = append(facts, "not listed on the profile")
+		}
+	}
+	return signingKind(k.Kind) + " " + escape(k.Key) + paren(facts)
+}
+
+// signingKind names a kind of key for a reader. One this version does not
+// know is printed as the record has it.
+func signingKind(kind string) string {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "pgp":
+		return "PGP"
+	case "ssh":
+		return "SSH"
+	case "x509":
+		return "X.509"
+	case "web":
+		return "GitHub's own key"
+	case "":
+		return "key of no recorded kind"
+	}
+	return escape(kind)
+}
+
 func (m *md) elsewhere(c PresenceChanges) {
 	if len(c.Added)+len(c.Removed)+len(c.BasisChanged) == 0 {
 		return
@@ -396,7 +695,10 @@ func (m *md) elsewhere(c PresenceChanges) {
 		}
 	}
 	if len(stronger) > 0 {
-		m.line("**Tied to the account more strongly than before: %d.** This is the strongest finding a comparison of two scans can carry. "+
+		// "About an account elsewhere", because the comparison as a whole has
+		// a stronger one since the access section arrived, and two sections
+		// cannot each claim to be the strongest thing in the document.
+		m.line("**Tied to the account more strongly than before: %d.** This is the strongest finding a comparison of two scans can carry about an account elsewhere. "+
 			"An account that was only a shared name and now carries a proof is a lead that has become a fact: the two accounts answer for each other.", len(stronger))
 		m.line("")
 		m.bullets(lines(stronger, basisLine))
@@ -849,11 +1151,17 @@ func (m *md) footer(r Result) {
 	// A reader who sees no profile section could take it that the profile
 	// did not change. It was not looked at, which is a different statement.
 	// Starred repositories and recent activity are left out on purpose: both
-	// turn over by themselves and would bury everything above. The reason is
-	// kept next to the list, so a reader looking for them finds it here.
+	// turn over by themselves and would bury everything above. So do the
+	// daily calendar and the tallies of the accounts around this one. Each
+	// reason is kept next to the list, so a reader looking for a section
+	// finds here why it is not above.
 	m.line("Not covered by this comparison: profile fields, commits, pull requests, releases, gists, social accounts and pages elsewhere that link to the account. " +
+		"Neither are the commit authors GitHub ties to no account, deployments, star lists and the files in other people's repositories that name the account: " +
+		"nothing was asked of those yet. " +
 		"Starred repositories and recent activity are left out deliberately: an account stars things constantly and its events feed turns over in about 90 days, " +
-		"so comparing either would list hundreds of arrivals and departures that mean nothing. Both are in each scan in full.")
+		"so comparing either would list hundreds of arrivals and departures that mean nothing. " +
+		"The daily contribution calendar and the tallies of what the accounts around this one say about themselves are left out for the same reason: " +
+		"the calendar gains a day every day, and a tally moves whenever one of those accounts edits its own profile. All of these are in each scan in full.")
 	m.line("")
 	same := "nothing"
 	if ids := r.Identical(); len(ids) > 0 {
