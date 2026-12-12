@@ -47,6 +47,12 @@ type ScanInfo struct {
 	Summary     Summary   `json:"summary"`
 	Published   bool      `json:"published"`
 	DisplayName string    `json:"display_name,omitempty"`
+	// Revision and LastReadAt are the account's, not the scan's, and are for
+	// the code serving a scan rather than for whoever reads the listing: see
+	// ScanHead and MarkRead. Neither is in the JSON. When a page was last
+	// read is nobody else's to know.
+	Revision   int64     `json:"-"`
+	LastReadAt time.Time `json:"-"`
 }
 
 // Summary is the handful of numbers a listing shows. It is written beside
@@ -108,43 +114,79 @@ func pgArray(in []string) string {
 	return b.String()
 }
 
-// Save writes a finished report and returns the id it was stored under. The
-// account's row is created if it is new, and the scans past keepPerLogin are
-// dropped in the same transaction, so the database does not grow without
-// bound with history nobody reads.
+// Saved is what one write did.
+type Saved struct {
+	// ID is what the scan is stored under.
+	ID int64
+	// Keeps is how many scans of the account the store keeps at the fill it
+	// was at, by the rule in keepFor.
+	Keeps int
+	// Dropped is how many older scans of that account this write removed to
+	// stay within Keeps. It is reported because it is the one thing the
+	// store ever removes on its own, and whoever published should be told
+	// when history went.
+	Dropped int
+}
+
+// Save writes a finished report and says what the write did. The account's
+// row is created if it is new, and its older scans past what keepFor allows
+// are dropped in the same transaction: a serverless deployment has no
+// scheduler to tidy up on, so it tidies as it writes.
+//
+// A store with a ceiling asks what it holds first. A scan of an account it
+// does not already keep is refused with ErrFull when it would not fit, before
+// anything is written. A scan of an account it already keeps is always
+// written. ceiling.go has the reasoning for both.
 //
 // A report whose target is not a login is refused: the address a stored scan
 // is served at is its login, and a row that cannot be addressed is a row
 // nobody can reach or ask to have removed.
-func (s *Store) Save(ctx context.Context, r *model.Report) (int64, error) {
+func (s *Store) Save(ctx context.Context, r *model.Report) (Saved, error) {
 	if !s.ready() {
-		return 0, ErrNotConfigured
+		return Saved{}, ErrNotConfigured
 	}
 	login := strings.TrimSpace(r.Target)
 	if !ValidLogin(login) {
-		return 0, fmt.Errorf("pgstore: %q is not a login a scan can be stored under", clip(login, 40))
+		return Saved{}, fmt.Errorf("pgstore: %q is not a login a scan can be stored under", clip(login, 40))
 	}
 	plain, err := json.Marshal(r)
 	if err != nil {
-		return 0, fmt.Errorf("pgstore: the report could not be encoded: %w", err)
+		return Saved{}, fmt.Errorf("pgstore: the report could not be encoded: %w", err)
 	}
 	if len(plain) > maxReportPlain {
-		return 0, ErrTooLarge
+		return Saved{}, ErrTooLarge
 	}
 	var buf bytes.Buffer
 	zw, _ := gzip.NewWriterLevel(&buf, gzip.BestCompression)
 	if _, err := zw.Write(plain); err != nil {
-		return 0, fmt.Errorf("pgstore: the report could not be compressed: %w", err)
+		return Saved{}, fmt.Errorf("pgstore: the report could not be compressed: %w", err)
 	}
 	if err := zw.Close(); err != nil {
-		return 0, fmt.Errorf("pgstore: the report could not be compressed: %w", err)
+		return Saved{}, fmt.Errorf("pgstore: the report could not be compressed: %w", err)
 	}
 	if buf.Len() > maxReportGzip {
-		return 0, ErrTooLarge
+		return Saved{}, ErrTooLarge
 	}
 	summary, err := json.Marshal(summarise(r))
 	if err != nil {
-		return 0, fmt.Errorf("pgstore: the summary could not be encoded: %w", err)
+		return Saved{}, fmt.Errorf("pgstore: the summary could not be encoded: %w", err)
+	}
+
+	// Asked only when there is a ceiling to hold the answer against, and
+	// before anything is written, so a refusal leaves the store exactly as it
+	// was. A store that cannot say what it holds does not write blind: the
+	// failure is returned, as the write's own would be a moment later.
+	keep := keepMost
+	if s.ceiling > 0 {
+		held, kept, err := s.room(ctx, login)
+		if err != nil {
+			return Saved{}, err
+		}
+		after := held + int64(buf.Len())
+		if !kept && after > s.ceiling {
+			return Saved{}, &FullError{Held: held, Ceiling: s.ceiling, Asked: int64(buf.Len())}
+		}
+		keep = keepFor(after, s.ceiling)
 	}
 
 	collectors, anonymous := []string{}, false
@@ -188,24 +230,39 @@ func (s *Store) Save(ctx context.Context, r *model.Report) (int64, error) {
 		         RETURNING id`,
 			Params: []any{login, r.Schema, started.UTC().Format(time.RFC3339Nano), finished.UTC().Format(time.RFC3339Nano),
 				anonymous, pgArray(collectors), r.Gaps(), hex.EncodeToString(buf.Bytes()), len(plain), string(summary)}},
+		// The newest are the ones kept, so the scan just written is always
+		// among them: keepFor never answers less than one.
 		{Query: `DELETE FROM scans WHERE login = $1 AND id NOT IN (
 		           SELECT id FROM scans WHERE login = $1 ORDER BY created_at DESC, id DESC LIMIT $2)`,
-			Params: []any{login, keepPerLogin}},
+			Params: []any{login, keep}},
 	})
 	if err != nil {
-		return 0, err
+		return Saved{}, err
 	}
-	if len(results) < 2 || len(results[1].Rows) == 0 {
-		return 0, fmt.Errorf("pgstore: the scan was written but its id did not come back")
+	if len(results) < 3 || len(results[1].Rows) == 0 {
+		return Saved{}, fmt.Errorf("pgstore: the scan was written but its id did not come back")
 	}
-	return results[1].Rows[0].int64("id"), nil
+	return Saved{ID: results[1].Rows[0].int64("id"), Keeps: keep, Dropped: results[2].RowCount}, nil
 }
+
+// revisionColumn is a number that moves whenever the account's own row is
+// written: when a scan of it is saved, and when its page is published or
+// taken back. An answer about a stored scan carries two things that are the
+// account's and not the scan's, the published flag and the display name, and
+// every write that can change either sets updated_at. Marking a read does
+// not, which is what keeps a read from making every copy of the page look
+// out of date.
+//
+// It is read as a whole number of microseconds, all the precision the column
+// has, so nothing depends on how a timestamp happens to be spelled as text.
+const revisionColumn = `COALESCE((extract(epoch FROM p.updated_at) * 1000000)::bigint, 0) AS revision`
 
 // infoColumns is every column a ScanInfo is built from, in one place so the
 // queries that read one cannot drift apart.
 const infoColumns = `s.id, s.login::text AS login, s.kind, s.started_at, s.finished_at, s.created_at,
 	s.anonymous, s.collectors::text AS collectors, s.gap_count, s.report_bytes, s.summary::text AS summary,
-	COALESCE(p.published,false) AS published, COALESCE(p.display_name,'') AS display_name`
+	COALESCE(p.published,false) AS published, COALESCE(p.display_name,'') AS display_name,
+	` + revisionColumn + `, p.last_read_at`
 
 func readInfo(r row) ScanInfo {
 	in := ScanInfo{
@@ -215,6 +272,7 @@ func readInfo(r row) ScanInfo {
 		Collectors: r.textArray("collectors"), Gaps: r.num("gap_count"),
 		ReportBytes: r.num("report_bytes"), Published: r.boolean("published"),
 		DisplayName: r.text("display_name"),
+		Revision:    r.int64("revision"), LastReadAt: r.stamp("last_read_at"),
 	}
 	// A summary that cannot be read is not a failure: it is a listing
 	// detail, and the scan itself is still there to be opened.
@@ -222,27 +280,133 @@ func readInfo(r row) ScanInfo {
 	return in
 }
 
+// ScanHead is what tells one answer about a stored scan from another, without
+// the report: which scan it is, whether the account is published, and the
+// account row's revision. A reader's copy is checked against it, so a copy
+// that is still current costs one small row and not a report (issue #45:
+// measured, a report is 1.8 MB to send and the newest one was read from the
+// database for every reader).
+type ScanHead struct {
+	ID        int64
+	Published bool
+	Revision  int64
+}
+
+// Head is the head of a scan that was read with its report, so the two ways
+// of learning it can be compared and can never be built differently.
+func (in ScanInfo) Head() ScanHead {
+	return ScanHead{ID: in.ID, Published: in.Published, Revision: in.Revision}
+}
+
+// pick is the part of a lookup that chooses one scan of a login: a particular
+// one by its id, or the newest when the id is zero. It is in one place so
+// that Head and the read it stands in for can never disagree about which scan
+// is the newest. The login is always part of it, so an id on its own cannot
+// be used to walk the table.
+func pick(login string, id int64) (where string, args []any) {
+	if id > 0 {
+		return `WHERE s.login = $1 AND s.id = $2`, []any{login, id}
+	}
+	return `WHERE s.login = $1 ORDER BY s.created_at DESC, s.id DESC LIMIT 1`, []any{login}
+}
+
+// Head answers which scan a read would return, and nothing of the scan
+// itself. An id of zero asks about the newest.
+//
+// It names three small columns and never the report, so the megabytes behind
+// that column are not fetched, inflated or sent.
+func (s *Store) Head(ctx context.Context, login string, id int64) (ScanHead, error) {
+	if !s.ready() {
+		return ScanHead{}, ErrNotConfigured
+	}
+	if !ValidLogin(login) || id < 0 {
+		return ScanHead{}, ErrNoRow
+	}
+	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
+	defer cancel()
+	where, args := pick(login, id)
+	r, err := s.c.QueryOne(ctx, `SELECT s.id, COALESCE(p.published,false) AS published, `+revisionColumn+`
+		FROM scans s LEFT JOIN profiles p ON p.login = s.login `+where, args...)
+	if err != nil {
+		return ScanHead{}, err
+	}
+	return ScanHead{ID: r.int64("id"), Published: r.boolean("published"), Revision: r.int64("revision")}, nil
+}
+
+// readEvery is how often, at most, a read of one account is written down.
+//
+// A day. The stamp exists to tell an account nobody has opened in months from
+// one somebody reads (issue #47), and for that a day is as fine as it needs
+// to be. It is also what keeps a read from being a write: a page read a
+// thousand times in a day costs one small update, not a thousand.
+const readEvery = 24 * time.Hour
+
+// readDue reports whether a read should be written down, given the last one
+// that was. A zero time is an account no read was ever recorded for.
+func readDue(last, now time.Time) bool {
+	return last.IsZero() || now.Sub(last) >= readEvery
+}
+
+// MarkRead writes down that a scan of an account was just read, at most once
+// a day for each account.
+//
+// It is given the ScanInfo the read itself returned, which carries the stamp
+// as it stood at that moment, so the ordinary case (already marked today)
+// costs no request at all. The statement carries the same condition: two
+// instances serving the same account at the same moment write once between
+// them, and a caller with a stale idea of the stamp still cannot write more
+// than once a day.
+//
+// updated_at is left alone on purpose. It is the account row's revision (see
+// revisionColumn) and the order of the published listing, and neither should
+// move because somebody looked.
+//
+// What counts as a read is the caller's to decide. This only makes it cheap,
+// and a caller should treat a failure here as nothing: a read that could not
+// be written down is still a read.
+func (s *Store) MarkRead(ctx context.Context, in ScanInfo) error {
+	if !s.ready() {
+		return ErrNotConfigured
+	}
+	if !ValidLogin(in.Login) || !readDue(in.LastReadAt, time.Now()) {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
+	defer cancel()
+	_, err := s.c.Exec(ctx, `UPDATE profiles SET last_read_at = now()
+		WHERE login = $1
+		  AND (last_read_at IS NULL OR last_read_at < now() - ($2::double precision * interval '1 second'))`,
+		in.Login, readEvery.Seconds())
+	return err
+}
+
 // Latest returns the newest stored scan for a login, with its report.
 func (s *Store) Latest(ctx context.Context, login string) (ScanInfo, *model.Report, error) {
-	return s.one(ctx, `WHERE s.login = $1 ORDER BY s.created_at DESC, s.id DESC LIMIT 1`, login)
+	return s.one(ctx, login, 0)
 }
 
 // One returns a particular stored scan. The login is part of the lookup, so
 // an id on its own cannot be used to walk the table.
 func (s *Store) One(ctx context.Context, login string, id int64) (ScanInfo, *model.Report, error) {
-	return s.one(ctx, `WHERE s.login = $1 AND s.id = $2`, login, id)
+	// Zero and below are not ids. Without this, a caller holding no id would
+	// be handed the newest scan as though it were the one asked for.
+	if id <= 0 && s.ready() {
+		return ScanInfo{}, nil, ErrNoRow
+	}
+	return s.one(ctx, login, id)
 }
 
-func (s *Store) one(ctx context.Context, where string, args ...any) (ScanInfo, *model.Report, error) {
+func (s *Store) one(ctx context.Context, login string, id int64) (ScanInfo, *model.Report, error) {
 	if !s.ready() {
 		return ScanInfo{}, nil, ErrNotConfigured
 	}
-	if login, ok := args[0].(string); !ok || !ValidLogin(login) {
+	if !ValidLogin(login) {
 		return ScanInfo{}, nil, ErrNoRow
 	}
 	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
 	defer cancel()
 
+	where, args := pick(login, id)
 	r, err := s.c.QueryOne(ctx, `SELECT `+infoColumns+`, encode(s.report_gzip,'hex') AS report
 		FROM scans s LEFT JOIN profiles p ON p.login = s.login `+where, args...)
 	if err != nil {

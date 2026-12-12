@@ -27,6 +27,7 @@ import (
 	"context"
 	"errors"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 )
@@ -59,10 +60,6 @@ const (
 	// maxReportPlain caps the report before compression and after
 	// inflation, so nothing enormous is ever held whole.
 	maxReportPlain = 64 << 20
-	// keepPerLogin is how many scans of one account are kept. Older ones go
-	// as a newer one is written: a serverless deployment has no scheduler
-	// to tidy up on, so it tidies as it writes.
-	keepPerLogin = 10
 	// queryTimeout bounds one statement. A serverless function has its own
 	// limit and must not spend all of it waiting on a database.
 	queryTimeout = 15 * time.Second
@@ -71,17 +68,26 @@ const (
 // Store is a handle on the database.
 type Store struct {
 	c *conn
+	// ceiling is the most bytes of stored reports this store may hold. Zero
+	// means there is no ceiling. See ceiling.go for what it decides.
+	ceiling int64
 }
 
 // Open prepares the store from a connection string and checks that the
 // database answers. An empty string is ErrNotConfigured, which is how a
 // deployment with no database is told apart from one whose database is down.
+//
+// The ceiling is read from the environment here and not handed in. The
+// connection string is handed in because it is a credential and its path
+// should be visible at every step. The ceiling is not one, and reading it in
+// the one place a store is made is what keeps the deployment and `gosint
+// publish` from each parsing it their own way.
 func Open(ctx context.Context, connString string) (*Store, error) {
 	c, err := newConn(connString)
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{c: c}
+	s := &Store{c: c, ceiling: ceilingFrom(os.Getenv(EnvMaxMB))}
 	ping, cancel := context.WithTimeout(ctx, queryTimeout)
 	defer cancel()
 	if _, err := s.c.Query(ping, `SELECT 1`); err != nil {

@@ -244,16 +244,47 @@ Given a Postgres database it can keep finished scans and serve one at `/{login}`
 | `GOSINT_PUBLISH_ALL` | `1` stores every finished scan instead of only the named ones. Those scans are readable at their address but are not published: they carry `noindex` and are not listed |
 | `GOSINT_HOSTED_WRITE` | `1` lets a scan run from the page be stored. Off unless set, because a hosted scan is handed back by the browser between steps and cannot be told apart from a report somebody wrote. Without it the only way in is `gosint publish` |
 | `GOSINT_ADMIN_TOKEN` | The bearer token `DELETE /api/stored?login=<login>` asks for, which removes an account and every scan of it. With no token configured that route refuses everything |
+| `GOSINT_STORE_MAX_MB` | The most megabytes of stored reports the store may hold. Unset is 384, which fits about a thousand accounts and is a safe share of the gigabyte a small managed plan gives. `0` turns the ceiling off, for a database whose size is looked after elsewhere |
 
 The connection string is a credential and belongs only in the environment: on the deployment, and in a git ignored `.env` locally. It is never written to a file in this repository, never logged, and never put in an error a visitor can see. Anything that shows a database failure strips it first, because the transport writes the address it was asking into its own error text.
 
 A scan that could not be stored is still a scan. It comes back to the visitor with a note saying the copy was not kept, and nothing about the report itself changes. A deployment with no database behaves exactly as one that was never given storage.
 
-Reading what is kept: `/{login}` is the newest scan, `/{login}/{id}` a particular one, `GET /api/stored?login=<login>&scans=1` lists which scans of an account are kept, and `GET /api/stored` lists the published accounts. Ten scans of an account are kept and the page links between them, so two of them side by side are how a deployment shows change over time.
+Reading what is kept: `/{login}` is the newest scan, `/{login}/{id}` a particular one, `GET /api/stored?login=<login>&scans=1` lists which scans of an account are kept, and `GET /api/stored` lists the published accounts. Several scans of an account are kept and the page links between them, so two of them side by side are how a deployment shows change over time.
 
 `gosint publish <user>` pushes the newest scan held on your machine to that database and marks its page as published; `gosint publish --remove <user>` deletes the account and every scan of it. It reads `GOSINT_DATABASE_URL` from the environment and says so plainly when none is set. This is the only way in by default. A hosted scan runs a collector at a time and the page holds the report between steps, so a deployment cannot tell a report its collectors produced from one a visitor wrote, and `/{login}` is an address that reads as what this tool found. `GOSINT_HOSTED_WRITE=1` opens that path for a deployment whose owner accepts it.
 
 Removal, in words, for the page itself: an account that wants its page taken down asks the operator of that deployment, who runs `gosint publish --remove <user>` or sends the `DELETE` above. Both really delete the rows rather than hiding them.
+
+#### How much it may hold
+
+Measured: the largest finished scan of an active account is 1.9 MB of JSON and **362 KB stored**, after gzip. A thousand accounts with their newest scan are 0.35 GB; ten scans each would be 3.5 GB. So the store knows its own ceiling rather than finding out from the database in the middle of somebody's scan.
+
+- **Before a write it asks what it holds**, in one query that reads no report, and decides from that.
+- **Over the ceiling, an account already kept is still refreshed.** Its new scan replaces its oldest, so the total barely moves.
+- **A new account is refused**, with a message saying the store is full, that nothing was removed, and how to make room. Nothing is ever removed to fit a stranger's scan: an address somebody may be linking to is not something to drop as a side effect.
+- **The number of scans kept per account falls as the store fills**: ten while it is under a quarter full, down a step at a time to two at the ceiling, and past the ceiling only the newest. The rule lives in one place, `keepFor` in `internal/pgstore/ceiling.go`, with the reasoning beside it. The trim runs in the same transaction as the write, because a serverless deployment has no scheduler and so tidies as it writes.
+- **The store records when an account was last read**, at most once a day for each, never for a reader whose own copy was still current, and never in a way that changes what anybody else's cache holds.
+
+`gosint publish --prune` says how full the store is and lists what would go first: an account nobody published before one somebody did, and within each the one that has gone longest without a reader. It removes nothing. `gosint publish --prune --yes` removes the fewest of those accounts that bring the store back under its ceiling, in that order, and stops the moment there is room. Nothing anywhere removes an account on its own.
+
+#### Serving a kept scan from the edge
+
+A read of the store spends no GitHub allowance, so it is the only part of this that scales, and it is made to. Measured on the live deployment before this: the newest-scan answer, the one every reader of `/{login}` hits, was `no-store`, so a thousand readers were a thousand database reads of a 1.8 MB row for an answer that changes a few times a day.
+
+| Answer | `Cache-Control` | `ETag` |
+|---|---|---|
+| The newest scan of a **published** account | `public, max-age=60, stale-while-revalidate=600` | yes |
+| One scan by its id, published | `public, max-age=600` | yes |
+| The published listing, and the kept scans of a published account | `public, max-age=60, stale-while-revalidate=600` | no |
+| **Anything about an account nobody published** | `no-store` | no |
+| Every refusal, every 404, and the removal route | `no-store` | no |
+
+The tag is built from the scan's id, whether the account is published, and the revision of its row, so it changes when a new scan is published, when a page is published or taken back, and when a display name changes. A reader who sends it back gets `304 Not Modified` **without the report being read from the database at all**: the question costs three small columns. An account nobody published is `no-store` on every route and gets no tag, because the difference between a public document and one that is not has to be in the headers and not only in the `noindex` meta, which every answer still carries.
+
+Nothing here sends `Vary`. Vercel's edge already keys on `Accept` and `Accept-Encoding`, and varying on anything a visitor controls would give nearly every request its own entry and undo the whole thing.
+
+**A removed page can still be served from a cache for up to eleven minutes.** A removal cannot reach back into caches that already hold the page, and there is no purge to call from a function, so the bound is the life above: a minute fresh plus the ten the edge may serve stale while it fetches the 404 that replaces it, and ten minutes for one scan held by its id. That is why those numbers are minutes and not hours. The rows themselves are gone the moment the removal returns.
 
 ### Working on the UI
 
