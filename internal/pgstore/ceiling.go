@@ -52,19 +52,27 @@ import (
 // given, so the two can disagree about the number and never about the rule.
 const EnvMaxMB = "GOSINT_STORE_MAX_MB"
 
-// DefaultMaxMB is the ceiling when none is set: 384 MB of stored reports,
-// which at the measured 337 KB a scan is about 1,160 of them. A thousand
-// accounts with their newest scan fit, the first line of issue #47's table.
+// DefaultMaxMB is the ceiling when none is set: 384 MB of stored reports.
 //
-// It is three quarters of half a gigabyte, the allowance small managed
+// Measured, not taken from the issue: the largest finished scan in a real run
+// history, a full 24 collector scan of an active account, is 1,958,609 bytes
+// of JSON and 370,362 bytes stored, after gzip at best compression. Issue #47
+// measured 337 KB before the newer collectors; a scan is 362 KB now. At that
+// size 384 MB is about 1,080 stored reports, so a thousand accounts with
+// their newest scan fit, which is the first line of that issue's table. The
+// other scans in that history, of quieter accounts, were 12 KB to 38 KB
+// stored, so the ceiling is set by the few busy accounts and not the many.
+//
+// It is also three quarters of half a gigabyte, the allowance small managed
 // Postgres plans have long started at (the provider this transport speaks to
 // documents 1 GB a project today, and there it simply leaves more). The spare
-// quarter is for what a sum of report bytes does not count. Measured on the
-// live database, Postgres 18: two reports of 345,593 bytes each took 827,392
-// bytes of table, TOAST and index, and the whole database was 8.5 MB around
-// them. Rows a trim deleted keep their pages until a vacuum. A refreshed
-// account's new report can be larger than the one it replaces. And two
-// writers can pass the check at the same moment.
+// room is for what a sum of report bytes does not count. Measured on the live
+// database, Postgres 18: two reports of 345,593 bytes each took 827,392 bytes
+// of table, TOAST and index, so the whole is about a fifth larger than the
+// reports in it, and 384 MB of reports is around 460 MB of database. Rows a
+// trim deleted keep their pages until a vacuum. A refreshed account's new
+// report can be larger than the one it replaces. And two writers can pass the
+// check at the same moment.
 //
 // The margin has to be real for one more reason. That provider's
 // documentation says a project past its allowance has inserts, updates and

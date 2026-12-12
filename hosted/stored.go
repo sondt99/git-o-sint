@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"strconv"
@@ -60,8 +61,61 @@ const (
 	// publishedShown is how many published accounts the cover lists.
 	publishedShown = 50
 	// scansShown is how many of an account's kept scans are listed. The
-	// store keeps ten of each, so this never cuts anything off.
+	// store keeps at most ten of each, so this never cuts anything off.
 	scansShown = 20
+)
+
+// How long an answer from here may be held, and by whom. Issue #45, from
+// what was measured on the live deployment:
+//
+//	/api/stored?login=X&id=N   public, max-age=600
+//	/api/stored?login=X        no-store
+//
+// The second is the one every reader of /{login} hits, and it was the one
+// that was not cached, so a thousand readers were a thousand database reads
+// of a 1.8 MB row for an answer that changes a few times a day. It was
+// no-store because it can change, which is a reason for a short life, not
+// for none.
+//
+// What is sent, and why only Cache-Control:
+//
+//   - The newest scan of a published account: a minute fresh, then stale for
+//     ten more while the edge fetches a new copy in the background. Nobody
+//     sees anything older than a minute without the edge already asking for
+//     the next one.
+//   - One scan by its own id: that answer never changes, so it keeps the ten
+//     minutes it already had.
+//   - The two listings: small, public, and the same for everybody.
+//
+// Vercel's edge takes its instruction from Cache-Control when nothing more
+// specific is set, which was measured on the deployment rather than assumed:
+// the by-id answer above came back x-vercel-cache: MISS and then HIT with
+// age: 1, from a response carrying nothing but `public, max-age=600`. Its
+// documentation says the edge consumes stale-while-revalidate and does not
+// pass it on, so a browser sees `public, max-age=60` and the edge does the
+// revalidating. CDN-Cache-Control and s-maxage exist for telling the edge
+// something different from the browser, and there is nothing different to
+// tell here: every reader of a published page gets the same document, and
+// one header that says so is one fewer thing to keep in step.
+//
+// Nothing here sends Vary. The edge already keys on Accept and
+// Accept-Encoding by itself, and a Vary on anything a visitor controls, a
+// token header or a cookie, would give nearly every request its own cache
+// entry and undo the whole of this.
+const (
+	// freshNewest is the newest scan of a published account, and the two
+	// listings: all three can change when somebody publishes.
+	freshNewest = "public, max-age=60, stale-while-revalidate=600"
+	// freshByID is one scan asked for by its own id, which never changes
+	// again. Only its account's published flag and display name can, and
+	// the ETag covers those.
+	freshByID = "public, max-age=600"
+	// freshNever is everything else: an account nobody published, every
+	// refusal, every 404, and the removal route. A page carrying noindex is
+	// one nobody decided to publish, and the difference between a public
+	// document and one that is not has to be in the headers and not only in
+	// the robots meta.
+	freshNever = "no-store"
 )
 
 // scanStore is what this package needs of the shared database, and nothing
@@ -70,10 +124,18 @@ const (
 // pointed at a server that exists only in a test, so without this seam the
 // handlers here could only be tested against a real database.
 type scanStore interface {
-	Save(ctx context.Context, r *model.Report) (int64, error)
+	Save(ctx context.Context, r *model.Report) (pgstore.Saved, error)
 	SetPublished(ctx context.Context, login string, published bool) error
 	Latest(ctx context.Context, login string) (pgstore.ScanInfo, *model.Report, error)
 	One(ctx context.Context, login string, id int64) (pgstore.ScanInfo, *model.Report, error)
+	// Head says which scan a read would return, and whether the account is
+	// published, without reading the report. It is what makes a 304 cheap:
+	// the whole point of answering one is not to touch the megabytes.
+	Head(ctx context.Context, login string, id int64) (pgstore.ScanHead, error)
+	// MarkRead records that a scan of this account was read. The store makes
+	// it cost nothing more than once a day, and a failure is nothing: a read
+	// that was not written down is still a read.
+	MarkRead(ctx context.Context, in pgstore.ScanInfo) error
 	ListScans(ctx context.Context, login string, limit int) ([]pgstore.ScanInfo, error)
 	ListProfiles(ctx context.Context, limit int, publishedOnly bool) ([]pgstore.Profile, error)
 	Delete(ctx context.Context, login string) error
@@ -242,6 +304,17 @@ func keepScan(ctx context.Context, report *model.Report) {
 	ctx, cancel := context.WithTimeout(ctx, storedTimeout)
 	defer cancel()
 	if _, err := s.Save(ctx, report); err != nil {
+		if errors.Is(err, pgstore.ErrFull) {
+			// Its own words, because the full store is the one failure here
+			// that somebody can do something about, and nothing was lost: the
+			// scan is in front of the visitor and the store is as it was.
+			report.AddNotice(model.KindNote, "hosted",
+				"this scan was not kept on this deployment: the store for kept scans is full, so it keeps the accounts it already has and takes no new ones. "+
+					"Nothing was removed to make room and nothing is missing from the report itself. "+
+					"Whoever runs this deployment can make room with `gosint publish --prune`, which lists what would go and removes only what they say, or raise "+
+					pgstore.EnvMaxMB+" if the database has room to spare")
+			return
+		}
 		notKept(report, err)
 		return
 	}
@@ -355,6 +428,34 @@ func storedRead(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), storedTimeout)
 	defer cancel()
+
+	// A reader who says what they already hold is answered without the
+	// report being read at all: the head of the scan is three small columns,
+	// and the report behind it is 1.8 MB to fetch, inflate and send. The
+	// question is only asked of a reader who asked it, so the ordinary first
+	// read is still one query.
+	if want := r.Header.Get("If-None-Match"); want != "" {
+		switch head, headErr := s.Head(ctx, login, id); {
+		case errors.Is(headErr, pgstore.ErrNoRow):
+			notStored(w, login)
+			return
+		case headErr != nil:
+			// Not an answer and not a failure the reader needs: the full read
+			// below says the same thing in its own words if it fails too.
+		case head.Published && matchesETag(want, storedETag(head)):
+			// The same headers the answer it stands in for would carry, so a
+			// 304 never tells a reader to stop holding what they have.
+			cacheAs(w, freshFor(id, true))
+			w.Header().Set("ETag", storedETag(head))
+			// Nothing is written down about this read: see MarkRead. A reader
+			// told their copy is current never reached the report, so
+			// counting it would make a page look read when the store did no
+			// work for it.
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+	}
+
 	var (
 		info   pgstore.ScanInfo
 		report *model.Report
@@ -376,18 +477,90 @@ func storedRead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if id > 0 && info.Published {
-		// One stored scan asked for by its own id never changes again, and a
-		// published one is meant to be read by anyone. Everything else keeps
-		// the no-store this deployment answers with by default.
-		w.Header().Set("Cache-Control", "public, max-age=600")
+	if info.Published {
+		// A published page is a public document and is answered as one. An
+		// account nobody published keeps the no-store this deployment answers
+		// with by default, and gets no ETag either: there is no copy for a
+		// reader to hold, so there is nothing for them to ask about.
+		cacheAs(w, freshFor(id, true))
+		w.Header().Set("ETag", storedETag(info.Head()))
 	}
+	// The report is on its way, so this read is one the store did work for.
+	// It costs a small write at most once a day for each account, and a
+	// failure is not the reader's business: see pgstore.MarkRead.
+	_ = s.MarkRead(ctx, info)
 	writeJSON(w, StoredScan{
 		Mode: "stored", Login: info.Login, ID: info.ID,
 		ScannedAt: info.FinishedAt, StoredAt: info.CreatedAt,
 		Published: info.Published, Anonymous: info.Anonymous,
 		Gaps: info.Gaps, DisplayName: info.DisplayName, Report: *report,
 	})
+}
+
+// freshFor is how long one answer about a stored scan may be held. An id of
+// zero is the newest scan, which changes when somebody publishes a new one.
+func freshFor(id int64, published bool) string {
+	switch {
+	case !published:
+		return freshNever
+	case id > 0:
+		return freshByID
+	default:
+		return freshNewest
+	}
+}
+
+// cacheAs sets the one cache header this package sends. It is a function so
+// that every route goes through the same place and the default stays
+// no-store wherever nothing says otherwise.
+func cacheAs(w http.ResponseWriter, value string) {
+	w.Header().Set("Cache-Control", value)
+}
+
+// storedETag names one answer about a stored scan.
+//
+// It is built from which scan it is and the revision of the account row,
+// which moves whenever a scan is written, a page is published or taken back,
+// or a display name changes: those are the account's own fields that an
+// answer carries beside the report. The published flag is in it as well,
+// though the revision already moves with it, because the flag decides
+// whether the answer may be held at all and a tag that says so cannot be
+// matched across that change by accident.
+//
+// It is strong, not weak: the bytes really are the same answer. And it is
+// quoted, because an entity tag that is not quoted is not one.
+func storedETag(head pgstore.ScanHead) string {
+	flag := "u"
+	if head.Published {
+		flag = "p"
+	}
+	return fmt.Sprintf(`"%d-%s-%d"`, head.ID, flag, head.Revision)
+}
+
+// matchesETag reads an If-None-Match header the way a cache sends one: a list
+// of tags, any of which may match, or "*" for "whatever you have".
+//
+// A tag the reader made up, or a header that is not a list of tags at all,
+// simply does not match, and the answer is the whole scan. Nothing here is
+// parsed strictly enough to refuse: a malformed header is a reader asking
+// for something that is not there, not an error to report.
+func matchesETag(header, want string) bool {
+	for _, part := range strings.Split(header, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if part == "*" {
+			return true
+		}
+		// A cache may send back a tag it holds as weak. The comparison a 304
+		// needs is the weak one, which ignores that marker.
+		part = strings.TrimPrefix(part, "W/")
+		if part == want {
+			return true
+		}
+	}
+	return false
 }
 
 // notStored is the answer for a login this deployment holds nothing for. It
@@ -440,6 +613,14 @@ func storedScans(w http.ResponseWriter, r *http.Request, login string) {
 	if scans == nil {
 		scans = []pgstore.ScanInfo{}
 	}
+	// The same rule as the scan itself: the list of a published account's
+	// kept scans is part of a public page and may be held for a short while,
+	// and an account nobody published is no-store here too. The account's
+	// own flag rides on each row, so the newest one answers it; an empty
+	// list belongs to no published account and is not cached.
+	if len(scans) > 0 && scans[0].Published {
+		cacheAs(w, freshNewest)
+	}
 	writeJSON(w, StoredScans{Mode: "stored", Login: login, Scans: scans})
 }
 
@@ -465,11 +646,26 @@ func storedProfiles(w http.ResponseWriter, r *http.Request) {
 	if profiles == nil {
 		profiles = []pgstore.Profile{}
 	}
+	// Everything in this listing is published by definition, so the whole
+	// answer is public and takes the same short life as the newest scan: it
+	// changes when somebody publishes, which is the same moment.
+	cacheAs(w, freshNewest)
 	writeJSON(w, StoredList{Mode: "stored", Profiles: profiles})
 }
 
 // storedRemove is the removal route issue #41 requires. It really deletes:
 // the account row goes and the foreign key takes every scan of it.
+//
+// What it answers is never cached, by this handler and by the edge twice
+// over: it is a DELETE and it carries an Authorization header, and Vercel's
+// cache takes neither. What a removal cannot do is reach back into caches
+// that already hold the page, and there is no purge to call from here, so the
+// copies it leaves behind are bounded by the lives chosen above: a removed
+// account's newest scan can still be served for up to a minute fresh and ten
+// more while the edge fetches the 404 that replaces it, and one scan by its
+// id for up to ten minutes. That is the price of the whole of issue #45, it
+// is written down in the README, and it is why those numbers are minutes and
+// not hours.
 func storedRemove(w http.ResponseWriter, r *http.Request) {
 	want := strings.TrimSpace(os.Getenv(adminTokenVar))
 	if want == "" {

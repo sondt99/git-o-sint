@@ -110,6 +110,106 @@ func TestPublishNeedsAScanToPublish(t *testing.T) {
 	}
 }
 
+// TestPruneWorksOnTheWholeStoreAndNothingElse. It is the one thing here that
+// removes an account nobody named, so what it means has to be settled before
+// anything is opened: a command that could be read two ways is refused.
+func TestPruneWorksOnTheWholeStoreAndNothingElse(t *testing.T) {
+	noDatabase(t)
+	blocked := "--cache=" + t.TempDir() + "/no/such/dir/cache.db"
+	for _, c := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"an account named beside it", []string{"--prune", "octocat", blocked}, "takes no account"},
+		{"with --remove, which is a different thing", []string{"--prune", "--remove", blocked}, "two different things"},
+		{"--yes on its own removes nothing by surprise", []string{"octocat", "--yes", blocked}, "only means something with --prune"},
+		{"--yes with no account either", []string{"--yes", blocked}, "only means something with --prune"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			err := cmdPublish(context.Background(), c.args)
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("cmdPublish(%v) = %v, want an error containing %q", c.args, err, c.want)
+			}
+		})
+	}
+}
+
+// TestPruneNeedsOnlyTheDatabase: it reads nothing on this machine, so a
+// machine with no cache at all can still make room in the shared store.
+func TestPruneNeedsOnlyTheDatabase(t *testing.T) {
+	noDatabase(t)
+	err := cmdPublish(context.Background(), []string{"--prune", "--cache=" + t.TempDir() + "/no/such/dir/cache.db"})
+	if err == nil {
+		t.Fatal("prune ran with no database configured")
+	}
+	if !strings.Contains(err.Error(), pgstore.EnvURL) {
+		t.Errorf("the refusal does not name the variable to set: %v", err)
+	}
+	// Not the local cache: prune has nothing to do with what this machine
+	// scanned, and saying so would send whoever ran it looking in the wrong
+	// place.
+	if strings.Contains(err.Error(), "cache") || strings.Contains(err.Error(), "no finished scan") {
+		t.Errorf("prune complained about the local cache: %v", err)
+	}
+}
+
+// TestHowMuchWouldHaveToGo is the arithmetic prune does before it removes
+// anything, apart from the removing, so it can be checked without a database
+// and without anything being deleted to check it.
+func TestHowMuchWouldHaveToGo(t *testing.T) {
+	const mb = 1 << 20
+	for _, c := range []struct {
+		name  string
+		usage pgstore.Usage
+		want  int64
+	}{
+		{"room to spare", pgstore.Usage{Bytes: 10 * mb, Ceiling: 384 * mb}, 0},
+		{"exactly at the ceiling", pgstore.Usage{Bytes: 384 * mb, Ceiling: 384 * mb}, 0},
+		{"one megabyte over", pgstore.Usage{Bytes: 385 * mb, Ceiling: 384 * mb}, mb},
+		{"no ceiling at all", pgstore.Usage{Bytes: 900 * mb, Ceiling: 0}, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if got := overBy(c.usage); got != c.want {
+				t.Errorf("overBy(%+v) = %d, want %d", c.usage, got, c.want)
+			}
+		})
+	}
+}
+
+// TestOnlyAsManyAccountsGoAsHaveTo. Prune removes the fewest accounts that
+// bring the store back under its ceiling and stops the moment there is room:
+// an address somebody may be linking to is not removed to round a number.
+func TestOnlyAsManyAccountsGoAsHaveTo(t *testing.T) {
+	list := []pgstore.Candidate{
+		{Login: "octocat", Bytes: 100},
+		{Login: "a-friend", Bytes: 100},
+		{Login: "acme-corp", Bytes: 100},
+	}
+	for _, c := range []struct {
+		name string
+		over int64
+		want int
+	}{
+		{"nothing has to go", 0, 0},
+		{"a store with room is never pruned", -50, 0},
+		{"less than the first account holds", 40, 1},
+		{"exactly the first", 100, 1},
+		{"a byte more than the first", 101, 2},
+		{"all of them", 300, 3},
+		{"more than the whole store holds", 1000, 3},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if got := enoughToFree(c.over, list); got != c.want {
+				t.Errorf("enoughToFree(%d) = %d accounts, want %d", c.over, got, c.want)
+			}
+		})
+	}
+	if got := enoughToFree(100, nil); got != 0 {
+		t.Errorf("enoughToFree of an empty store = %d", got)
+	}
+}
+
 // TestPublishReadsTheNewestScanOfThatAccount covers the step that decides
 // what would be sent, without sending it.
 func TestPublishReadsTheNewestScanOfThatAccount(t *testing.T) {

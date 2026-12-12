@@ -30,6 +30,7 @@ type fakeDB struct {
 
 	saveErr    error
 	readErr    error
+	headErr    error
 	deleteErr  error
 	listErr    error
 	publishErr error
@@ -38,18 +39,43 @@ type fakeDB struct {
 	report   *model.Report
 	profiles []pgstore.Profile
 	scans    []pgstore.ScanInfo
+
+	// reads counts the full reads, heads the questions answered without one,
+	// and marked the reads written down. A 304 that read a report, or a read
+	// counted twice, is exactly what the tests here are about.
+	reads  int
+	heads  int
+	marked []string
 }
 
 func newFakeDB() *fakeDB {
 	return &fakeDB{published: map[string]bool{}}
 }
 
-func (f *fakeDB) Save(_ context.Context, r *model.Report) (int64, error) {
+func (f *fakeDB) Save(_ context.Context, r *model.Report) (pgstore.Saved, error) {
 	if f.saveErr != nil {
-		return 0, f.saveErr
+		return pgstore.Saved{}, f.saveErr
 	}
 	f.saved = append(f.saved, r)
-	return 7, nil
+	return pgstore.Saved{ID: 7, Keeps: 10}, nil
+}
+
+// Head answers from the same row Latest and One answer from, so a test
+// cannot accidentally make the two disagree.
+func (f *fakeDB) Head(_ context.Context, _ string, id int64) (pgstore.ScanHead, error) {
+	f.heads++
+	if f.headErr != nil {
+		return pgstore.ScanHead{}, f.headErr
+	}
+	if f.report == nil || (id > 0 && id != f.info.ID) {
+		return pgstore.ScanHead{}, pgstore.ErrNoRow
+	}
+	return f.info.Head(), nil
+}
+
+func (f *fakeDB) MarkRead(_ context.Context, in pgstore.ScanInfo) error {
+	f.marked = append(f.marked, in.Login)
+	return nil
 }
 
 func (f *fakeDB) SetPublished(_ context.Context, login string, published bool) error {
@@ -61,6 +87,7 @@ func (f *fakeDB) SetPublished(_ context.Context, login string, published bool) e
 }
 
 func (f *fakeDB) Latest(_ context.Context, _ string) (pgstore.ScanInfo, *model.Report, error) {
+	f.reads++
 	if f.readErr != nil {
 		return pgstore.ScanInfo{}, nil, f.readErr
 	}
@@ -68,6 +95,7 @@ func (f *fakeDB) Latest(_ context.Context, _ string) (pgstore.ScanInfo, *model.R
 }
 
 func (f *fakeDB) One(_ context.Context, _ string, id int64) (pgstore.ScanInfo, *model.Report, error) {
+	f.reads++
 	if f.readErr != nil {
 		return pgstore.ScanInfo{}, nil, f.readErr
 	}
@@ -345,6 +373,9 @@ func storedFixture(t *testing.T, login string, published bool) *fakeDB {
 		FinishedAt: f.report.FinishedAt,
 		CreatedAt:  f.report.FinishedAt.Add(time.Second),
 		Published:  published, Gaps: f.report.Gaps(), DisplayName: "A Name",
+		// The account row's revision, which the ETag is built from along
+		// with the scan id and the published flag.
+		Revision: 1765440000000000,
 	}
 	f.profiles = []pgstore.Profile{
 		{Login: login, DisplayName: "A Name", ScanCount: 1, Published: published, UpdatedAt: f.info.CreatedAt},
@@ -809,6 +840,413 @@ func TestListingScansRefusesANameThatCannotBeOne(t *testing.T) {
 		rec := askStored(http.MethodGet, "/api/stored?login="+neturl.QueryEscape(bad)+"&scans=1")
 		if rec.Code != http.StatusBadRequest {
 			t.Errorf("login %q gave status %d, want 400", bad, rec.Code)
+		}
+	}
+}
+
+/* ------------------------------------------- what may be held, and where --- */
+
+// scansFixture gives the fixture a list of kept scans of the same account,
+// so the ?scans=1 route can be asked about the same published page.
+func scansFixture(t *testing.T, login string, published bool) *fakeDB {
+	t.Helper()
+	f := storedFixture(t, login, published)
+	f.scans = []pgstore.ScanInfo{
+		f.info,
+		{ID: 4, Login: login, Published: published, CreatedAt: f.info.CreatedAt.Add(-48 * time.Hour)},
+	}
+	return f
+}
+
+// TestEveryHeaderOnEveryRoute is issue #45 written out. The difference
+// between a public document and one nobody published has to be in the
+// headers, not only in the robots meta, so every route is asked twice.
+func TestEveryHeaderOnEveryRoute(t *testing.T) {
+	for _, c := range []struct {
+		name      string
+		url       string
+		published bool
+		want      string
+		etag      bool
+	}{
+		{"the newest scan of a published account", "/api/stored?login=octocat", true, "public, max-age=60, stale-while-revalidate=600", true},
+		{"the newest scan of an account nobody published", "/api/stored?login=octocat", false, "no-store", false},
+		{"one scan by its id, published", "/api/stored?login=octocat&id=7", true, "public, max-age=600", true},
+		{"one scan by its id, unpublished", "/api/stored?login=octocat&id=7", false, "no-store", false},
+		{"the scans kept of a published account", "/api/stored?login=octocat&scans=1", true, "public, max-age=60, stale-while-revalidate=600", false},
+		{"the scans kept of an account nobody published", "/api/stored?login=octocat&scans=1", false, "no-store", false},
+		{"the published listing", "/api/stored", true, "public, max-age=60, stale-while-revalidate=600", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			quiet(t)
+			useStore(t, scansFixture(t, "octocat", c.published), nil)
+			rec := askStored(http.MethodGet, c.url)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+			}
+			if got := rec.Header().Get("Cache-Control"); got != c.want {
+				t.Errorf("Cache-Control = %q, want %q", got, c.want)
+			}
+			if got := rec.Header().Get("ETag"); (got != "") != c.etag {
+				t.Errorf("ETag = %q, want one: %v", got, c.etag)
+			}
+			// A dossier at a stable address is not something a crawler
+			// should index on its own initiative, published or not.
+			if got := rec.Header().Get("X-Robots-Tag"); got != "noindex" {
+				t.Errorf("X-Robots-Tag = %q, want noindex", got)
+			}
+			// Nothing here may vary on anything a visitor controls: it would
+			// give nearly every request its own cache entry and undo the lot.
+			if got := rec.Header().Get("Vary"); got != "" {
+				t.Errorf("Vary = %q, want nothing", got)
+			}
+		})
+	}
+}
+
+// TestNothingThatIsNotAnAnswerIsCached: a refusal, a 404 and a removal are
+// no-store, so a mistake is never held at the edge.
+func TestNothingThatIsNotAnAnswerIsCached(t *testing.T) {
+	down := errors.New("pgstore: the database answered 500")
+
+	for _, c := range []struct {
+		name   string
+		method string
+		url    string
+		setup  func(t *testing.T)
+		want   int
+	}{
+		{"a login nothing is stored for", http.MethodGet, "/api/stored?login=octocat",
+			func(t *testing.T) { f := newFakeDB(); f.readErr = pgstore.ErrNoRow; useStore(t, f, nil) }, http.StatusNotFound},
+		{"a name that cannot be a login", http.MethodGet, "/api/stored?login=not--valid",
+			func(t *testing.T) { useStore(t, newFakeDB(), nil) }, http.StatusBadRequest},
+		{"an id that is not one", http.MethodGet, "/api/stored?login=octocat&id=seven",
+			func(t *testing.T) { useStore(t, newFakeDB(), nil) }, http.StatusBadRequest},
+		{"a database that is down", http.MethodGet, "/api/stored?login=octocat",
+			func(t *testing.T) { f := newFakeDB(); f.readErr = down; useStore(t, f, nil) }, http.StatusServiceUnavailable},
+		{"a listing that could not be read", http.MethodGet, "/api/stored",
+			func(t *testing.T) { f := newFakeDB(); f.listErr = down; useStore(t, f, nil) }, http.StatusServiceUnavailable},
+		{"the scans of an account, with the database down", http.MethodGet, "/api/stored?login=octocat&scans=1",
+			func(t *testing.T) { f := newFakeDB(); f.listErr = down; useStore(t, f, nil) }, http.StatusServiceUnavailable},
+		{"a method this route does not serve", http.MethodPut, "/api/stored?login=octocat",
+			func(t *testing.T) { useStore(t, newFakeDB(), nil) }, http.StatusMethodNotAllowed},
+		{"a removal that worked", http.MethodDelete, "/api/stored?login=octocat",
+			func(t *testing.T) { useStore(t, storedFixture(t, "octocat", true), nil) }, http.StatusOK},
+		{"a removal of an account that is not there", http.MethodDelete, "/api/stored?login=octocat",
+			func(t *testing.T) { f := newFakeDB(); f.deleteErr = pgstore.ErrNoRow; useStore(t, f, nil) }, http.StatusNotFound},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			quiet(t)
+			t.Setenv("GOSINT_ADMIN_TOKEN", "the-owners-token")
+			c.setup(t)
+			rec := askStored(c.method, c.url, func(r *http.Request) {
+				r.Header.Set("Authorization", "Bearer the-owners-token")
+			})
+			if rec.Code != c.want {
+				t.Fatalf("status = %d, want %d (body: %s)", rec.Code, c.want, rec.Body.String())
+			}
+			if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+				t.Errorf("Cache-Control = %q, want no-store", got)
+			}
+			if got := rec.Header().Get("ETag"); got != "" {
+				t.Errorf("ETag = %q, want none: there is nothing here to hold", got)
+			}
+			if got := rec.Header().Get("X-Robots-Tag"); got != "noindex" {
+				t.Errorf("X-Robots-Tag = %q, want noindex", got)
+			}
+		})
+	}
+}
+
+/* ------------------------------------------ a copy the reader already has --- */
+
+// TestACopyThatIsStillCurrentCostsNoReport is the point of the whole thing:
+// a 1.8 MB row is not read to tell a reader that what they hold is current.
+func TestACopyThatIsStillCurrentCostsNoReport(t *testing.T) {
+	quiet(t)
+	f := storedFixture(t, "octocat", true)
+	useStore(t, f, nil)
+
+	first := askStored(http.MethodGet, "/api/stored?login=octocat")
+	tag := first.Header().Get("ETag")
+	if tag == "" {
+		t.Fatal("the answer carries no ETag, so a reader has nothing to come back with")
+	}
+	if f.reads != 1 {
+		t.Fatalf("the first read made %d reads of the report, want one", f.reads)
+	}
+
+	again := askStored(http.MethodGet, "/api/stored?login=octocat",
+		func(r *http.Request) { r.Header.Set("If-None-Match", tag) })
+	if again.Code != http.StatusNotModified {
+		t.Fatalf("status = %d, want 304 (body: %s)", again.Code, again.Body.String())
+	}
+	if f.reads != 1 {
+		t.Errorf("the report was read %d times, want the 304 to have read none of it", f.reads)
+	}
+	if f.heads != 1 {
+		t.Errorf("%d heads were asked for, want the one that answered the 304", f.heads)
+	}
+	if again.Body.Len() != 0 {
+		t.Errorf("the 304 carries a body of %d bytes", again.Body.Len())
+	}
+	// A 304 stands in for the answer it would have sent, so it carries the
+	// same headers: a reader must not be told to stop caching by it.
+	if got := again.Header().Get("Cache-Control"); got != "public, max-age=60, stale-while-revalidate=600" {
+		t.Errorf("Cache-Control on the 304 = %q", got)
+	}
+	if got := again.Header().Get("ETag"); got != tag {
+		t.Errorf("ETag on the 304 = %q, want %q", got, tag)
+	}
+	if got := again.Header().Get("X-Robots-Tag"); got != "noindex" {
+		t.Errorf("X-Robots-Tag on the 304 = %q", got)
+	}
+	// And nothing is written down about a read that never reached a report.
+	if len(f.marked) != 1 {
+		t.Errorf("reads written down: %v, want only the one that sent a report", f.marked)
+	}
+}
+
+func TestOneScanByItsIDIsAnsweredTheSameWay(t *testing.T) {
+	quiet(t)
+	f := storedFixture(t, "octocat", true)
+	useStore(t, f, nil)
+
+	first := askStored(http.MethodGet, "/api/stored?login=octocat&id=7")
+	tag := first.Header().Get("ETag")
+	again := askStored(http.MethodGet, "/api/stored?login=octocat&id=7",
+		func(r *http.Request) { r.Header.Set("If-None-Match", tag) })
+	if again.Code != http.StatusNotModified {
+		t.Fatalf("status = %d, want 304", again.Code)
+	}
+	if got := again.Header().Get("Cache-Control"); got != "public, max-age=600" {
+		t.Errorf("Cache-Control on the 304 = %q, want the long life a scan by its id has", got)
+	}
+	if f.reads != 1 {
+		t.Errorf("the report was read %d times", f.reads)
+	}
+}
+
+// TestATagThatDoesNotMatchGetsTheWholeScan covers a reader holding an older
+// scan, a reader holding a copy from before the page was published, and a
+// header that is not a list of tags at all. None of them is an error: the
+// answer is simply the whole thing.
+func TestATagThatDoesNotMatchGetsTheWholeScan(t *testing.T) {
+	quiet(t)
+	f := storedFixture(t, "octocat", true)
+	useStore(t, f, nil)
+	current := askStored(http.MethodGet, "/api/stored?login=octocat").Header().Get("ETag")
+
+	for _, c := range []struct {
+		name string
+		tag  string
+	}{
+		{"a copy of an older scan", `"6-p-1765440000000000"`},
+		{"a copy from before the page was published", `"7-u-1765440000000000"`},
+		{"a copy from before the display name changed", `"7-p-1765430000000000"`},
+		{"a tag somebody made up", `"nonsense"`},
+		{"a tag that is not quoted", "7-p-1765440000000000"},
+		{"an empty header value", "   "},
+		{"a header that is not tags at all", "<<<>>>, ,,"},
+		{"a tag with the wrong shape of weakness", `WW/` + current},
+		{"a list of tags, none of them ours", `"a", W/"b", "c"`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			before := f.reads
+			rec := askStored(http.MethodGet, "/api/stored?login=octocat",
+				func(r *http.Request) { r.Header.Set("If-None-Match", c.tag) })
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200 and the whole scan (body: %s)", rec.Code, rec.Body.String())
+			}
+			if f.reads != before+1 {
+				t.Errorf("the report was not read for a tag that does not match")
+			}
+			if rec.Header().Get("ETag") != current {
+				t.Errorf("the answer carries %q, want the tag it is current at, %q", rec.Header().Get("ETag"), current)
+			}
+		})
+	}
+}
+
+// TestACopyIsAcceptedHoweverACacheSpellsItBack. A cache may send the tag back
+// weak, or send several, or ask about whatever is there.
+func TestACopyIsAcceptedHoweverACacheSpellsItBack(t *testing.T) {
+	quiet(t)
+	f := storedFixture(t, "octocat", true)
+	useStore(t, f, nil)
+	tag := askStored(http.MethodGet, "/api/stored?login=octocat").Header().Get("ETag")
+
+	for _, header := range []string{tag, "W/" + tag, `"other", ` + tag, tag + ` , "other"`, "*"} {
+		rec := askStored(http.MethodGet, "/api/stored?login=octocat",
+			func(r *http.Request) { r.Header.Set("If-None-Match", header) })
+		if rec.Code != http.StatusNotModified {
+			t.Errorf("If-None-Match %q gave %d, want 304", header, rec.Code)
+		}
+	}
+}
+
+// TestAnUnpublishedPageAnswersNoConditionalRequest. It is no-store, so a
+// reader has no copy to hold, and it must never be told one is current.
+func TestAnUnpublishedPageAnswersNoConditionalRequest(t *testing.T) {
+	quiet(t)
+	f := storedFixture(t, "octocat", false)
+	useStore(t, f, nil)
+
+	for _, header := range []string{`"7-u-1765440000000000"`, `"7-p-1765440000000000"`, "*"} {
+		rec := askStored(http.MethodGet, "/api/stored?login=octocat",
+			func(r *http.Request) { r.Header.Set("If-None-Match", header) })
+		if rec.Code != http.StatusOK {
+			t.Errorf("If-None-Match %q on an unpublished page gave %d, want the whole answer", header, rec.Code)
+		}
+		if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+			t.Errorf("Cache-Control = %q, want no-store", got)
+		}
+		if got := rec.Header().Get("ETag"); got != "" {
+			t.Errorf("an unpublished page handed out the tag %q", got)
+		}
+	}
+}
+
+// TestAConditionalRequestForSomethingThatIsNotThere: the 404 is the answer,
+// and it says so in words rather than answering 304 about a copy of nothing.
+func TestAConditionalRequestForSomethingThatIsNotThere(t *testing.T) {
+	quiet(t)
+	f := newFakeDB()
+	f.readErr = pgstore.ErrNoRow
+	useStore(t, f, nil)
+
+	rec := askStored(http.MethodGet, "/api/stored?login=octocat",
+		func(r *http.Request) { r.Header.Set("If-None-Match", `"7-p-1"`) })
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404 (body: %s)", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("Cache-Control = %q, want no-store", got)
+	}
+}
+
+// TestAHeadThatFailsFallsBackToTheWholeAnswer. The cheap question is an
+// optimisation, and one that cannot be made is not a failure the reader
+// needs to hear about.
+func TestAHeadThatFailsFallsBackToTheWholeAnswer(t *testing.T) {
+	quiet(t)
+	f := storedFixture(t, "octocat", true)
+	f.headErr = errors.New("pgstore: the database answered 500")
+	useStore(t, f, nil)
+
+	rec := askStored(http.MethodGet, "/api/stored?login=octocat",
+		func(r *http.Request) { r.Header.Set("If-None-Match", `"7-p-1765440000000000"`) })
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want the whole scan (body: %s)", rec.Code, rec.Body.String())
+	}
+	if f.reads != 1 {
+		t.Errorf("the report was read %d times", f.reads)
+	}
+}
+
+/* ------------------------------------------------- when a page was read --- */
+
+func TestAReadIsWrittenDownAndA304IsNot(t *testing.T) {
+	quiet(t)
+	f := scansFixture(t, "octocat", true)
+	useStore(t, f, nil)
+
+	askStored(http.MethodGet, "/api/stored?login=octocat")
+	askStored(http.MethodGet, "/api/stored?login=octocat&id=7")
+	if len(f.marked) != 2 {
+		t.Errorf("reads written down: %v, want both reads that sent a report", f.marked)
+	}
+	tag := askStored(http.MethodGet, "/api/stored?login=octocat").Header().Get("ETag")
+	before := len(f.marked)
+	askStored(http.MethodGet, "/api/stored?login=octocat",
+		func(r *http.Request) { r.Header.Set("If-None-Match", tag) })
+	if len(f.marked) != before {
+		t.Errorf("a 304 was written down as a read: %v", f.marked)
+	}
+	// Listing the kept scans is not reading one either.
+	askStored(http.MethodGet, "/api/stored?login=octocat&scans=1")
+	askStored(http.MethodGet, "/api/stored")
+	if len(f.marked) != before {
+		t.Errorf("a listing was written down as a read of the account: %v", f.marked)
+	}
+}
+
+func TestAnUnpublishedPageIsStillARead(t *testing.T) {
+	quiet(t)
+	f := storedFixture(t, "octocat", false)
+	useStore(t, f, nil)
+	askStored(http.MethodGet, "/api/stored?login=octocat")
+	// Being unpublished is about who may link to it, not about whether
+	// anybody opened it: the store orders what it would drop by both.
+	if len(f.marked) != 1 {
+		t.Errorf("reads written down: %v, want the one that was made", f.marked)
+	}
+}
+
+/* --------------------------------------------------- a store that is full --- */
+
+// TestAScanThatDoesNotFitIsSaidInWords. The full store is the one failure on
+// this path somebody can do something about, and nothing was lost.
+func TestAScanThatDoesNotFitIsSaidInWords(t *testing.T) {
+	quiet(t)
+	t.Setenv("GOSINT_HOSTED_WRITE", "1")
+	t.Setenv("GOSINT_PUBLISH", "octocat")
+	f := newFakeDB()
+	f.saveErr = &pgstore.FullError{Held: 400 << 20, Ceiling: 384 << 20, Asked: 370362}
+	useStore(t, f, nil)
+
+	report := finished("octocat")
+	keepScan(context.Background(), report)
+
+	notes := notesOf(report, "hosted")
+	if len(notes) != 1 {
+		t.Fatalf("the report says %v", notes)
+	}
+	for _, want := range []string{"full", "Nothing was removed", "--prune", pgstore.EnvMaxMB} {
+		if !strings.Contains(notes[0], want) {
+			t.Errorf("the remark does not say %q: %q", want, notes[0])
+		}
+	}
+	// A store that is full is not a gap in the report: nothing is missing
+	// from what the scan collected.
+	if report.Gaps() != 0 {
+		t.Errorf("a scan that was not kept reads as having %d gap(s)", report.Gaps())
+	}
+	if f.published["octocat"] {
+		t.Error("a scan that was not stored was published anyway")
+	}
+}
+
+// TestNoConditionalPathLeaksTheCredential: the same rule as everywhere else,
+// on the routes this change added.
+func TestNoConditionalPathLeaksTheCredential(t *testing.T) {
+	quiet(t)
+	down := errors.New("pgstore: the database could not be reached: Post \"https://" + secretHost +
+		"/sql\": dial tcp: lookup " + secretHost + ": no such host, using " + secret)
+	f := storedFixture(t, "octocat", true)
+	f.headErr, f.readErr, f.listErr = down, down, down
+	useStore(t, f, nil)
+
+	for _, url := range []string{
+		"/api/stored?login=octocat",
+		"/api/stored?login=octocat&id=7",
+		"/api/stored?login=octocat&scans=1",
+		"/api/stored",
+	} {
+		rec := askStored(http.MethodGet, url, func(r *http.Request) {
+			r.Header.Set("If-None-Match", `"7-p-1765440000000000"`)
+		})
+		for _, part := range []string{secret, secretHost, "hunter2", "db_owner", "neon.tech", "sslmode"} {
+			if strings.Contains(rec.Body.String(), part) {
+				t.Errorf("%s answered with %q in the body: %s", url, part, rec.Body.String())
+			}
+			for _, values := range rec.Header() {
+				for _, v := range values {
+					if strings.Contains(v, part) {
+						t.Errorf("%s answered with %q in a header: %q", url, part, v)
+					}
+				}
+			}
 		}
 	}
 }
